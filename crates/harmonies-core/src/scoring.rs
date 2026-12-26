@@ -298,7 +298,7 @@ pub fn score_player(
 
     // Water: Side A longest river shortest-path diameter; Side B islands (min 1).
     let water = match side {
-        BoardSide::SideA => score_side_a_river(water_mask),
+        BoardSide::SideA | BoardSide::SideC | BoardSide::SideD => score_side_a_river(water_mask),
         BoardSide::SideB => {
             let non_water = active & !water_mask;
             let islands = count_components(non_water, side_idx).max(1);
@@ -363,7 +363,7 @@ pub fn solo_suns(total_score: u16, side: BoardSide, spirit_card: Option<u8>) -> 
     };
     let side_bonus = match side {
         BoardSide::SideA => 1,
-        BoardSide::SideB => 0,
+        BoardSide::SideB | BoardSide::SideC | BoardSide::SideD => 0,
     };
     let spirit_bonus = match spirit_card {
         None => 2,

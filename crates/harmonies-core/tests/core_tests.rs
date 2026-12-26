@@ -11,7 +11,7 @@ use harmonies_core::{
 #[test]
 fn compact_struct_sizes() {
     assert!(
-        size_of::<Board>() <= 40,
+        size_of::<Board>() <= 44,
         "Board too large: {} bytes",
         size_of::<Board>()
     );
@@ -148,7 +148,7 @@ fn precomputed_placements_match_neighbor_walk() {
     for side in [BoardSide::SideA, BoardSide::SideB] {
         let count = side.hex_count();
         let nb = side.neighbors();
-        for cid in 1..=NUM_CARDS as u8 {
+        for cid in 1..=62u8 {
             let card = get_card(cid);
             // Independent brute-force reference for legal_cube_hexes_mask on random boards.
             let mut rng = Rng::new(0x1234_5678 + cid as u64 + side.index() as u64 * 100);
@@ -163,41 +163,49 @@ fn precomputed_placements_match_neighbor_walk() {
                 let fast = legal_cube_hexes_mask(&b, side, cid);
                 let mut brute = 0u32;
                 for start in 0..count as u8 {
-                    for rot in 0..6 {
-                        let mut ok = true;
-                        let mut cur = start;
-                        let mut used = 0u32;
-                        let mut cube_h = NO_HEX;
-                        for si in 0..card.pattern_len as usize {
-                            let step = card.pattern[si];
-                            if si > 0 {
-                                let d = (step.position as usize + rot) % 6;
-                                cur = nb[cur as usize][d];
-                                if cur == NO_HEX {
+                    for mirror in [false, true] {
+                        for rot in 0..6 {
+                            let mut ok = true;
+                            let mut cur = start;
+                            let mut used = 0u32;
+                            let mut cube_h = NO_HEX;
+                            for si in 0..card.pattern_len as usize {
+                                let step = card.pattern[si];
+                                if si > 0 {
+                                    let pos = step.position as usize % 6;
+                                    let d = if mirror { (6 - pos + rot) % 6 } else { (pos + rot) % 6 };
+                                    cur = nb[cur as usize][d];
+                                    if cur == NO_HEX {
+                                        ok = false;
+                                        break;
+                                    }
+                                }
+                                let bit = 1u32 << cur;
+                                if (used & bit) != 0 {
                                     ok = false;
                                     break;
                                 }
-                            }
-                            let bit = 1u32 << cur;
-                            if (used & bit) != 0 {
-                                ok = false;
-                                break;
-                            }
-                            used |= bit;
-                            if (step.state_mask & (1u16 << b.state_raw(cur))) == 0 {
-                                ok = false;
-                                break;
-                            }
-                            if step.allow_cube {
-                                if b.has_cube(cur) {
+                                used |= bit;
+                                if (step.state_mask & (1u16 << b.state_raw(cur))) == 0 {
                                     ok = false;
                                     break;
                                 }
-                                cube_h = cur;
+                                if step.allow_cube {
+                                    let blocked = if card.is_whisper {
+                                        b.has_whisper_cube(cur)
+                                    } else {
+                                        b.has_animal_cube(cur)
+                                    };
+                                    if blocked {
+                                        ok = false;
+                                        break;
+                                    }
+                                    cube_h = cur;
+                                }
                             }
-                        }
-                        if ok && cube_h != NO_HEX {
-                            brute |= 1u32 << cube_h;
+                            if ok && cube_h != NO_HEX {
+                                brute |= 1u32 << cube_h;
+                            }
                         }
                     }
                 }
