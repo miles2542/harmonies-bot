@@ -5,10 +5,11 @@ Public solo repo (`miles2542/harmonies-bot`). Clean-slate v2 rebuild of a Harmon
 ## Constraints & Overrides
 
 - **Read-only Fair-Play invariant:** Any browser integration or live BGA probe only observes state and displays advice. Never click DOM elements, submit forms, dispatch synthetic events, or send BGA game actions.
-- **Public repository:** Keep secrets, personal identifiers, local machine paths, and private captures out of tracked files. Store local captures, replays, and trained weights in gitignored directories (`captures/`, `replays/`, `weights/`, `models/`, `.scratch/`).
+- **Public repository:** Keep secrets, personal identifiers, local machine paths, and private captures out of tracked files. Store local captures, replays, and trained weights in gitignored directories (`captures/`, `replays/`, `weights/`, `models/`). Keep local continuity state (e.g., `.scratch/PROJECT_TRACKER.md`) and repo-local workflow overrides in gitignored `.scratch/`.
 - **Zero-dependency portable core:** Keep `crates/harmonies-core` at zero external dependencies with `#![forbid(unused_must_use)]`, free of `std::time`, `std::env`, `rayon`, `serde_json`, OS, or filesystem calls so it compiles identically for native and `wasm32-unknown-unknown`.
 - **Workspace isolation for Python bindings:** `crates/harmonies-py` stays in `[workspace].exclude` with its own `[workspace]` table so `cargo test --workspace` succeeds without Python dev headers.
-- **Branch & merge workflow:** Work on feature/chore branches off `main` and merge via squash-merged pull requests; do not push directly to `main`.
+- **Branch & merge workflow:** Work on feature/chore branches off `main` and merge via squash-merged pull requests; do not push directly to `main`. Split non-trivial PRs into logical, atomic commits by concern (e.g., geometry/board, card catalog, scoring, state/simulator, CLI/tests) rather than a single monolithic commit; trivial single-concern PRs stay single-commit.
+- **Iterative improvement discipline:** Evaluate changes quantitatively against real benchmarks and held-out high-Elo human replays, profile before optimizing, and replace components when a new approach proves measurably stronger. Never compare incompatible metrics across architectures (e.g., raw simulator micro-steps vs. legacy macro-turn search nodes).
 
 ## Where Code Lives
 
