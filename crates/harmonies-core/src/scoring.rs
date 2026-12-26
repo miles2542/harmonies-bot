@@ -1,6 +1,8 @@
-use crate::board::{Board, StackState, TOP_COLOR};
-use crate::cards::{get_card, ActiveCard};
-use crate::geometry::{BoardSide, NEIGHBOR_MASK};
+use crate::board::{
+    Board, Color, FIRST_SANCTUARY_CARD_ID, FIRST_SANCTUARY_DONE_STATE, STACK_HEIGHT, TOP_COLOR,
+};
+use crate::cards::{get_card, ActiveCard, CardKind};
+use crate::geometry::{BoardSide, NEIGHBOR_MASK, SIDE_D_NON_ARID_MASK};
 
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
 pub struct ScoreBreakdown {
@@ -11,6 +13,8 @@ pub struct ScoreBreakdown {
     pub water: u16,
     pub animals: u16,
     pub spirit: u16,
+    pub whispers: u16,
+    pub sanctuaries: u16,
     pub total: u16,
     pub cubes_placed: u8,
 }
@@ -60,6 +64,30 @@ fn count_components_ge2(mask: u32, side_idx: usize) -> u16 {
 }
 
 #[inline]
+fn count_components_ge2_touching(mask: u32, required_mask: u32, side_idx: usize) -> u16 {
+    let mut remaining = mask;
+    let mut count = 0u16;
+    while remaining != 0 {
+        let seed = remaining.trailing_zeros() as usize;
+        let mut comp = 1u32 << seed;
+        let mut frontier = comp;
+        remaining ^= comp;
+        while frontier != 0 {
+            let u = frontier.trailing_zeros() as usize;
+            frontier &= frontier - 1;
+            let next = NEIGHBOR_MASK[side_idx][u] & remaining;
+            remaining ^= next;
+            comp |= next;
+            frontier |= next;
+        }
+        if comp.count_ones() >= 2 && (comp & required_mask) != 0 {
+            count += 1;
+        }
+    }
+    count
+}
+
+#[inline]
 fn river_length_points(len: u32) -> u16 {
     match len {
         0 | 1 => 0,
@@ -73,10 +101,9 @@ fn river_length_points(len: u32) -> u16 {
 }
 
 /// Exact all-pairs shortest-path diameter (endpoints included) across connected blue components.
-fn score_side_a_river(water_mask: u32) -> u16 {
+fn score_river(water_mask: u32, side_idx: usize) -> u16 {
     let mut remaining = water_mask;
     let mut best_len = 0u32;
-    let side_idx = BoardSide::SideA.index();
 
     while remaining != 0 {
         let seed = remaining.trailing_zeros() as usize;
@@ -133,7 +160,7 @@ fn score_side_a_river(water_mask: u32) -> u16 {
 #[inline]
 pub fn score_animal_card(card_id: u8, remaining_cubes: u8) -> u16 {
     let card = get_card(card_id);
-    if card.is_spirit {
+    if !matches!(card.kind, CardKind::Animal | CardKind::Pulse) {
         return 0;
     }
     let placed = card.point_len.saturating_sub(remaining_cubes);
@@ -145,7 +172,7 @@ pub fn score_animal_card(card_id: u8, remaining_cubes: u8) -> u16 {
 }
 
 /// Scores a settled Nature's Spirit card (`33..=42`).
-/// Note: Spirits #37/#38 count height-2 Buildings only (single Red1 excluded) and
+/// Spirits #37/#38 count height-2+ Buildings only (single Red1 excluded) and
 /// Spirits #39/#40 count all matching-height Mountains including isolated ones.
 fn score_spirit(
     spirit_id: u8,
@@ -190,9 +217,8 @@ fn score_spirit(
     }
 }
 
-/// Zero-allocation full score evaluation for a player board and card state.
-/// `completed_animal_points` is the sum of points from completed animal cards (not spirits),
-/// and `animal_cubes_placed` counts placed cubes (callers can pass the exact board/card cube total).
+/// Zero-allocation full score evaluation for a player board and card state across all 4 board
+/// sides and all expansions (Spirit, Pulse, Whispers, Sanctuaries).
 pub fn score_player(
     board: &Board,
     side: BoardSide,
@@ -203,56 +229,81 @@ pub fn score_player(
 ) -> ScoreBreakdown {
     let side_idx = side.index();
     let active = side.active_mask();
+    let sanc_done = board.sanctuary_done_mask() & active;
 
     let mut water_mask = 0u32;
     let mut mountain_mask = 0u32;
+    let mut tree_mask = 0u32;
     let mut field_mask = 0u32;
     let mut building_mask = 0u32;
     let mut tree_counts = [0u16; 3];
     let mut mountain_counts = [0u16; 3];
     let mut trees = 0u16;
 
-    let mut occ = board.occupied_mask() & active;
+    // Evaluate all occupied non-Sanctuary hexes (including unfinished Sanctuary prefixes)
+    // by (top_color, height).
+    let mut occ = board.occupied_mask() & !sanc_done & active;
     while occ != 0 {
         let idx = occ.trailing_zeros() as usize;
         occ &= occ - 1;
         let bit = 1u32 << idx;
-        match board.state_raw(idx as u8) {
-            s if s == StackState::Water as u8 => water_mask |= bit,
-            s if s == StackState::Mountain1 as u8 => {
+        let st = board.state_raw(idx as u8) as usize;
+        let tc = TOP_COLOR[st];
+        let h = STACK_HEIGHT[st];
+        match tc {
+            c if c == Color::Blue as u8 => water_mask |= bit,
+            c if c == Color::Grey as u8 => {
                 mountain_mask |= bit;
-                mountain_counts[0] += 1;
+                mountain_counts[(h - 1) as usize] += 1;
             }
-            s if s == StackState::Mountain2 as u8 => {
-                mountain_mask |= bit;
-                mountain_counts[1] += 1;
+            c if c == Color::Green as u8 => {
+                tree_mask |= bit;
+                tree_counts[(h - 1) as usize] += 1;
+                if side != BoardSide::SideD {
+                    trees += match h {
+                        1 => 1,
+                        2 => 3,
+                        _ => 7,
+                    };
+                }
             }
-            s if s == StackState::Mountain3 as u8 => {
-                mountain_mask |= bit;
-                mountain_counts[2] += 1;
-            }
-            s if s == StackState::Tree1 as u8 => {
-                tree_counts[0] += 1;
-                trees += 1;
-            }
-            s if s == StackState::Tree2 as u8 => {
-                tree_counts[1] += 1;
-                trees += 3;
-            }
-            s if s == StackState::Tree3 as u8 => {
-                tree_counts[2] += 1;
-                trees += 7;
-            }
-            s if s == StackState::Field as u8 => field_mask |= bit,
-            s if s == StackState::BuildingGrey as u8
-                || s == StackState::BuildingBrown as u8
-                || s == StackState::BuildingRed as u8 =>
-            {
-                building_mask |= bit;
+            c if c == Color::Yellow as u8 => field_mask |= bit,
+            c if c == Color::Red as u8 => {
+                if h >= 2 {
+                    building_mask |= bit;
+                }
             }
             _ => {}
         }
     }
+
+    // Side D irrigation mask: 7 fixed non-arid hexes plus every hex adjacent to Water.
+    let fields = if side == BoardSide::SideD {
+        let mut irrigated = SIDE_D_NON_ARID_MASK;
+        let mut w_iter = water_mask;
+        while w_iter != 0 {
+            let w = w_iter.trailing_zeros() as usize;
+            w_iter &= w_iter - 1;
+            irrigated |= NEIGHBOR_MASK[side_idx][w];
+        }
+        irrigated &= active;
+
+        let mut t_iter = tree_mask & irrigated;
+        while t_iter != 0 {
+            let t = t_iter.trailing_zeros() as usize;
+            t_iter &= t_iter - 1;
+            let h = STACK_HEIGHT[board.state_raw(t as u8) as usize];
+            trees += match h {
+                1 => 2,
+                2 => 4,
+                _ => 9,
+            };
+        }
+
+        6 * count_components_ge2_touching(field_mask, irrigated, side_idx)
+    } else {
+        5 * count_components_ge2(field_mask, side_idx)
+    };
 
     // Mountains: 1/3/7 only if adjacent to >= 1 other mountain.
     let mut mountains = 0u16;
@@ -261,21 +312,20 @@ pub fn score_player(
         let idx = m_iter.trailing_zeros() as usize;
         m_iter &= m_iter - 1;
         if (NEIGHBOR_MASK[side_idx][idx] & mountain_mask) != 0 {
-            let st = board.state_raw(idx as u8);
-            mountains += if st == StackState::Mountain1 as u8 {
-                1
-            } else if st == StackState::Mountain2 as u8 {
-                3
-            } else {
-                7
+            let h = STACK_HEIGHT[board.state_raw(idx as u8) as usize];
+            mountains += match h {
+                1 => 1,
+                2 => 3,
+                _ => 7,
             };
         }
     }
 
-    // Fields: 5 per connected component of size >= 2.
-    let fields = 5 * count_components_ge2(field_mask, side_idx);
-
-    // Buildings: 5 per height-2 building adjacent to >= 3 distinct top-token colors.
+    // Buildings: Side C needs >= 4 distinct adjacent top-token colors for 8 pts;
+    // Sides A/B/D need >= 3 distinct adjacent top-token colors for 5 pts.
+    // Completed Sanctuaries remain in occupied_mask and contribute their top color.
+    let min_colors: u32 = if side == BoardSide::SideC { 4 } else { 3 };
+    let bldg_pts: u16 = if side == BoardSide::SideC { 8 } else { 5 };
     let mut buildings = 0u16;
     let mut b_iter = building_mask;
     while b_iter != 0 {
@@ -291,14 +341,14 @@ pub fn score_player(
                 color_mask |= 1u8 << tc;
             }
         }
-        if color_mask.count_ones() >= 3 {
-            buildings += 5;
+        if color_mask.count_ones() >= min_colors {
+            buildings += bldg_pts;
         }
     }
 
-    // Water: Side A longest river shortest-path diameter; Side B islands (min 1).
+    // Water: Side A/C/D longest river shortest-path diameter; Side B islands (min 1).
     let water = match side {
-        BoardSide::SideA | BoardSide::SideC | BoardSide::SideD => score_side_a_river(water_mask),
+        BoardSide::SideA | BoardSide::SideC | BoardSide::SideD => score_river(water_mask, side_idx),
         BoardSide::SideB => {
             let non_water = active & !water_mask;
             let islands = count_components(non_water, side_idx).max(1);
@@ -306,7 +356,7 @@ pub fn score_player(
         }
     };
 
-    // Animal cards.
+    // Animal & Pulse cards.
     let mut animals = completed_animal_points;
     let mut i = 0;
     while i < 4 {
@@ -318,7 +368,7 @@ pub fn score_player(
     }
 
     // Nature's Spirit card bonus.
-    let spirit = if spirit_settled && spirit_card >= 33 && spirit_card <= 42 {
+    let spirit = if spirit_settled && (33..=42).contains(&spirit_card) {
         score_spirit(
             spirit_card,
             side_idx,
@@ -332,8 +382,47 @@ pub fn score_player(
         0
     };
 
-    let cubes_placed = (board.cube_mask() & active).count_ones() as u8;
-    let total = trees + mountains + fields + buildings + water + animals + spirit;
+    // Whispers: 2 pts alone, 5 pts co-located with an Animal/Pulse/Spirit cube.
+    let mut whispers = 0u16;
+    let anim_cubes = board.animal_cube_mask() & active;
+    let mut wh_iter = board.whisper_cube_mask() & active;
+    while wh_iter != 0 {
+        let h = wh_iter.trailing_zeros() as usize;
+        wh_iter &= wh_iter - 1;
+        whispers += if (anim_cubes & (1u32 << h)) != 0 {
+            5
+        } else {
+            2
+        };
+    }
+
+    // Completed Sanctuaries: 3 pts per adjacent occupied hex whose top token matches
+    // either of the Sanctuary's two scoring colors.
+    let mut sanctuaries = 0u16;
+    let mut sa_iter = sanc_done;
+    while sa_iter != 0 {
+        let h = sa_iter.trailing_zeros() as usize;
+        sa_iter &= sa_iter - 1;
+        let st = board.state_raw(h as u8);
+        let card_id = FIRST_SANCTUARY_CARD_ID + (st - FIRST_SANCTUARY_DONE_STATE);
+        let target_colors = get_card(card_id).colors_mask;
+        let mut nb = NEIGHBOR_MASK[side_idx][h] & board.occupied_mask();
+        while nb != 0 {
+            let n_idx = nb.trailing_zeros() as usize;
+            nb &= nb - 1;
+            let tc = TOP_COLOR[board.state_raw(n_idx as u8) as usize];
+            if tc < 6 && (target_colors & (1u8 << tc)) != 0 {
+                sanctuaries += 3;
+            }
+        }
+    }
+
+    // Exact score_aux tiebreaker: board-placed Animal + Pulse + Spirit + Whisper cubes
+    // (Sanctuary-stored cubes are excluded).
+    let cubes_placed =
+        anim_cubes.count_ones() as u8 + (board.whisper_cube_mask() & active).count_ones() as u8;
+    let total =
+        trees + mountains + fields + buildings + water + animals + spirit + whispers + sanctuaries;
 
     ScoreBreakdown {
         trees,
@@ -343,6 +432,8 @@ pub fn score_player(
         water,
         animals,
         spirit,
+        whispers,
+        sanctuaries,
         total,
         cubes_placed,
     }

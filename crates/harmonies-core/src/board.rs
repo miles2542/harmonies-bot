@@ -355,6 +355,29 @@ pub const SANCTUARY_STEPS: [[(u8, u8, u8); 3]; NUM_SANCTUARY_CARDS] = [
     ],
 ];
 
+/// For each non-base Sanctuary prefix state (`15..=30`), the 10-bit mask `1 << (card_id - 63)`
+/// of the Sanctuary that owns it; `0` for base states (`0..=14`) and completed states (`31..=40`).
+pub const PREFIX_OWNER_SANCTUARY_BIT: [u16; NUM_STACK_STATES] = {
+    let mut table = [0u16; NUM_STACK_STATES];
+    table[StackState::Prefix221 as usize] = 1u16 << 0; // S63
+    table[StackState::Prefix51 as usize] = 1u16 << 1; // S64
+    table[StackState::Prefix511 as usize] = 1u16 << 1;
+    table[StackState::Prefix223 as usize] = 1u16 << 2; // S65
+    table[StackState::Prefix336 as usize] = 1u16 << 3; // S66
+    table[StackState::Prefix13 as usize] = 1u16 << 4; // S67
+    table[StackState::Prefix134 as usize] = 1u16 << 4;
+    table[StackState::Prefix53 as usize] = 1u16 << 5; // S68
+    table[StackState::Prefix533 as usize] = 1u16 << 5;
+    table[StackState::Prefix11 as usize] = 1u16 << 6; // S69
+    table[StackState::Prefix113 as usize] = 1u16 << 6;
+    table[StackState::Prefix362 as usize] = 1u16 << 7; // S70
+    table[StackState::Prefix55 as usize] = 1u16 << 8; // S71
+    table[StackState::Prefix552 as usize] = 1u16 << 8;
+    table[StackState::Prefix44 as usize] = 1u16 << 9; // S72
+    table[StackState::Prefix445 as usize] = 1u16 << 9;
+    table
+};
+
 /// Resolves `(cur_state, color)` under standard stacking plus any held unbuilt Sanctuaries
 /// (`held_sanctuary_mask` has bit `s` set when card `63 + s` is in hand).
 #[inline]
@@ -514,6 +537,21 @@ impl Board {
     /// Returns `Some(completed_sanctuary_card_id)` if the placement succeeded (`None` inside
     /// `Some` when no Sanctuary completed, or `Some(63..=72)` when a Sanctuary completed);
     /// returns `None` if the placement is illegal.
+    /// 10-bit mask of Sanctuaries that already have an in-progress non-base prefix stack on this board.
+    /// Once started on a hex, a Sanctuary cannot be started a second time on another hex.
+    #[inline]
+    pub fn started_sanctuary_mask(&self) -> u16 {
+        let mut started = 0u16;
+        let mut occ = self.occupied_mask & !self.sanctuary_done_mask;
+        while occ != 0 {
+            let idx = occ.trailing_zeros() as usize;
+            occ &= occ - 1;
+            let st = (self.cells[idx] & STATE_MASK_BITS) as usize;
+            started |= PREFIX_OWNER_SANCTUARY_BIT[st];
+        }
+        started
+    }
+
     #[inline]
     pub fn place_token_with_sanctuaries(
         &mut self,
@@ -530,7 +568,12 @@ impl Board {
         if cur >= FIRST_SANCTUARY_DONE_STATE {
             return None;
         }
-        let next = next_stack_state(cur, color, held_sanctuary_mask);
+        let eff_held = if held_sanctuary_mask != 0 && (cur as usize) < NUM_BASE_STACK_STATES {
+            held_sanctuary_mask & !self.started_sanctuary_mask()
+        } else {
+            held_sanctuary_mask
+        };
+        let next = next_stack_state(cur, color, eff_held);
         if next == ILLEGAL {
             return None;
         }
@@ -643,12 +686,22 @@ impl Board {
         let active = side.active_mask();
         let empty = active & !self.occupied_mask;
         let mut mask = empty;
+        let started_sanc = if held_sanctuary_mask != 0 {
+            self.started_sanctuary_mask()
+        } else {
+            0
+        };
         let mut stackable = self.occupied_mask & !self.any_cube_mask() & !self.sanctuary_done_mask;
         while stackable != 0 {
             let idx = stackable.trailing_zeros() as usize;
             stackable &= stackable - 1;
             let st = self.cells[idx] & STATE_MASK_BITS;
-            if next_stack_state(st, color, held_sanctuary_mask) != ILLEGAL {
+            let eff_held = if (st as usize) < NUM_BASE_STACK_STATES {
+                held_sanctuary_mask & !started_sanc
+            } else {
+                held_sanctuary_mask
+            };
+            if next_stack_state(st, color, eff_held) != ILLEGAL {
                 mask |= 1u32 << idx;
             }
         }

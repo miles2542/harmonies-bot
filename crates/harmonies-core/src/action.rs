@@ -1,14 +1,17 @@
 use crate::board::Color;
+use crate::geometry::MAX_HEXES;
 
-pub const NUM_ACTIONS: usize = 266;
+pub const NUM_ACTIONS: usize = 283;
 
 pub const CHOOSE_SPIRIT_BASE: usize = 0;
 pub const PICK_GROUP_BASE: usize = 2;
 pub const DRAFT_RIVER_BASE: usize = 7;
-pub const PLACE_TOKEN_BASE: usize = 12;
-pub const SETTLE_CUBE_BASE: usize = 162;
-pub const END_TURN_ACTION: usize = 262;
-pub const SOLO_DISCARD_RIVER_BASE: usize = 263;
+pub const DRAFT_SANCTUARY_BASE: usize = 12;
+pub const PLACE_TOKEN_BASE: usize = 15;
+pub const SETTLE_CUBE_BASE: usize = PLACE_TOKEN_BASE + 6 * MAX_HEXES; // 171
+pub const STORE_SANCTUARY_CUBE_BASE: usize = SETTLE_CUBE_BASE + 4 * MAX_HEXES; // 275
+pub const END_TURN_ACTION: usize = STORE_SANCTUARY_CUBE_BASE + 4; // 279
+pub const SOLO_DISCARD_RIVER_BASE: usize = END_TURN_ACTION + 1; // 280
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
 pub enum Action {
@@ -16,12 +19,16 @@ pub enum Action {
     ChooseSpirit(u8),
     /// Take all 3 tokens from central board space `0..=4` (`0..=2` in Solo).
     PickGroup(u8),
-    /// Draft a face-up Animal card from river slot `0..=4` (`0..=2` in Solo).
+    /// Draft a face-up Animal/Pulse/Whisper card from river slot `0..=4` (`0..=2` in Solo).
     DraftRiver(u8),
-    /// Place a token of `color` from hand onto `hex` (`0..=24`).
+    /// Draft a face-up Sanctuary card from sanctuary river slot `0..=2`.
+    DraftSanctuary(u8),
+    /// Place a token of `color` from hand onto `hex` (`0..=25`).
     PlaceToken { color: Color, hex: u8 },
-    /// Place a cube from active card `slot` (`0..=3`) onto `hex` (`0..=24`).
+    /// Place a cube from active card `slot` (`0..=3`) onto `hex` (`0..=25`).
     SettleCube { slot: u8, hex: u8 },
+    /// Store the last remaining cube of an Animal/Pulse card in `slot` (`0..=3`) on a completed Sanctuary.
+    StoreSanctuaryCube { slot: u8 },
     /// End the current turn once a group is picked and all hand tokens are placed.
     EndTurn,
     /// Solo only: discard river card `0..=2` at end of turn if no card was drafted.
@@ -35,11 +42,15 @@ impl Action {
             Action::ChooseSpirit(i) => (CHOOSE_SPIRIT_BASE + i as usize) as u16,
             Action::PickGroup(g) => (PICK_GROUP_BASE + g as usize) as u16,
             Action::DraftRiver(s) => (DRAFT_RIVER_BASE + s as usize) as u16,
+            Action::DraftSanctuary(s) => (DRAFT_SANCTUARY_BASE + s as usize) as u16,
             Action::PlaceToken { color, hex } => {
-                (PLACE_TOKEN_BASE + color as usize * 25 + hex as usize) as u16
+                (PLACE_TOKEN_BASE + color as usize * MAX_HEXES + hex as usize) as u16
             }
             Action::SettleCube { slot, hex } => {
-                (SETTLE_CUBE_BASE + slot as usize * 25 + hex as usize) as u16
+                (SETTLE_CUBE_BASE + slot as usize * MAX_HEXES + hex as usize) as u16
+            }
+            Action::StoreSanctuaryCube { slot } => {
+                (STORE_SANCTUARY_CUBE_BASE + slot as usize) as u16
             }
             Action::EndTurn => END_TURN_ACTION as u16,
             Action::SoloDiscardRiver(s) => (SOLO_DISCARD_RIVER_BASE + s as usize) as u16,
@@ -53,21 +64,27 @@ impl Action {
             Some(Action::ChooseSpirit((a - CHOOSE_SPIRIT_BASE) as u8))
         } else if a < DRAFT_RIVER_BASE {
             Some(Action::PickGroup((a - PICK_GROUP_BASE) as u8))
-        } else if a < PLACE_TOKEN_BASE {
+        } else if a < DRAFT_SANCTUARY_BASE {
             Some(Action::DraftRiver((a - DRAFT_RIVER_BASE) as u8))
+        } else if a < PLACE_TOKEN_BASE {
+            Some(Action::DraftSanctuary((a - DRAFT_SANCTUARY_BASE) as u8))
         } else if a < SETTLE_CUBE_BASE {
             let rel = a - PLACE_TOKEN_BASE;
-            let color = match Color::from_index((rel / 25) as u8) {
+            let color = match Color::from_index((rel / MAX_HEXES) as u8) {
                 Some(c) => c,
                 None => return None,
             };
-            let hex = (rel % 25) as u8;
+            let hex = (rel % MAX_HEXES) as u8;
             Some(Action::PlaceToken { color, hex })
-        } else if a < END_TURN_ACTION {
+        } else if a < STORE_SANCTUARY_CUBE_BASE {
             let rel = a - SETTLE_CUBE_BASE;
             Some(Action::SettleCube {
-                slot: (rel / 25) as u8,
-                hex: (rel % 25) as u8,
+                slot: (rel / MAX_HEXES) as u8,
+                hex: (rel % MAX_HEXES) as u8,
+            })
+        } else if a < END_TURN_ACTION {
+            Some(Action::StoreSanctuaryCube {
+                slot: (a - STORE_SANCTUARY_CUBE_BASE) as u8,
             })
         } else if a == END_TURN_ACTION {
             Some(Action::EndTurn)
@@ -79,7 +96,7 @@ impl Action {
     }
 }
 
-/// Fixed-size stack bitset covering the 266-action flat space.
+/// Fixed-size stack bitset covering the 283-action flat space.
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
 pub struct ActionMask {
     bits: [u64; 5],

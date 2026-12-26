@@ -11,8 +11,9 @@ pub mod state;
 pub const CRATE_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub use action::{
-    Action, ActionMask, CHOOSE_SPIRIT_BASE, DRAFT_RIVER_BASE, END_TURN_ACTION, NUM_ACTIONS,
-    PICK_GROUP_BASE, PLACE_TOKEN_BASE, SETTLE_CUBE_BASE, SOLO_DISCARD_RIVER_BASE,
+    Action, ActionMask, CHOOSE_SPIRIT_BASE, DRAFT_RIVER_BASE, DRAFT_SANCTUARY_BASE,
+    END_TURN_ACTION, NUM_ACTIONS, PICK_GROUP_BASE, PLACE_TOKEN_BASE, SETTLE_CUBE_BASE,
+    SOLO_DISCARD_RIVER_BASE, STORE_SANCTUARY_CUBE_BASE,
 };
 pub use board::{
     next_stack_state, Board, Color, StackState, ALL_COLORS, ANIMAL_CUBE_BIT, ANY_CUBE_BITS,
@@ -35,6 +36,6 @@ pub use geometry::{
 };
 pub use scoring::{score_animal_card, score_player, solo_suns, ScoreBreakdown};
 pub use state::{
-    GameConfig, GameState, Phase, PlayerState, Rng, MAX_HOLES, MAX_PLAYERS, MAX_RIVER, NO_HOLE,
-    NO_PLACED_KEY, SOLO_HOLES, SOLO_RIVER,
+    GameConfig, GameState, Phase, PlayerState, Rng, MAX_HOLES, MAX_PLAYERS, MAX_RIVER,
+    MAX_SANCTUARY_RIVER, NO_HOLE, NO_PLACED_KEY, SOLO_HOLES, SOLO_RIVER,
 };
