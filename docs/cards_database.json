@@ -1,122 +1,172 @@
 {
   "1": {
+    "type": 1,
     "type_arg": 1,
+    "colors": [1],
     "pointLocations": [4, 9, 15],
     "pattern": [
       {"colors": [4, 3, 3], "position": 0, "allowCube": false},
       {"colors": [1], "position": 3, "allowCube": false},
       {"colors": [1], "position": 3, "allowCube": true}
     ],
-    "isSpirit": false
+    "isSpirit": false,
+    "isWhisper": false,
+    "isSanctuary": false
   },
   "2": {
+    "type": 1,
     "type_arg": 2,
+    "colors": [1],
     "pointLocations": [4, 10, 16],
     "pattern": [
       {"colors": [2], "position": 0, "allowCube": false},
       {"colors": [2], "position": 4, "allowCube": false},
       {"colors": [1], "position": 2, "allowCube": true}
     ],
-    "isSpirit": false
+    "isSpirit": false,
+    "isWhisper": false,
+    "isSanctuary": false
   },
   "3": {
+    "type": 1,
     "type_arg": 3,
+    "colors": [1],
     "pointLocations": [3, 6, 10, 16],
     "pattern": [
       {"colors": [2, 2, 2], "position": 0, "allowCube": false},
       {"colors": [1], "position": 3, "allowCube": true}
     ],
-    "isSpirit": false
+    "isSpirit": false,
+    "isWhisper": false,
+    "isSanctuary": false
   },
   "4": {
+    "type": 1,
     "type_arg": 4,
+    "colors": [1],
     "pointLocations": [5, 10, 16],
     "pattern": [
       {"colors": [4], "position": 0, "allowCube": false},
       {"colors": [4], "position": 3, "allowCube": false},
       {"colors": [1], "position": 3, "allowCube": true}
     ],
-    "isSpirit": false
+    "isSpirit": false,
+    "isWhisper": false,
+    "isSanctuary": false
   },
   "5": {
+    "type": 1,
     "type_arg": 5,
+    "colors": [1],
     "pointLocations": [2, 4, 6, 10, 15],
     "pattern": [
       {"colors": [4], "position": 0, "allowCube": false},
       {"colors": [1], "position": 3, "allowCube": true}
     ],
-    "isSpirit": false
+    "isSpirit": false,
+    "isWhisper": false,
+    "isSanctuary": false
   },
   "6": {
+    "type": 1,
     "type_arg": 6,
+    "colors": [1],
     "pointLocations": [2, 4, 8, 13],
     "pattern": [
       {"colors": [6, 7], "position": 0, "allowCube": false},
       {"colors": [1], "position": 3, "allowCube": true}
     ],
-    "isSpirit": false
+    "isSpirit": false,
+    "isWhisper": false,
+    "isSanctuary": false
   },
   "7": {
+    "type": 1,
     "type_arg": 7,
+    "colors": [1],
     "pointLocations": [4, 10, 16],
     "pattern": [
       {"colors": [5], "position": 0, "allowCube": false},
       {"colors": [1], "position": 3, "allowCube": true},
       {"colors": [5], "position": 5, "allowCube": false}
     ],
-    "isSpirit": false
+    "isSpirit": false,
+    "isWhisper": false,
+    "isSanctuary": false
   },
   "8": {
+    "type": 1,
     "type_arg": 8,
+    "colors": [6],
     "pointLocations": [5, 10, 16],
     "pattern": [
       {"colors": [5], "position": 0, "allowCube": false},
       {"colors": [5], "position": 3, "allowCube": false},
       {"colors": [6, 7], "position": 3, "allowCube": true}
     ],
-    "isSpirit": false
+    "isSpirit": false,
+    "isWhisper": false,
+    "isSanctuary": false
   },
   "9": {
+    "type": 1,
     "type_arg": 9,
+    "colors": [6],
     "pointLocations": [5, 10, 17],
     "pattern": [
       {"colors": [5], "position": 0, "allowCube": false},
       {"colors": [6, 7], "position": 2, "allowCube": true},
       {"colors": [5], "position": 3, "allowCube": false}
     ],
-    "isSpirit": false
+    "isSpirit": false,
+    "isWhisper": false,
+    "isSanctuary": false
   },
   "10": {
+    "type": 1,
     "type_arg": 10,
+    "colors": [6],
     "pointLocations": [5, 10, 17],
     "pattern": [
       {"colors": [1], "position": 0, "allowCube": false},
       {"colors": [6, 7], "position": 2, "allowCube": true},
       {"colors": [1], "position": 3, "allowCube": false}
     ],
-    "isSpirit": false
+    "isSpirit": false,
+    "isWhisper": false,
+    "isSanctuary": false
   },
   "11": {
+    "type": 1,
     "type_arg": 11,
+    "colors": [6],
     "pointLocations": [4, 9, 15],
     "pattern": [
       {"colors": [4, 3, 3], "position": 0, "allowCube": false},
       {"colors": [6, 7], "position": 3, "allowCube": true}
     ],
-    "isSpirit": false
+    "isSpirit": false,
+    "isWhisper": false,
+    "isSanctuary": false
   },
   "12": {
+    "type": 1,
     "type_arg": 12,
+    "colors": [6],
     "pointLocations": [5, 12],
     "pattern": [
       {"colors": [4, 3], "position": 0, "allowCube": false},
       {"colors": [6, 7], "position": 3, "allowCube": true},
       {"colors": [4, 3], "position": 5, "allowCube": false}
     ],
-    "isSpirit": false
+    "isSpirit": false,
+    "isWhisper": false,
+    "isSanctuary": false
   },
   "13": {
+    "type": 1,
     "type_arg": 13,
+    "colors": [4],
     "pointLocations": [8, 18],
     "pattern": [
       {"colors": [5], "position": 0, "allowCube": false},
@@ -124,165 +174,233 @@
       {"colors": [5], "position": 4, "allowCube": false},
       {"colors": [5], "position": 2, "allowCube": false}
     ],
-    "isSpirit": false
+    "isSpirit": false,
+    "isWhisper": false,
+    "isSanctuary": false
   },
   "14": {
+    "type": 1,
     "type_arg": 14,
+    "colors": [4],
     "pointLocations": [5, 11],
     "pattern": [
       {"colors": [2, 2], "position": 0, "allowCube": false},
       {"colors": [4], "position": 3, "allowCube": true},
       {"colors": [2, 2], "position": 5, "allowCube": false}
     ],
-    "isSpirit": false
+    "isSpirit": false,
+    "isWhisper": false,
+    "isSanctuary": false
   },
   "15": {
+    "type": 1,
     "type_arg": 15,
+    "colors": [4],
     "pointLocations": [5, 10, 17],
     "pattern": [
       {"colors": [6, 7], "position": 0, "allowCube": false},
       {"colors": [4], "position": 3, "allowCube": false},
       {"colors": [4], "position": 3, "allowCube": true}
     ],
-    "isSpirit": false
+    "isSpirit": false,
+    "isWhisper": false,
+    "isSanctuary": false
   },
   "16": {
+    "type": 1,
     "type_arg": 16,
+    "colors": [4],
     "pointLocations": [4, 9, 14],
     "pattern": [
       {"colors": [1], "position": 0, "allowCube": false},
       {"colors": [4, 3], "position": 3, "allowCube": true},
       {"colors": [1], "position": 5, "allowCube": false}
     ],
-    "isSpirit": false
+    "isSpirit": false,
+    "isWhisper": false,
+    "isSanctuary": false
   },
   "17": {
+    "type": 1,
     "type_arg": 17,
+    "colors": [4],
     "pointLocations": [4, 8, 13],
     "pattern": [
       {"colors": [6, 7], "position": 0, "allowCube": false},
       {"colors": [4, 3], "position": 3, "allowCube": true}
     ],
-    "isSpirit": false
+    "isSpirit": false,
+    "isWhisper": false,
+    "isSanctuary": false
   },
   "18": {
+    "type": 1,
     "type_arg": 18,
+    "colors": [4],
     "pointLocations": [3, 6, 10, 15],
     "pattern": [
       {"colors": [4], "position": 0, "allowCube": false},
       {"colors": [4, 3], "position": 3, "allowCube": true}
     ],
-    "isSpirit": false
+    "isSpirit": false,
+    "isWhisper": false,
+    "isSanctuary": false
   },
   "19": {
+    "type": 1,
     "type_arg": 19,
+    "colors": [4],
     "pointLocations": [4, 10, 16],
     "pattern": [
       {"colors": [5], "position": 0, "allowCube": false},
       {"colors": [4, 3, 3], "position": 3, "allowCube": true},
       {"colors": [5], "position": 5, "allowCube": false}
     ],
-    "isSpirit": false
+    "isSpirit": false,
+    "isWhisper": false,
+    "isSanctuary": false
   },
   "20": {
+    "type": 1,
     "type_arg": 20,
+    "colors": [4],
     "pointLocations": [5, 11, 18],
     "pattern": [
       {"colors": [1], "position": 0, "allowCube": false},
       {"colors": [4, 3, 3], "position": 2, "allowCube": true},
       {"colors": [1], "position": 3, "allowCube": false}
     ],
-    "isSpirit": false
+    "isSpirit": false,
+    "isWhisper": false,
+    "isSanctuary": false
   },
   "21": {
+    "type": 1,
     "type_arg": 21,
+    "colors": [2],
     "pointLocations": [4, 10, 16],
     "pattern": [
       {"colors": [1], "position": 0, "allowCube": false},
       {"colors": [2], "position": 2, "allowCube": true},
       {"colors": [1], "position": 3, "allowCube": false}
     ],
-    "isSpirit": false
+    "isSpirit": false,
+    "isWhisper": false,
+    "isSanctuary": false
   },
   "22": {
+    "type": 1,
     "type_arg": 22,
+    "colors": [2],
     "pointLocations": [3, 6, 10, 15],
     "pattern": [
       {"colors": [4, 3, 3], "position": 0, "allowCube": false},
       {"colors": [2], "position": 3, "allowCube": true}
     ],
-    "isSpirit": false
+    "isSpirit": false,
+    "isWhisper": false,
+    "isSanctuary": false
   },
   "23": {
+    "type": 1,
     "type_arg": 23,
+    "colors": [2],
     "pointLocations": [4, 9, 16],
     "pattern": [
       {"colors": [5], "position": 0, "allowCube": false},
       {"colors": [2], "position": 3, "allowCube": false},
       {"colors": [2], "position": 3, "allowCube": true}
     ],
-    "isSpirit": false
+    "isSpirit": false,
+    "isWhisper": false,
+    "isSanctuary": false
   },
   "24": {
+    "type": 1,
     "type_arg": 24,
+    "colors": [2],
     "pointLocations": [5, 11],
     "pattern": [
       {"colors": [1], "position": 0, "allowCube": false},
       {"colors": [2, 2], "position": 3, "allowCube": true},
       {"colors": [1], "position": 5, "allowCube": false}
     ],
-    "isSpirit": false
+    "isSpirit": false,
+    "isWhisper": false,
+    "isSanctuary": false
   },
   "25": {
+    "type": 1,
     "type_arg": 25,
+    "colors": [2],
     "pointLocations": [5, 11],
     "pattern": [
       {"colors": [5], "position": 0, "allowCube": false},
       {"colors": [2, 2, 2], "position": 3, "allowCube": true}
     ],
-    "isSpirit": false
+    "isSpirit": false,
+    "isWhisper": false,
+    "isSanctuary": false
   },
   "26": {
+    "type": 1,
     "type_arg": 26,
+    "colors": [2],
     "pointLocations": [2, 5, 9, 14],
     "pattern": [
       {"colors": [5], "position": 0, "allowCube": false},
       {"colors": [2], "position": 3, "allowCube": true}
     ],
-    "isSpirit": false
+    "isSpirit": false,
+    "isWhisper": false,
+    "isSanctuary": false
   },
   "27": {
+    "type": 1,
     "type_arg": 27,
+    "colors": [5],
     "pointLocations": [4, 9],
     "pattern": [
       {"colors": [6, 7], "position": 0, "allowCube": false},
       {"colors": [5], "position": 2, "allowCube": true},
       {"colors": [6, 7], "position": 3, "allowCube": false}
     ],
-    "isSpirit": false
+    "isSpirit": false,
+    "isWhisper": false,
+    "isSanctuary": false
   },
   "28": {
+    "type": 1,
     "type_arg": 28,
+    "colors": [5],
     "pointLocations": [5, 12],
     "pattern": [
       {"colors": [2, 2], "position": 0, "allowCube": false},
       {"colors": [5], "position": 3, "allowCube": false},
       {"colors": [5], "position": 3, "allowCube": true}
     ],
-    "isSpirit": false
+    "isSpirit": false,
+    "isWhisper": false,
+    "isSanctuary": false
   },
   "29": {
+    "type": 1,
     "type_arg": 29,
+    "colors": [5],
     "pointLocations": [5, 10, 17],
     "pattern": [
       {"colors": [4, 3], "position": 0, "allowCube": false},
       {"colors": [5], "position": 2, "allowCube": true},
       {"colors": [4, 3], "position": 3, "allowCube": false}
     ],
-    "isSpirit": false
+    "isSpirit": false,
+    "isWhisper": false,
+    "isSanctuary": false
   },
   "30": {
+    "type": 1,
     "type_arg": 30,
+    "colors": [5],
     "pointLocations": [6, 12],
     "pattern": [
       {"colors": [1], "position": 0, "allowCube": false},
@@ -290,29 +408,41 @@
       {"colors": [1], "position": 4, "allowCube": false},
       {"colors": [1], "position": 2, "allowCube": false}
     ],
-    "isSpirit": false
+    "isSpirit": false,
+    "isWhisper": false,
+    "isSanctuary": false
   },
   "31": {
+    "type": 1,
     "type_arg": 31,
+    "colors": [5],
     "pointLocations": [2, 5, 8, 12, 17],
     "pattern": [
       {"colors": [4], "position": 0, "allowCube": false},
       {"colors": [5], "position": 3, "allowCube": true}
     ],
-    "isSpirit": false
+    "isSpirit": false,
+    "isWhisper": false,
+    "isSanctuary": false
   },
   "32": {
+    "type": 1,
     "type_arg": 32,
+    "colors": [5],
     "pointLocations": [5, 11],
     "pattern": [
       {"colors": [4, 3], "position": 0, "allowCube": false},
       {"colors": [4, 3], "position": 3, "allowCube": false},
       {"colors": [5], "position": 3, "allowCube": true}
     ],
-    "isSpirit": false
+    "isSpirit": false,
+    "isWhisper": false,
+    "isSanctuary": false
   },
   "33": {
+    "type": 1,
     "type_arg": 33,
+    "colors": [5],
     "pointLocations": [0],
     "pattern": [
       {"colors": [4, 3], "position": 0, "allowCube": false},
@@ -320,10 +450,13 @@
       {"colors": [5], "position": 3, "allowCube": false}
     ],
     "isSpirit": true,
-    "spiritScoringLogic": "Gain 10 points for each group of 3 fields tokens or more, 2 otherwise"
+    "isWhisper": false,
+    "isSanctuary": false
   },
   "34": {
+    "type": 1,
     "type_arg": 34,
+    "colors": [5],
     "pointLocations": [0],
     "pattern": [
       {"colors": [5], "position": 0, "allowCube": false},
@@ -332,10 +465,13 @@
       {"colors": [5], "position": 2, "allowCube": true}
     ],
     "isSpirit": true,
-    "spiritScoringLogic": "Gain 5 points for each group of 1 field token or more "
+    "isWhisper": false,
+    "isSanctuary": false
   },
   "35": {
+    "type": 1,
     "type_arg": 35,
+    "colors": [4],
     "pointLocations": [0],
     "pattern": [
       {"colors": [4, 3, 3], "position": 0, "allowCube": false},
@@ -343,10 +479,13 @@
       {"colors": [4], "position": 3, "allowCube": false}
     ],
     "isSpirit": true,
-    "spiritScoringLogic": "Gain 4 points for each tree of height 2 or 3"
+    "isWhisper": false,
+    "isSanctuary": false
   },
   "36": {
+    "type": 1,
     "type_arg": 36,
+    "colors": [6],
     "pointLocations": [0],
     "pattern": [
       {"colors": [4], "position": 0, "allowCube": false},
@@ -354,10 +493,13 @@
       {"colors": [4], "position": 5, "allowCube": false}
     ],
     "isSpirit": true,
-    "spiritScoringLogic": "Gain 3 points for each tree of height 1 or 2, 1 point for each tree of height 3"
+    "isWhisper": false,
+    "isSanctuary": false
   },
   "37": {
+    "type": 1,
     "type_arg": 37,
+    "colors": [6],
     "pointLocations": [0],
     "pattern": [
       {"colors": [6, 7], "position": 0, "allowCube": false},
@@ -365,10 +507,13 @@
       {"colors": [6, 7], "position": 3, "allowCube": true}
     ],
     "isSpirit": true,
-    "spiritScoringLogic": "Gain 4 points for each group of 1 building or more"
+    "isWhisper": false,
+    "isSanctuary": false
   },
   "38": {
+    "type": 1,
     "type_arg": 38,
+    "colors": [2],
     "pointLocations": [0],
     "pattern": [
       {"colors": [5], "position": 0, "allowCube": false},
@@ -376,20 +521,26 @@
       {"colors": [6, 7], "position": 3, "allowCube": true}
     ],
     "isSpirit": true,
-    "spiritScoringLogic": "Gain 6 points for each group of 2 buildings or more"
+    "isWhisper": false,
+    "isSanctuary": false
   },
   "39": {
+    "type": 1,
     "type_arg": 39,
+    "colors": [2],
     "pointLocations": [0],
     "pattern": [
       {"colors": [2, 2], "position": 0, "allowCube": false},
       {"colors": [2, 2, 2], "position": 3, "allowCube": true}
     ],
     "isSpirit": true,
-    "spiritScoringLogic": "Gain 4 points for each mountain of height 2 or 3"
+    "isWhisper": false,
+    "isSanctuary": false
   },
   "40": {
+    "type": 1,
     "type_arg": 40,
+    "colors": [1],
     "pointLocations": [0],
     "pattern": [
       {"colors": [2], "position": 0, "allowCube": false},
@@ -397,10 +548,13 @@
       {"colors": [2], "position": 3, "allowCube": false}
     ],
     "isSpirit": true,
-    "spiritScoringLogic": "Gain 3 points for each mountain of height 1 or 2, 1 otherwise"
+    "isWhisper": false,
+    "isSanctuary": false
   },
   "41": {
+    "type": 1,
     "type_arg": 41,
+    "colors": [1],
     "pointLocations": [0],
     "pattern": [
       {"colors": [4, 3], "position": 0, "allowCube": false},
@@ -408,10 +562,13 @@
       {"colors": [4, 3], "position": 3, "allowCube": false}
     ],
     "isSpirit": true,
-    "spiritScoringLogic": "Gain 7 points for each group of 2 water tokens or more"
+    "isWhisper": false,
+    "isSanctuary": false
   },
   "42": {
+    "type": 1,
     "type_arg": 42,
+    "colors": [1],
     "pointLocations": [0],
     "pattern": [
       {"colors": [2, 2], "position": 0, "allowCube": false},
@@ -419,6 +576,397 @@
       {"colors": [1], "position": 3, "allowCube": false}
     ],
     "isSpirit": true,
-    "spiritScoringLogic": "Gain 2 points for each water token"
+    "isWhisper": false,
+    "isSanctuary": false
+  },
+  "43": {
+    "type": 2,
+    "type_arg": 43,
+    "colors": [1],
+    "pointLocations": [6, 13],
+    "pattern": [
+      {"colors": [5], "position": 0, "allowCube": false},
+      {"colors": [4, 3, 3], "position": 2, "allowCube": false},
+      {"colors": [1], "position": 3, "allowCube": true}
+    ],
+    "isSpirit": false,
+    "isWhisper": false,
+    "isSanctuary": false
+  },
+  "44": {
+    "type": 2,
+    "type_arg": 44,
+    "colors": [1],
+    "pointLocations": [7, 16],
+    "pattern": [
+      {"colors": [2, 2], "position": 0, "allowCube": false},
+      {"colors": [4, 3], "position": 2, "allowCube": false},
+      {"colors": [1], "position": 4, "allowCube": true}
+    ],
+    "isSpirit": false,
+    "isWhisper": false,
+    "isSanctuary": false
+  },
+  "45": {
+    "type": 2,
+    "type_arg": 45,
+    "colors": [6],
+    "pointLocations": [4, 10, 17],
+    "pattern": [
+      {"colors": [4], "position": 0, "allowCube": false},
+      {"colors": [6, 7], "position": 3, "allowCube": true},
+      {"colors": [2], "position": 5, "allowCube": false}
+    ],
+    "isSpirit": false,
+    "isWhisper": false,
+    "isSanctuary": false
+  },
+  "46": {
+    "type": 2,
+    "type_arg": 46,
+    "colors": [6],
+    "pointLocations": [5, 11],
+    "pattern": [
+      {"colors": [1], "position": 0, "allowCube": false},
+      {"colors": [5], "position": 2, "allowCube": false},
+      {"colors": [6, 7], "position": 3, "allowCube": true}
+    ],
+    "isSpirit": false,
+    "isWhisper": false,
+    "isSanctuary": false
+  },
+  "47": {
+    "type": 2,
+    "type_arg": 47,
+    "colors": [4],
+    "pointLocations": [3, 10, 16],
+    "pattern": [
+      {"colors": [1], "position": 0, "allowCube": false},
+      {"colors": [2], "position": 2, "allowCube": false},
+      {"colors": [4], "position": 3, "allowCube": true}
+    ],
+    "isSpirit": false,
+    "isWhisper": false,
+    "isSanctuary": false
+  },
+  "48": {
+    "type": 2,
+    "type_arg": 48,
+    "colors": [4],
+    "pointLocations": [4, 8, 15],
+    "pattern": [
+      {"colors": [1], "position": 0, "allowCube": false},
+      {"colors": [4], "position": 2, "allowCube": true},
+      {"colors": [5], "position": 3, "allowCube": false}
+    ],
+    "isSpirit": false,
+    "isWhisper": false,
+    "isSanctuary": false
+  },
+  "49": {
+    "type": 2,
+    "type_arg": 49,
+    "colors": [2],
+    "pointLocations": [4, 9, 16],
+    "pattern": [
+      {"colors": [6, 7], "position": 0, "allowCube": false},
+      {"colors": [2], "position": 2, "allowCube": true},
+      {"colors": [5], "position": 3, "allowCube": false}
+    ],
+    "isSpirit": false,
+    "isWhisper": false,
+    "isSanctuary": false
+  },
+  "50": {
+    "type": 2,
+    "type_arg": 50,
+    "colors": [2],
+    "pointLocations": [7, 16],
+    "pattern": [
+      {"colors": [1], "position": 0, "allowCube": false},
+      {"colors": [2, 2], "position": 3, "allowCube": true},
+      {"colors": [5], "position": 3, "allowCube": false}
+    ],
+    "isSpirit": false,
+    "isWhisper": false,
+    "isSanctuary": false
+  },
+  "51": {
+    "type": 2,
+    "type_arg": 51,
+    "colors": [5],
+    "pointLocations": [5, 13],
+    "pattern": [
+      {"colors": [4, 3, 3], "position": 0, "allowCube": false},
+      {"colors": [5], "position": 3, "allowCube": true},
+      {"colors": [2], "position": 5, "allowCube": false}
+    ],
+    "isSpirit": false,
+    "isWhisper": false,
+    "isSanctuary": false
+  },
+  "52": {
+    "type": 2,
+    "type_arg": 52,
+    "colors": [5],
+    "pointLocations": [5, 12],
+    "pattern": [
+      {"colors": [6, 7], "position": 0, "allowCube": false},
+      {"colors": [5], "position": 3, "allowCube": true},
+      {"colors": [2], "position": 3, "allowCube": false}
+    ],
+    "isSpirit": false,
+    "isWhisper": false,
+    "isSanctuary": false
+  },
+  "53": {
+    "type": 3,
+    "type_arg": 53,
+    "colors": [5],
+    "pointLocations": [0, 0],
+    "pattern": [
+      {"colors": [5], "position": 0, "allowCube": true},
+      {"colors": [6], "position": 3, "allowCube": false}
+    ],
+    "isSpirit": false,
+    "isWhisper": true,
+    "isSanctuary": false
+  },
+  "54": {
+    "type": 3,
+    "type_arg": 54,
+    "colors": [6],
+    "pointLocations": [0, 0],
+    "pattern": [
+      {"colors": [6, 7], "position": 0, "allowCube": true},
+      {"colors": [3], "position": 3, "allowCube": false}
+    ],
+    "isSpirit": false,
+    "isWhisper": true,
+    "isSanctuary": false
+  },
+  "55": {
+    "type": 3,
+    "type_arg": 55,
+    "colors": [2],
+    "pointLocations": [0, 0],
+    "pattern": [
+      {"colors": [2], "position": 0, "allowCube": true},
+      {"colors": [1], "position": 3, "allowCube": false}
+    ],
+    "isSpirit": false,
+    "isWhisper": true,
+    "isSanctuary": false
+  },
+  "56": {
+    "type": 3,
+    "type_arg": 56,
+    "colors": [4],
+    "pointLocations": [0, 0],
+    "pattern": [
+      {"colors": [4], "position": 0, "allowCube": true},
+      {"colors": [2], "position": 3, "allowCube": false}
+    ],
+    "isSpirit": false,
+    "isWhisper": true,
+    "isSanctuary": false
+  },
+  "57": {
+    "type": 3,
+    "type_arg": 57,
+    "colors": [1],
+    "pointLocations": [0, 0],
+    "pattern": [
+      {"colors": [1], "position": 0, "allowCube": true},
+      {"colors": [5], "position": 3, "allowCube": false}
+    ],
+    "isSpirit": false,
+    "isWhisper": true,
+    "isSanctuary": false
+  },
+  "58": {
+    "type": 3,
+    "type_arg": 58,
+    "colors": [5],
+    "pointLocations": [0, 0],
+    "pattern": [
+      {"colors": [5], "position": 0, "allowCube": true},
+      {"colors": [3], "position": 3, "allowCube": false}
+    ],
+    "isSpirit": false,
+    "isWhisper": true,
+    "isSanctuary": false
+  },
+  "59": {
+    "type": 3,
+    "type_arg": 59,
+    "colors": [6],
+    "pointLocations": [0, 0],
+    "pattern": [
+      {"colors": [6, 7], "position": 0, "allowCube": true},
+      {"colors": [4], "position": 3, "allowCube": false}
+    ],
+    "isSpirit": false,
+    "isWhisper": true,
+    "isSanctuary": false
+  },
+  "60": {
+    "type": 3,
+    "type_arg": 60,
+    "colors": [2],
+    "pointLocations": [0, 0],
+    "pattern": [
+      {"colors": [2], "position": 0, "allowCube": true},
+      {"colors": [4, 3], "position": 3, "allowCube": false}
+    ],
+    "isSpirit": false,
+    "isWhisper": true,
+    "isSanctuary": false
+  },
+  "61": {
+    "type": 3,
+    "type_arg": 61,
+    "colors": [4],
+    "pointLocations": [0, 0],
+    "pattern": [
+      {"colors": [4, 3], "position": 0, "allowCube": true},
+      {"colors": [1], "position": 3, "allowCube": false}
+    ],
+    "isSpirit": false,
+    "isWhisper": true,
+    "isSanctuary": false
+  },
+  "62": {
+    "type": 3,
+    "type_arg": 62,
+    "colors": [1],
+    "pointLocations": [0, 0],
+    "pattern": [
+      {"colors": [1], "position": 0, "allowCube": true},
+      {"colors": [3], "position": 3, "allowCube": false}
+    ],
+    "isSpirit": false,
+    "isWhisper": true,
+    "isSanctuary": false
+  },
+  "63": {
+    "type": 4,
+    "type_arg": 63,
+    "colors": [2, 1],
+    "pointLocations": [0, 0, 0, 0, 0, 0, 0, 0, 0],
+    "pattern": [
+      {"colors": [1, 1, 2, 2], "position": 0, "allowCube": true}
+    ],
+    "isSpirit": false,
+    "isWhisper": false,
+    "isSanctuary": true
+  },
+  "64": {
+    "type": 4,
+    "type_arg": 64,
+    "colors": [1, 5],
+    "pointLocations": [0, 0, 0, 0, 0, 0, 0, 0, 0],
+    "pattern": [
+      {"colors": [1, 1, 1, 5], "position": 0, "allowCube": true}
+    ],
+    "isSpirit": false,
+    "isWhisper": false,
+    "isSanctuary": true
+  },
+  "65": {
+    "type": 4,
+    "type_arg": 65,
+    "colors": [2, 4],
+    "pointLocations": [0, 0, 0, 0, 0, 0, 0, 0, 0],
+    "pattern": [
+      {"colors": [4, 3, 2, 2], "position": 0, "allowCube": true}
+    ],
+    "isSpirit": false,
+    "isWhisper": false,
+    "isSanctuary": true
+  },
+  "66": {
+    "type": 4,
+    "type_arg": 66,
+    "colors": [6, 4],
+    "pointLocations": [0, 0, 0, 0, 0, 0, 0, 0, 0],
+    "pattern": [
+      {"colors": [4, 6, 3, 3], "position": 0, "allowCube": true}
+    ],
+    "isSpirit": false,
+    "isWhisper": false,
+    "isSanctuary": true
+  },
+  "67": {
+    "type": 4,
+    "type_arg": 67,
+    "colors": [1, 4],
+    "pointLocations": [0, 0, 0, 0, 0, 0, 0, 0, 0],
+    "pattern": [
+      {"colors": [4, 4, 3, 1], "position": 0, "allowCube": true}
+    ],
+    "isSpirit": false,
+    "isWhisper": false,
+    "isSanctuary": true
+  },
+  "68": {
+    "type": 4,
+    "type_arg": 68,
+    "colors": [6, 5],
+    "pointLocations": [0, 0, 0, 0, 0, 0, 0, 0, 0],
+    "pattern": [
+      {"colors": [6, 3, 3, 5], "position": 0, "allowCube": true}
+    ],
+    "isSpirit": false,
+    "isWhisper": false,
+    "isSanctuary": true
+  },
+  "69": {
+    "type": 4,
+    "type_arg": 69,
+    "colors": [6, 1],
+    "pointLocations": [0, 0, 0, 0, 0, 0, 0, 0, 0],
+    "pattern": [
+      {"colors": [6, 3, 1, 1], "position": 0, "allowCube": true}
+    ],
+    "isSpirit": false,
+    "isWhisper": false,
+    "isSanctuary": true
+  },
+  "70": {
+    "type": 4,
+    "type_arg": 70,
+    "colors": [2, 6],
+    "pointLocations": [0, 0, 0, 0, 0, 0, 0, 0, 0],
+    "pattern": [
+      {"colors": [2, 2, 6, 3], "position": 0, "allowCube": true}
+    ],
+    "isSpirit": false,
+    "isWhisper": false,
+    "isSanctuary": true
+  },
+  "71": {
+    "type": 4,
+    "type_arg": 71,
+    "colors": [2, 5],
+    "pointLocations": [0, 0, 0, 0, 0, 0, 0, 0, 0],
+    "pattern": [
+      {"colors": [2, 2, 5, 5], "position": 0, "allowCube": true}
+    ],
+    "isSpirit": false,
+    "isWhisper": false,
+    "isSanctuary": true
+  },
+  "72": {
+    "type": 4,
+    "type_arg": 72,
+    "colors": [5, 4],
+    "pointLocations": [0, 0, 0, 0, 0, 0, 0, 0, 0],
+    "pattern": [
+      {"colors": [5, 5, 4, 4], "position": 0, "allowCube": true}
+    ],
+    "isSpirit": false,
+    "isWhisper": false,
+    "isSanctuary": true
   }
 }
