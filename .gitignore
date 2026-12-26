@@ -1,14 +1,32 @@
-dev_docs/
-logs/
-temp/
-
+# Rust & packaging outputs
 target/
 dist/
-node_modules/
+*.wasm
+
+# Python
 .venv/
 __pycache__/
+*.pyc
+.pytest_cache/
 .ruff_cache/
 .mypy_cache/
+*.egg-info/
 
+# Trained weights & model artifacts
+weights/
+models/
+*.bin
+*.pt
+*.pth
+*.onnx
+*.safetensors
+
+# Local captures, replays, scratch & logs
+.scratch/
+captures/
+replays/
+logs/
+temp/
 *.log
 *.tmp
+.DS_Store

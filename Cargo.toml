@@ -1,15 +1,18 @@
 [workspace]
+resolver = "2"
 members = [
     "crates/harmonies-core",
     "crates/harmonies-cli",
-    "crates/harmonies-service",
+    "crates/harmonies-wasm",
 ]
-resolver = "2"
-
-[workspace.package]
-edition = "2021"
-license = "Apache-2.0"
-version = "0.1.0"
+exclude = [
+    "crates/harmonies-py",
+]
 
 [workspace.lints.rust]
-unsafe_code = "forbid"
+unsafe_code = "warn"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
