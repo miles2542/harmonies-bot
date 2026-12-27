@@ -783,21 +783,54 @@ fn sanctuary_prefix_completion_unfinished_and_cube_storage() {
     assert_eq!(m_after & (1u32 << h_b), 0);
     assert_eq!(b_bind.place_token_with_sanctuaries(h_b, Color::Blue, held_64), None);
 
-    // Unsettled Spirit card counts toward the 4-card hand limit.
+    // Unsettled Spirit card lives in active_cards and counts exactly once toward the 4-card cap.
     let cfg_sp = GameConfig::new(2, side, true);
     let mut st_sp = GameState::new_empty(cfg_sp);
-    st_sp.phase = Phase::TurnPlay;
-    st_sp.river[0] = 5;
-    st_sp.players[0].spirit_card = 33;
-    st_sp.players[0].spirit_settled = false;
-    st_sp.players[0].active_cards[0] = ActiveCard { card_id: 1, remaining_cubes: 2 };
-    st_sp.players[0].active_cards[1] = ActiveCard { card_id: 2, remaining_cubes: 2 };
-    st_sp.players[0].active_cards[2] = ActiveCard { card_id: 3, remaining_cubes: 2 };
-    assert_eq!(st_sp.players[0].unfinished_cards(), 4);
-    assert!(!st_sp.legal_actions().contains(Action::DraftRiver(0).encode()));
-    st_sp.players[0].spirit_settled = true;
+    st_sp.players[0].spirit_options = [33, 34];
+    st_sp.river = [1, 2, 3, 5, 6];
+    st_sp.apply_action(Action::ChooseSpirit(0).encode());
+    assert_eq!(st_sp.players[0].spirit_card, 33);
+    assert_eq!(st_sp.players[0].unfinished_cards(), 1);
+    st_sp.players[0].active_cards[1] = ActiveCard { card_id: 1, remaining_cubes: 2 };
+    st_sp.players[0].active_cards[2] = ActiveCard { card_id: 2, remaining_cubes: 2 };
     assert_eq!(st_sp.players[0].unfinished_cards(), 3);
-    assert!(st_sp.legal_actions().contains(Action::DraftRiver(0).encode()));
+    assert!(st_sp.legal_actions().contains(Action::DraftRiver(3).encode()));
+    st_sp.players[0].active_cards[3] = ActiveCard { card_id: 3, remaining_cubes: 2 };
+    assert_eq!(st_sp.players[0].unfinished_cards(), 4);
+    assert!(!st_sp.legal_actions().contains(Action::DraftRiver(3).encode()));
+    // Settling the Spirit clears its active_cards slot and unlocks drafting again.
+    let h_tr = coord_to_idx(side, 2, 2).unwrap();
+    let h_f1 = side.neighbors()[h_tr as usize][0];
+    let h_f2 = side.neighbors()[h_f1 as usize][0];
+    st_sp.players[0].board.set_cell(side, h_tr, StackState::Tree2, false);
+    st_sp.players[0].board.set_cell(side, h_f1, StackState::Field, false);
+    st_sp.players[0].board.set_cell(side, h_f2, StackState::Field, false);
+    st_sp.apply_action(Action::SettleCube { slot: 0, hex: h_f1 }.encode());
+    assert!(st_sp.players[0].spirit_settled);
+    assert_eq!(st_sp.players[0].unfinished_cards(), 3);
+    assert!(st_sp.legal_actions().contains(Action::DraftRiver(3).encode()));
+
+    // Tight-board feasibility with a started Sanctuary must stay consistent with single-start binding
+    // (can_place_with_sanctuaries must agree with place_token_with_sanctuaries and never panic).
+    let cfg_tight = GameConfig::crescendo(2, side, false);
+    let mut st_tight = GameState::new_empty(cfg_tight);
+    st_tight.phase = Phase::TurnPlay;
+    st_tight.picked_group = true;
+    st_tight.hand_tokens[Color::Blue as usize] = 2;
+    st_tight.players[0].active_cards[0] = ActiveCard { card_id: 64, remaining_cubes: 0 };
+    for h in 0..20u8 {
+        st_tight.players[0].board.set_cell(side, h, StackState::Water, false);
+    }
+    st_tight.players[0].board.set_cell(side, 20, StackState::Prefix51, false);
+    st_tight.players[0].board.set_cell(side, 21, StackState::Field, false);
+    // Hex 22 remains Empty (empty_count == 1 < hand_remaining == 2).
+    assert_eq!(st_tight.players[0].board.empty_count(), 1);
+    assert!(!st_tight.players[0].board.can_place_with_sanctuaries(21, Color::Blue, held_64));
+    assert!(st_tight.players[0].board.can_place_with_sanctuaries(20, Color::Blue, held_64));
+    let tight_legal = st_tight.legal_actions();
+    assert!(!tight_legal.contains(Action::PlaceToken { color: Color::Blue, hex: 21 }.encode()));
+    assert!(tight_legal.contains(Action::PlaceToken { color: Color::Blue, hex: 20 }.encode()));
+    assert!(tight_legal.contains(Action::PlaceToken { color: Color::Blue, hex: 22 }.encode()));
 
     // StoreSanctuaryCube removes a cube from an active Animal card without incrementing score_aux.
     let cfg = GameConfig::crescendo(2, side, false);

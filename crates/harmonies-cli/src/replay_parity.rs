@@ -260,9 +260,9 @@ fn verify_replay_file(path: &Path, counters: &mut ParityCounters) -> Result<(), 
         }
     }
 
-    // Track exact BGA card instance ID in each player's 4 active_cards slots.
+    // Track exact BGA card instance ID in each player's 4 active_cards slots
+    // (including unsettled Spirit cards, matching GameState::apply_action(ChooseSpirit)).
     let mut slot_inst_ids = [[0u64; 4]; 4];
-    let mut spirit_inst_id = [0u64; 4];
     let mut cur_turn_pid: Option<String> = None;
 
     // End-of-game scoring accumulators from BGA `points` notifications.
@@ -399,41 +399,40 @@ fn verify_replay_file(path: &Path, counters: &mut ParityCounters) -> Result<(), 
                                 if inst.is_spirit {
                                     st.players[p_idx].spirit_card = inst.type_arg;
                                     st.players[p_idx].spirit_settled = false;
-                                    spirit_inst_id[p_idx] = cid_inst;
-                                } else {
-                                    if inst.is_sanctuary {
-                                        if let Some(sslot) = st
-                                            .sanctuary_river
-                                            .iter()
-                                            .position(|&x| x == inst.type_arg)
-                                        {
-                                            st.sanctuary_river[sslot] = 0;
-                                        }
-                                        st.drafted_sanctuary_this_turn = true;
-                                    } else {
-                                        if let Some(rslot) =
-                                            st.river.iter().position(|&x| x == inst.type_arg)
-                                        {
-                                            st.river[rslot] = 0;
-                                        }
-                                        st.drafted_this_turn = true;
-                                    }
-                                    let rem = if inst.is_sanctuary {
-                                        1
-                                    } else {
-                                        def.point_len
-                                    };
-                                    if let Some(slot) = st.players[p_idx]
-                                        .active_cards
+                                } else if inst.is_sanctuary {
+                                    if let Some(sslot) = st
+                                        .sanctuary_river
                                         .iter()
-                                        .position(|ac| ac.card_id == 0)
+                                        .position(|&x| x == inst.type_arg)
                                     {
-                                        st.players[p_idx].active_cards[slot] = ActiveCard {
-                                            card_id: inst.type_arg,
-                                            remaining_cubes: rem,
-                                        };
-                                        slot_inst_ids[p_idx][slot] = cid_inst;
+                                        st.sanctuary_river[sslot] = 0;
                                     }
+                                    st.drafted_sanctuary_this_turn = true;
+                                } else {
+                                    if let Some(rslot) =
+                                        st.river.iter().position(|&x| x == inst.type_arg)
+                                    {
+                                        st.river[rslot] = 0;
+                                    }
+                                    st.drafted_this_turn = true;
+                                }
+                                let rem = if inst.is_sanctuary {
+                                    0
+                                } else if inst.is_spirit {
+                                    1
+                                } else {
+                                    def.point_len
+                                };
+                                if let Some(slot) = st.players[p_idx]
+                                    .active_cards
+                                    .iter()
+                                    .position(|ac| ac.card_id == 0)
+                                {
+                                    st.players[p_idx].active_cards[slot] = ActiveCard {
+                                        card_id: inst.type_arg,
+                                        remaining_cubes: rem,
+                                    };
+                                    slot_inst_ids[p_idx][slot] = cid_inst;
                                 }
                             }
                         }
@@ -452,14 +451,14 @@ fn verify_replay_file(path: &Path, counters: &mut ParityCounters) -> Result<(), 
                                 let Some(inst) = card_instances.get(&cid_inst) else {
                                     continue;
                                 };
-                                if inst.is_spirit {
-                                    st.players[p_idx].spirit_settled = true;
-                                } else if let Some(slot) =
+                                if let Some(slot) =
                                     slot_inst_ids[p_idx].iter().position(|&id| id == cid_inst)
                                 {
                                     let ac = st.players[p_idx].active_cards[slot];
                                     let def = get_card(ac.card_id);
-                                    if inst.is_sanctuary {
+                                    if inst.is_spirit {
+                                        st.players[p_idx].spirit_settled = true;
+                                    } else if inst.is_sanctuary {
                                         st.players[p_idx].completed_sanctuary_colors_mask |=
                                             def.colors_mask;
                                     } else if !inst.is_whisper && def.point_len > 0 {
@@ -469,6 +468,8 @@ fn verify_replay_file(path: &Path, counters: &mut ParityCounters) -> Result<(), 
                                     }
                                     st.players[p_idx].active_cards[slot] = ActiveCard::default();
                                     slot_inst_ids[p_idx][slot] = 0;
+                                } else if inst.is_spirit {
+                                    st.players[p_idx].spirit_settled = true;
                                 }
                             }
                         }
@@ -533,18 +534,18 @@ fn verify_replay_file(path: &Path, counters: &mut ParityCounters) -> Result<(), 
                                     st.players[p_idx].board.place_cube(hex);
                                 }
                                 st.players[p_idx].animal_cubes_placed += 1;
-                                if spirit_inst_id[p_idx] == from_inst {
-                                    st.players[p_idx].spirit_settled = true;
-                                } else if let Some(slot) =
+                                if let Some(slot) =
                                     slot_inst_ids[p_idx].iter().position(|&id| id == from_inst)
                                 {
                                     let ac = &mut st.players[p_idx].active_cards[slot];
+                                    let def = get_card(ac.card_id);
                                     if ac.remaining_cubes > 0 {
                                         ac.remaining_cubes -= 1;
                                     }
                                     if ac.remaining_cubes == 0 {
-                                        let def = get_card(ac.card_id);
-                                        if !def.is_whisper && !def.is_sanctuary && def.point_len > 0 {
+                                        if def.is_spirit {
+                                            st.players[p_idx].spirit_settled = true;
+                                        } else if !def.is_whisper && !def.is_sanctuary && def.point_len > 0 {
                                             st.players[p_idx].completed_animal_points +=
                                                 def.point_locations[(def.point_len - 1) as usize]
                                                     as u16;
@@ -752,15 +753,35 @@ fn verify_replay_file(path: &Path, counters: &mut ParityCounters) -> Result<(), 
 
                         if let Some(can_store_v) = gargs.get("canPlaceSanctuaryCube") {
                             let bga_can = val_to_bool(can_store_v);
-                            let core_can = (0..4u8).any(|slot| {
-                                legal.contains(Action::StoreSanctuaryCube { slot }.encode())
-                            });
+                            let mut core_cards: Vec<u8> = (0..4u8)
+                                .filter(|&slot| {
+                                    legal.contains(Action::StoreSanctuaryCube { slot }.encode())
+                                })
+                                .map(|slot| st.players[p_idx].active_cards[slot as usize].card_id)
+                                .collect();
+                            core_cards.sort_unstable();
+                            let core_can = !core_cards.is_empty();
+                            let mut bga_cards: Vec<u8> = gargs
+                                .get("sanctuaryCubeArgs")
+                                .and_then(|v| v.get("selectableAnimalCards"))
+                                .and_then(|v| v.as_array())
+                                .map(|arr| {
+                                    arr.iter()
+                                        .filter_map(|c| {
+                                            c.get("type_arg")
+                                                .and_then(val_to_u64)
+                                                .map(|x| x as u8)
+                                        })
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            bga_cards.sort_unstable();
                             counters.store_sanc_checks += 1;
-                            if core_can == bga_can {
+                            if core_can == bga_can && (!bga_can || core_cards == bga_cards) {
                                 counters.store_sanc_exact += 1;
                             } else if counters.mismatches.len() < 30 {
                                 counters.mismatches.push(format!(
-                                    "[{tid} pkt {pkt_idx}] canPlaceSanctuaryCube mismatch core={core_can} bga={bga_can} picked={} sanc_colors={:#x}",
+                                    "[{tid} pkt {pkt_idx}] canPlaceSanctuaryCube mismatch core=({core_can},{core_cards:?}) bga=({bga_can},{bga_cards:?}) picked={} sanc_colors={:#x}",
                                     st.picked_group,
                                     st.players[p_idx].completed_sanctuary_colors_mask
                                 ));

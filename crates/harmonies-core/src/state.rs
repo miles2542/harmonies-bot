@@ -166,6 +166,8 @@ impl PlayerState {
         }
     }
 
+    /// Counts all unfinished active cards in `active_cards` (Animal, Pulse, Whisper,
+    /// unsettled Spirit, and unbuilt Sanctuary cards all occupy a slot here until completed).
     #[inline]
     pub fn unfinished_cards(&self) -> u8 {
         let mut n = 0u8;
@@ -175,9 +177,6 @@ impl PlayerState {
                 n += 1;
             }
             i += 1;
-        }
-        if self.spirit_card != 0 && !self.spirit_settled {
-            n += 1;
         }
         n
     }

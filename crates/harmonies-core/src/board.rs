@@ -510,6 +510,21 @@ impl Board {
         Color::from_index(TOP_COLOR[self.state_raw(hex) as usize])
     }
 
+    /// 10-bit mask of Sanctuaries that already have an in-progress non-base prefix stack on this board.
+    /// Once started on a hex, a Sanctuary cannot be started a second time on another hex.
+    #[inline]
+    pub const fn started_sanctuary_mask(&self) -> u16 {
+        let mut started = 0u16;
+        let mut occ = self.occupied_mask & !self.sanctuary_done_mask;
+        while occ != 0 {
+            let idx = occ.trailing_zeros() as usize;
+            occ &= occ - 1;
+            let st = (self.cells[idx] & STATE_MASK_BITS) as usize;
+            started |= PREFIX_OWNER_SANCTUARY_BIT[st];
+        }
+        started
+    }
+
     #[inline]
     pub const fn can_place_with_sanctuaries(
         &self,
@@ -525,7 +540,12 @@ impl Board {
         if cur >= FIRST_SANCTUARY_DONE_STATE {
             return false;
         }
-        next_stack_state(cur, color, held_sanctuary_mask) != ILLEGAL
+        let eff_held = if held_sanctuary_mask != 0 && (cur as usize) < NUM_BASE_STACK_STATES {
+            held_sanctuary_mask & !self.started_sanctuary_mask()
+        } else {
+            held_sanctuary_mask
+        };
+        next_stack_state(cur, color, eff_held) != ILLEGAL
     }
 
     #[inline]
@@ -537,21 +557,6 @@ impl Board {
     /// Returns `Some(completed_sanctuary_card_id)` if the placement succeeded (`None` inside
     /// `Some` when no Sanctuary completed, or `Some(63..=72)` when a Sanctuary completed);
     /// returns `None` if the placement is illegal.
-    /// 10-bit mask of Sanctuaries that already have an in-progress non-base prefix stack on this board.
-    /// Once started on a hex, a Sanctuary cannot be started a second time on another hex.
-    #[inline]
-    pub fn started_sanctuary_mask(&self) -> u16 {
-        let mut started = 0u16;
-        let mut occ = self.occupied_mask & !self.sanctuary_done_mask;
-        while occ != 0 {
-            let idx = occ.trailing_zeros() as usize;
-            occ &= occ - 1;
-            let st = (self.cells[idx] & STATE_MASK_BITS) as usize;
-            started |= PREFIX_OWNER_SANCTUARY_BIT[st];
-        }
-        started
-    }
-
     #[inline]
     pub fn place_token_with_sanctuaries(
         &mut self,
