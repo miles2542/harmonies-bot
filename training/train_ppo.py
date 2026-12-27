@@ -41,6 +41,73 @@ SCORE_PMF_STEP = 5.0
 SCORE_PMF_MAX = SCORE_PMF_MIN + SCORE_PMF_STEP * (SCORE_PMF_BINS - 1)  # 215.0
 GLOB_ROUND_NORM_IDX = 19
 
+_SEAT_IDX_CACHE: dict[tuple[str, int | None], torch.Tensor] = {}
+_HL_EDGES_CACHE: dict[tuple[str, int | None, int, float, float], torch.Tensor] = {}
+
+
+def _seat_idx_tensor(device: torch.device) -> torch.Tensor:
+    key = (device.type, device.index)
+    t = _SEAT_IDX_CACHE.get(key)
+    if t is None:
+        t = torch.arange(4, device=device, dtype=torch.long).unsqueeze(0)
+        _SEAT_IDX_CACHE[key] = t
+    return t
+
+
+def _configure_cuda_backend(device: torch.device) -> None:
+    if device.type != "cuda":
+        return
+    torch.set_float32_matmul_precision("high")
+    if hasattr(torch.backends, "cuda") and hasattr(torch.backends.cuda, "matmul"):
+        torch.backends.cuda.matmul.allow_tf32 = True
+    if hasattr(torch.backends, "cudnn"):
+        torch.backends.cudnn.allow_tf32 = True
+
+
+def _make_adamw(
+    params: Any,
+    *,
+    lr: float,
+    weight_decay: float,
+    device: torch.device,
+) -> torch.optim.AdamW:
+    if device.type == "cuda":
+        try:
+            return torch.optim.AdamW(
+                params, lr=lr, weight_decay=weight_decay, fused=True
+            )
+        except (RuntimeError, TypeError):
+            pass
+    return torch.optim.AdamW(params, lr=lr, weight_decay=weight_decay)
+
+
+def _load_optimizer_state(
+    optimizer: torch.optim.Optimizer,
+    state_dict: dict[str, Any],
+    device: torch.device,
+) -> None:
+    # Preserve fused=True when resuming checkpoints saved by unfused AdamW.
+    want_fused = [bool(pg.get("fused", False)) for pg in optimizer.param_groups]
+    optimizer.load_state_dict(state_dict)
+    for pg, fused in zip(optimizer.param_groups, want_fused):
+        if fused and device.type == "cuda":
+            pg["fused"] = True
+            pg["foreach"] = None
+    if device.type == "cuda" and any(want_fused):
+        for st in optimizer.state.values():
+            step = st.get("step")
+            if isinstance(step, torch.Tensor):
+                st["step"] = step.to(device=device, dtype=torch.float32)
+
+
+def _load_scaler_state(
+    scaler: torch.amp.GradScaler,
+    scaler_state: dict[str, Any] | None,
+    use_scaler: bool,
+) -> None:
+    if use_scaler and scaler_state:
+        scaler.load_state_dict(scaler_state)
+
 
 def hl_gauss_targets(
     values: torch.Tensor,
@@ -50,14 +117,18 @@ def hl_gauss_targets(
     sigma: float = 7.5,
 ) -> torch.Tensor:
     """Computes normalized HL-Gauss categorical target distributions over `num_bins` bins."""
-    step = (vmax - vmin) / max(num_bins - 1, 1)
-    edges = torch.linspace(
-        vmin - 0.5 * step,
-        vmax + 0.5 * step,
-        num_bins + 1,
-        device=values.device,
-        dtype=torch.float32,
-    )
+    key = (values.device.type, values.device.index, int(num_bins), float(vmin), float(vmax))
+    edges = _HL_EDGES_CACHE.get(key)
+    if edges is None:
+        step = (vmax - vmin) / max(num_bins - 1, 1)
+        edges = torch.linspace(
+            vmin - 0.5 * step,
+            vmax + 0.5 * step,
+            num_bins + 1,
+            device=values.device,
+            dtype=torch.float32,
+        )
+        _HL_EDGES_CACHE[key] = edges
     v = values.to(torch.float32).clamp(vmin, vmax).unsqueeze(-1)
     denom = math.sqrt(2.0) * sigma
     cdf = 0.5 * (1.0 + torch.erf((edges - v) / denom))
@@ -129,38 +200,25 @@ def masked_value_loss(
     final_scores: torch.Tensor,
     valid_mask: torch.Tensor,
 ) -> torch.Tensor:
-    """Multiplayer masked softmax CE for 2P-4P + smooth-L1 for 1P Solo."""
+    """Branchless multiplayer masked softmax CE for 2P-4P + smooth-L1 for 1P Solo."""
     vm = valid_mask.to(torch.bool)
-    if not vm.any():
-        return torch.zeros((), device=v_logits.device, dtype=torch.float32)
-
     seats = active_seats.long()
-    is_mp = vm & (seats >= 2)
-    is_solo = vm & (seats == 1)
+    mp_f = (vm & (seats >= 2)).to(torch.float32)
+    solo_f = (vm & (seats == 1)).to(torch.float32)
 
-    total = torch.zeros((), device=v_logits.device, dtype=torch.float32)
-    count = torch.zeros((), device=v_logits.device, dtype=torch.float32)
+    idx = _seat_idx_tensor(v_logits.device)
+    seat_ok = idx < seats.unsqueeze(1)
+    safe_seat_ok = seat_ok | (idx == 0)
+    v_f32 = v_logits.to(torch.float32)
+    masked_l = v_f32.masked_fill(~safe_seat_ok, MASKED_LOGIT)
+    log_p = F.log_softmax(masked_l, dim=-1)
+    t_mp = targets.to(torch.float32) * seat_ok.to(torch.float32)
+    ce = -(t_mp * log_p).sum(dim=-1)
 
-    if is_mp.any():
-        idx = torch.arange(4, device=v_logits.device).unsqueeze(0)
-        seat_ok = idx < seats.unsqueeze(1)
-        masked_l = v_logits.to(torch.float32).masked_fill(~seat_ok, MASKED_LOGIT)
-        log_p = F.log_softmax(masked_l, dim=-1)
-        t_mp = targets.to(torch.float32) * seat_ok.to(torch.float32)
-        ce = -(t_mp * log_p).sum(dim=-1)
-        mp_f = is_mp.to(torch.float32)
-        total = total + (ce * mp_f).sum()
-        count = count + mp_f.sum()
-
-    if is_solo.any():
-        pred = v_logits[:, 0].to(torch.float32)
-        targ = targets[:, 0].to(torch.float32)
-        sl1 = F.smooth_l1_loss(pred, targ, reduction="none")
-        solo_f = is_solo.to(torch.float32)
-        total = total + (sl1 * solo_f).sum()
-        count = count + solo_f.sum()
-
-    return total / count.clamp_min(1.0)
+    sl1 = F.smooth_l1_loss(v_f32[:, 0], targets[:, 0].to(torch.float32), reduction="none")
+    total = (ce * mp_f).sum() + (sl1 * solo_f).sum()
+    count = (mp_f.sum() + solo_f.sum()).clamp_min(1.0)
+    return total / count
 
 
 def masked_pmf_loss(
@@ -170,11 +228,9 @@ def masked_pmf_loss(
     valid_mask: torch.Tensor,
     sigma: float = 7.5,
 ) -> torch.Tensor:
-    """40-bin HL-Gauss cross-entropy over active player seats."""
+    """Branchless 40-bin HL-Gauss cross-entropy over active player seats."""
     vm = valid_mask.to(torch.bool)
-    if not vm.any():
-        return torch.zeros((), device=pmf_logits.device, dtype=torch.float32)
-    idx = torch.arange(4, device=pmf_logits.device).unsqueeze(0)
+    idx = _seat_idx_tensor(pmf_logits.device)
     seat_ok = (idx < active_seats.long().unsqueeze(1)) & vm.unsqueeze(1)
     targets = hl_gauss_targets(final_scores, sigma=sigma)
     log_p = F.log_softmax(pmf_logits.to(torch.float32), dim=-1)
@@ -432,8 +488,14 @@ def _select_device(requested: str) -> torch.device:
 def _select_amp_dtype(device: torch.device, use_amp: bool) -> tuple[bool, torch.dtype, bool]:
     if not use_amp or device.type != "cuda":
         return (False, torch.float32, False)
-    if torch.cuda.is_bf16_supported():
-        return (True, torch.bfloat16, False)
+    major, _minor = torch.cuda.get_device_capability(device)
+    if major >= 8:
+        try:
+            native_bf16 = bool(torch.cuda.is_bf16_supported(including_emulation=False))
+        except TypeError:
+            native_bf16 = bool(torch.cuda.is_bf16_supported())
+        if native_bf16:
+            return (True, torch.bfloat16, False)
     return (True, torch.float16, True)
 
 
@@ -585,12 +647,14 @@ def _value_vec_from_heads(
 ) -> torch.Tensor:
     """Returns player-relative value vectors `[B, 4]` (win probs for 2P-4P, raw scalar in col 0 for 1P)."""
     seats = active_seats.long()
-    idx = torch.arange(4, device=v_logits.device).unsqueeze(0)
+    idx = _seat_idx_tensor(v_logits.device)
     seat_ok = idx < seats.unsqueeze(1)
-    probs = F.softmax(v_logits.to(torch.float32).masked_fill(~seat_ok, MASKED_LOGIT), dim=-1)
+    safe_seat_ok = seat_ok | (idx == 0)
+    v_f32 = v_logits.to(torch.float32)
+    probs = F.softmax(v_f32.masked_fill(~safe_seat_ok, MASKED_LOGIT), dim=-1)
     probs = probs * seat_ok.to(torch.float32)
     solo_vec = torch.zeros_like(probs)
-    solo_vec[:, 0] = v_logits[:, 0].to(torch.float32)
+    solo_vec[:, 0] = v_f32[:, 0]
     return torch.where((seats >= 2).unsqueeze(1), probs, solo_vec)
 
 
@@ -610,6 +674,7 @@ def train_ppo(cfg: TrainConfig) -> dict[str, Any]:
     np.random.seed(cfg.seed)
 
     device = _select_device(cfg.device)
+    _configure_cuda_backend(device)
     amp_enabled, amp_dtype, use_scaler = _select_amp_dtype(device, cfg.amp)
     scaler = torch.amp.GradScaler("cuda", enabled=use_scaler)
 
@@ -639,8 +704,8 @@ def train_ppo(cfg: TrainConfig) -> dict[str, Any]:
             opp_models.append(om)
     active_opp_meta: list[tuple[str, str]] = []  # slot -> (tier, entry_name)
 
-    optimizer = torch.optim.AdamW(
-        model.parameters(), lr=cfg.lr, weight_decay=cfg.weight_decay
+    optimizer = _make_adamw(
+        model.parameters(), lr=cfg.lr, weight_decay=cfg.weight_decay, device=device
     )
 
     global_step = 0
@@ -664,9 +729,8 @@ def train_ppo(cfg: TrainConfig) -> dict[str, Any]:
         model.load_state_dict(ckpt["model"])
         ema_model.load_state_dict(ckpt.get("ema_model", ckpt["model"]))
         if "optimizer" in ckpt:
-            optimizer.load_state_dict(ckpt["optimizer"])
-        if "scaler" in ckpt and use_scaler:
-            scaler.load_state_dict(ckpt["scaler"])
+            _load_optimizer_state(optimizer, ckpt["optimizer"], device)
+        _load_scaler_state(scaler, ckpt.get("scaler"), use_scaler)
         global_step = int(ckpt.get("global_step", 0))
         update_idx = int(ckpt.get("update_idx", 0))
         if ckpt.get("best_metric") is not None:
@@ -1315,26 +1379,21 @@ def train_ppo(cfg: TrainConfig) -> dict[str, Any]:
                         v_aft_loss = torch.zeros((), device=device)
                         pmf_aft_loss = torch.zeros((), device=device)
 
-                    # KataGo-style auxiliary losses on terminal-labeled rows.
-                    if mb_term.any():
-                        seat_idx = torch.arange(4, device=device).unsqueeze(0)
-                        seat_ok = (seat_idx < mb_obs["active_seats"].long().unsqueeze(1)) & mb_term.unsqueeze(1)
-                        seat_w = seat_ok.to(torch.float32)
-                        seat_denom = seat_w.sum().clamp_min(1.0)
+                    # Branchless KataGo-style auxiliary losses on terminal-labeled rows.
+                    seat_idx = _seat_idx_tensor(device)
+                    seat_ok = (seat_idx < mb_obs["active_seats"].long().unsqueeze(1)) & mb_term.unsqueeze(1)
+                    seat_w = seat_ok.to(torch.float32)
+                    seat_denom = seat_w.sum().clamp_min(1.0)
 
-                        cat_err = (out["aux_cat_scores"].to(torch.float32) - mb_cat / 50.0).pow(2).mean(dim=-1)
-                        aux_cat_loss = (cat_err * seat_w).sum() / seat_denom
+                    cat_err = (out["aux_cat_scores"].to(torch.float32) - mb_cat / 50.0).pow(2).mean(dim=-1)
+                    aux_cat_loss = (cat_err * seat_w).sum() / seat_denom
 
-                        cube_err = (out["aux_final_cubes"].to(torch.float32) - mb_cube / 20.0).pow(2)
-                        aux_cube_loss = (cube_err * seat_w).sum() / seat_denom
+                    cube_err = (out["aux_final_cubes"].to(torch.float32) - mb_cube / 20.0).pow(2)
+                    aux_cube_loss = (cube_err * seat_w).sum() / seat_denom
 
-                        term_f = mb_term.to(torch.float32)
-                        turns_err = (out["aux_turns_left"].to(torch.float32) - mb_turns / 40.0).pow(2)
-                        aux_turns_loss = (turns_err * term_f).sum() / term_f.sum().clamp_min(1.0)
-                    else:
-                        aux_cat_loss = torch.zeros((), device=device)
-                        aux_cube_loss = torch.zeros((), device=device)
-                        aux_turns_loss = torch.zeros((), device=device)
+                    term_f = mb_term.to(torch.float32)
+                    turns_err = (out["aux_turns_left"].to(torch.float32) - mb_turns / 40.0).pow(2)
+                    aux_turns_loss = (turns_err * term_f).sum() / term_f.sum().clamp_min(1.0)
 
                     aux_total = (
                         cfg.aux_cat_coef * aux_cat_loss
