@@ -5,6 +5,7 @@ pub mod board;
 mod card_tables;
 pub mod cards;
 pub mod geometry;
+pub mod obs;
 pub mod scoring;
 pub mod state;
 
@@ -33,6 +34,12 @@ pub use geometry::{
     NO_HEX, NUM_SIDES, SIDE_A_ACTIVE_MASK, SIDE_A_HEX_COUNT, SIDE_B_ACTIVE_MASK, SIDE_B_HEX_COUNT,
     SIDE_C_ACTIVE_MASK, SIDE_C_HEX_COUNT, SIDE_D_ACTIVE_MASK, SIDE_D_HEX_COUNT,
     SIDE_D_NON_ARID_MASK,
+};
+pub use obs::{
+    encode_obs_v1, encode_obs_v1_into, static_card_props_v1, ObsV1, OBS_CARD_DIM, OBS_CARD_SLOTS,
+    OBS_CARD_VOCAB, OBS_GLOBAL_DIM, OBS_HEX_COUNT, OBS_HEX_DIM, OBS_HOLE_COUNT, OBS_HOLE_DIM,
+    OBS_MODE_DIM, OBS_OPP_ACTIVE_CARDS, OBS_OPP_COUNT, OBS_OPP_DIM, OBS_STATIC_CARD_PROP_DIM,
+    STATIC_CARD_PROPS_V1,
 };
 pub use scoring::{score_animal_card, score_player, solo_suns, ScoreBreakdown};
 pub use state::{
