@@ -41,6 +41,18 @@ SCORE_PMF_STEP = 5.0
 SCORE_PMF_MAX = SCORE_PMF_MIN + SCORE_PMF_STEP * (SCORE_PMF_BINS - 1)  # 215.0
 GLOB_ROUND_NORM_IDX = 19
 
+AFT_OBS_KEYS: tuple[str, ...] = (
+    "hero_hex",
+    "card_ids",
+    "card_feats",
+    "opp_card_ids",
+    "opp_feats",
+    "holes",
+    "global_feats",
+    "side_idx",
+    "active_seats",
+)
+
 _SEAT_IDX_CACHE: dict[tuple[str, int | None], torch.Tensor] = {}
 _HL_EDGES_CACHE: dict[tuple[str, int | None, int, float, float], torch.Tensor] = {}
 
@@ -254,6 +266,33 @@ def _alloc_obs_np(n: int) -> dict[str, np.ndarray]:
     }
 
 
+def _alloc_obs_buffers(
+    n: int, pin_memory: bool
+) -> tuple[dict[str, np.ndarray], dict[str, torch.Tensor]]:
+    """Allocate observation buffers; on CUDA, back NumPy views with pinned host tensors."""
+    if not pin_memory:
+        obs_np = _alloc_obs_np(n)
+        return obs_np, {k: torch.from_numpy(v) for k, v in obs_np.items()}
+    specs: dict[str, tuple[tuple[int, ...], torch.dtype]] = {
+        "hero_hex": ((n, OBS_HEX_COUNT, OBS_HEX_DIM), torch.float32),
+        "card_ids": ((n, OBS_CARD_SLOTS), torch.uint8),
+        "card_feats": ((n, OBS_CARD_SLOTS, OBS_CARD_DIM), torch.float32),
+        "opp_card_ids": ((n, OBS_OPP_COUNT, OBS_OPP_ACTIVE_CARDS), torch.uint8),
+        "opp_feats": ((n, OBS_OPP_COUNT, OBS_OPP_DIM), torch.float32),
+        "holes": ((n, OBS_HOLE_COUNT, OBS_HOLE_DIM), torch.float32),
+        "global_feats": ((n, OBS_GLOBAL_DIM), torch.float32),
+        "side_idx": ((n,), torch.uint8),
+        "active_seats": ((n,), torch.uint8),
+        "action_mask": ((n, 283), torch.uint8),
+    }
+    obs_pin = {
+        k: torch.zeros(shape, dtype=dtype, pin_memory=True)
+        for k, (shape, dtype) in specs.items()
+    }
+    obs_np = {k: t.numpy() for k, t in obs_pin.items()}
+    return obs_np, obs_pin
+
+
 def _alloc_step_np(n: int) -> dict[str, np.ndarray]:
     return {
         "done": np.zeros((n,), dtype=np.uint8),
@@ -449,6 +488,194 @@ def _rotate_abs_to_rel(vec: np.ndarray, active_player: int, num_players: int) ->
     return out
 
 
+def _build_seat_rotation_tables() -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    rel_to_abs = np.zeros((5, 4, 4), dtype=np.intp)
+    abs_to_rel = np.zeros((5, 4, 4), dtype=np.intp)
+    valid = np.zeros((5, 4, 4), dtype=np.float32)
+    for n_p in range(1, 5):
+        for ap in range(4):
+            for s in range(n_p):
+                valid[n_p, ap, s] = 1.0
+                abs_to_rel[n_p, ap, s] = (ap + s) % n_p
+                rel_to_abs[n_p, ap, s] = (s - ap) % n_p
+    return rel_to_abs, abs_to_rel, valid
+
+
+_REL_TO_ABS_IDX, _ABS_TO_REL_IDX, _SEAT_VALID_MASK = _build_seat_rotation_tables()
+
+
+def _rotate_batch_4(
+    vecs: np.ndarray,
+    ap: np.ndarray,
+    np_cnt: np.ndarray,
+    *,
+    to_abs: bool,
+) -> np.ndarray:
+    """Vectorized seat rotation for `[N, 4]` or `[N, 4, C]` arrays."""
+    n = vecs.shape[0]
+    np_c = np.clip(np_cnt, 0, 4)
+    ap_c = np.clip(ap, 0, 3)
+    tbl = _REL_TO_ABS_IDX if to_abs else _ABS_TO_REL_IDX
+    idx = tbl[np_c, ap_c]
+    mask = _SEAT_VALID_MASK[np_c, ap_c]
+    rows = np.arange(n)[:, None]
+    if vecs.ndim == 2:
+        return vecs[rows, idx] * mask
+    return vecs[rows, idx] * mask[:, :, None]
+
+
+def compute_gae_and_targets(
+    *,
+    rb_active_seats: np.ndarray,
+    rb_active_player: np.ndarray,
+    rb_val: np.ndarray,
+    rb_done: np.ndarray,
+    rb_has_after: np.ndarray,
+    rb_after_val: np.ndarray,
+    rb_after_val_vec: np.ndarray,
+    rb_after_seat: np.ndarray,
+    rb_term_win: np.ndarray,
+    rb_term_scores: np.ndarray,
+    rb_term_cats: np.ndarray,
+    rb_term_cubes: np.ndarray,
+    next_val_vecs_rel: np.ndarray,
+    next_ap: np.ndarray,
+    next_active_seats: np.ndarray,
+    gamma: float,
+    gae_lambda: float,
+    lambda_refill: float,
+    lambda_round: float,
+) -> dict[str, np.ndarray]:
+    """Vectorized backward Afterstate-GAE + full-vector TD(lambda) + terminal target backfill."""
+    t_steps, n_envs = rb_val.shape
+    env_arange = np.arange(n_envs)
+    seat_arange = np.arange(4)[None, :]
+
+    adv_np = np.zeros((t_steps, n_envs), dtype=np.float32)
+    has_term_target = np.zeros((t_steps, n_envs), dtype=np.bool_)
+    dec_win_targ = np.zeros((t_steps, n_envs, 4), dtype=np.float32)
+    dec_score_targ = np.zeros((t_steps, n_envs, 4), dtype=np.float32)
+    dec_cat_targ = np.zeros((t_steps, n_envs, 4, 9), dtype=np.float32)
+    dec_cube_targ = np.zeros((t_steps, n_envs, 4), dtype=np.float32)
+    dec_turns_left = np.zeros((t_steps, n_envs), dtype=np.float32)
+
+    aft_win_targ = np.zeros((t_steps, n_envs, 4), dtype=np.float32)
+    aft_score_targ = np.zeros((t_steps, n_envs, 4), dtype=np.float32)
+    aft_has_val = np.zeros((t_steps, n_envs), dtype=np.bool_)
+    aft_has_term = np.zeros((t_steps, n_envs), dtype=np.bool_)
+
+    gae_by_seat = np.zeros((n_envs, 4), dtype=np.float32)
+    next_v_abs = _rotate_batch_4(next_val_vecs_rel, next_ap, next_active_seats, to_abs=True)
+    next_v_by_seat = next_v_abs.copy()
+    v_targ_abs = next_v_abs.copy()
+
+    cur_has_term = np.zeros(n_envs, dtype=np.bool_)
+    cur_win = np.zeros((n_envs, 4), dtype=np.float32)
+    cur_scores = np.zeros((n_envs, 4), dtype=np.float32)
+    cur_cats = np.zeros((n_envs, 4, 9), dtype=np.float32)
+    cur_cubes = np.zeros((n_envs, 4), dtype=np.float32)
+    cur_turns_rem = np.zeros(n_envs, dtype=np.float32)
+
+    for t in range(t_steps - 1, -1, -1):
+        np_t = rb_active_seats[t].astype(np.intp, copy=False)
+        ap_t = rb_active_player[t].astype(np.intp, copy=False)
+        done_t = rb_done[t] != 0
+
+        if done_t.any():
+            d_idx = np.flatnonzero(done_t)
+            cur_has_term[d_idx] = True
+            cur_win[d_idx] = rb_term_win[t, d_idx]
+            cur_scores[d_idx] = rb_term_scores[t, d_idx]
+            cur_cats[d_idx] = rb_term_cats[t, d_idx]
+            cur_cubes[d_idx] = rb_term_cubes[t, d_idx]
+            cur_turns_rem[d_idx] = 0.0
+            gae_by_seat[d_idx] = 0.0
+
+            np_d = np_t[d_idx]
+            seat_ok_d = (seat_arange < np_d[:, None]).astype(np.float32)
+            tv_mp = cur_win[d_idx] * seat_ok_d
+            tv_solo = np.zeros_like(tv_mp)
+            tv_solo[:, 0] = cur_scores[d_idx, 0] / 150.0
+            tv_vec = np.where((np_d >= 2)[:, None], tv_mp, tv_solo)
+            next_v_by_seat[d_idx] = tv_vec
+            v_targ_abs[d_idx] = tv_vec
+
+        # 100% of decision rows receive full-vector TD(lambda) value supervision.
+        dec_win_targ[t] = _rotate_batch_4(v_targ_abs, ap_t, np_t, to_abs=False)
+
+        if cur_has_term.any():
+            has_term_target[t] = cur_has_term
+            ht = np.flatnonzero(cur_has_term)
+            dec_score_targ[t, ht] = _rotate_batch_4(cur_scores[ht], ap_t[ht], np_t[ht], to_abs=False)
+            dec_cat_targ[t, ht] = _rotate_batch_4(cur_cats[ht], ap_t[ht], np_t[ht], to_abs=False)
+            dec_cube_targ[t, ht] = _rotate_batch_4(cur_cubes[ht], ap_t[ht], np_t[ht], to_abs=False)
+            dec_turns_left[t, ht] = cur_turns_rem[ht]
+
+        has_aft_t = rb_has_after[t] != 0
+        if has_aft_t.any():
+            ai = np.flatnonzero(has_aft_t)
+            aft_s_ai = rb_after_seat[t, ai].astype(np.intp, copy=False)
+            aft_has_val[t, ai] = True
+            aft_win_targ[t, ai] = _rotate_batch_4(v_targ_abs[ai], aft_s_ai, np_t[ai], to_abs=False)
+
+            ai_term = ai[cur_has_term[ai]]
+            if ai_term.size > 0:
+                aft_has_term[t, ai_term] = True
+                aft_score_targ[t, ai_term] = _rotate_batch_4(
+                    cur_scores[ai_term],
+                    rb_after_seat[t, ai_term].astype(np.intp, copy=False),
+                    np_t[ai_term],
+                    to_abs=False,
+                )
+                cur_turns_rem[ai_term] += 1.0
+
+            ai_not_done = ai[~done_t[ai]]
+            if ai_not_done.size > 0:
+                v_targ_abs[ai_not_done] = (
+                    (1.0 - lambda_round) * rb_after_val_vec[t, ai_not_done]
+                    + lambda_round * v_targ_abs[ai_not_done]
+                )
+
+        # Afterstate-GAE backup for active player `ap_t`.
+        v_cur = rb_val[t]
+        next_v_ap = next_v_by_seat[env_arange, ap_t]
+        gae_prev = gae_by_seat[env_arange, ap_t]
+
+        r_t = np.where(np_t >= 2, cur_win[env_arange, ap_t], cur_scores[:, 0] / 150.0)
+        gae_done = r_t - v_cur
+
+        v_aft = rb_after_val[t]
+        delta_dec = gamma * v_aft - v_cur
+        delta_aft = gamma * next_v_ap - v_aft
+        gae_aft = delta_dec + gamma * lambda_refill * (
+            delta_aft + gamma * gae_lambda * gae_prev
+        )
+
+        gae_std = (gamma * next_v_ap - v_cur) + gamma * gae_lambda * gae_prev
+
+        is_aft_same = (~done_t) & has_aft_t & (rb_after_seat[t] == ap_t)
+        new_gae = np.where(done_t, gae_done, np.where(is_aft_same, gae_aft, gae_std)).astype(
+            np.float32
+        )
+        gae_by_seat[env_arange, ap_t] = new_gae
+        adv_np[t] = new_gae
+        next_v_by_seat[env_arange, ap_t] = v_cur
+
+    return {
+        "adv_np": adv_np,
+        "has_term_target": has_term_target,
+        "dec_win_targ": dec_win_targ,
+        "dec_score_targ": dec_score_targ,
+        "dec_cat_targ": dec_cat_targ,
+        "dec_cube_targ": dec_cube_targ,
+        "dec_turns_left": dec_turns_left,
+        "aft_win_targ": aft_win_targ,
+        "aft_score_targ": aft_score_targ,
+        "aft_has_val": aft_has_val,
+        "aft_has_term": aft_has_term,
+    }
+
+
 def _obs_np_to_torch(
     obs: dict[str, np.ndarray], device: torch.device, indices: np.ndarray | None = None
 ) -> dict[str, torch.Tensor]:
@@ -583,6 +810,8 @@ class TrainConfig:
     device: str = "auto"
     amp: bool = True
     compile: bool = False
+    compile_mode: str = "default"
+    profile_perf: bool = False
     seed: int = 42
     num_envs: int = 256
     num_steps: int = 64
@@ -756,8 +985,23 @@ def train_ppo(cfg: TrainConfig) -> dict[str, Any]:
     py_rng = random.Random(env_seed)
 
     train_model: nn.Module = model
+    hero_eval_model: nn.Module = model
+    ema_eval_model: nn.Module = ema_model
+    opp_eval_models: list[nn.Module] = list(opp_models)
+    use_cudagraphs = (
+        cfg.compile and device.type == "cuda" and cfg.compile_mode == "reduce-overhead"
+    )
     if cfg.compile and device.type == "cuda":
-        train_model = torch.compile(model)
+        train_model = torch.compile(
+            model,
+            mode=cfg.compile_mode,
+            dynamic=(cfg.compile_mode != "reduce-overhead"),
+        )
+        hero_eval_model = train_model
+        ema_eval_model = torch.compile(ema_model, mode="default", dynamic=True)
+        opp_eval_models = [
+            torch.compile(om, mode="default", dynamic=True) for om in opp_models
+        ]
 
     env = hp.HarmoniesVecEnv(
         num_envs=cfg.num_envs,
@@ -787,37 +1031,39 @@ def train_ppo(cfg: TrainConfig) -> dict[str, Any]:
             om.load_state_dict(entry.state_dict)
             active_opp_meta.append((tier, entry.name))
 
+    # Tier IDs: 0=mirror, 1=pfsp_opp, 2=greedy.
+    env_tier_id = np.zeros(n_envs, dtype=np.int8)
+    env_opp_slot_np = np.full(n_envs, -1, dtype=np.int16)
+    env_hero_seats = np.zeros(n_envs, dtype=np.int32)
+
     def _assign_env_opponent(env_i: int, num_p: int) -> None:
         if not cfg.pfsp or num_p < 2:
-            env_tiers[env_i] = "mirror"
-            env_opp_slots[env_i] = -1
+            env_tier_id[env_i] = 0
+            env_opp_slot_np[env_i] = -1
             env_hero_seats[env_i] = 0
             return
         t_name, _ = pool.sample_tier(py_rng)
         if t_name in ("recent", "anchor") and active_opp_meta:
             matching = [s for s, (tr, _) in enumerate(active_opp_meta) if tr == t_name]
             slot = py_rng.choice(matching) if matching else py_rng.randrange(len(active_opp_meta))
-            env_tiers[env_i] = active_opp_meta[slot][0]
-            env_opp_slots[env_i] = slot
+            env_tier_id[env_i] = 1
+            env_opp_slot_np[env_i] = slot
             env_hero_seats[env_i] = py_rng.randrange(num_p)
         elif t_name == "greedy":
-            env_tiers[env_i] = "greedy"
-            env_opp_slots[env_i] = -1
+            env_tier_id[env_i] = 2
+            env_opp_slot_np[env_i] = -1
             env_hero_seats[env_i] = py_rng.randrange(num_p)
         else:
-            env_tiers[env_i] = "mirror"
-            env_opp_slots[env_i] = -1
+            env_tier_id[env_i] = 0
+            env_opp_slot_np[env_i] = -1
             env_hero_seats[env_i] = 0
 
     _refresh_resident_opponents()
-    env_tiers: list[str] = ["mirror"] * n_envs
-    env_opp_slots: list[int] = [-1] * n_envs
-    env_hero_seats = np.zeros(n_envs, dtype=np.int32)
     env_np = env.env_num_players()
     for i in range(n_envs):
         _assign_env_opponent(i, int(env_np[i]))
 
-    cur_obs = _alloc_obs_np(n_envs)
+    cur_obs, cur_obs_pin = _alloc_obs_buffers(n_envs, pin_memory=(device.type == "cuda"))
     step_buf = _alloc_step_np(n_envs)
     env.encode_into(**cur_obs)
 
@@ -828,7 +1074,6 @@ def train_ppo(cfg: TrainConfig) -> dict[str, Any]:
     rb_actions = np.zeros((t_steps, n_envs), dtype=np.int64)
     rb_logp = np.zeros((t_steps, n_envs), dtype=np.float32)
     rb_val = np.zeros((t_steps, n_envs), dtype=np.float32)
-    rb_val_vec = np.zeros((t_steps, n_envs, 4), dtype=np.float32)
     rb_hero_mask = np.zeros((t_steps, n_envs), dtype=np.bool_)
     rb_active_player = np.zeros((t_steps, n_envs), dtype=np.int32)
     rb_done = np.zeros((t_steps, n_envs), dtype=np.uint8)
@@ -854,6 +1099,12 @@ def train_ppo(cfg: TrainConfig) -> dict[str, Any]:
     rb_term_cats = np.zeros((t_steps, n_envs, 4, 9), dtype=np.float32)
     rb_term_cubes = np.zeros((t_steps, n_envs, 4), dtype=np.float32)
     rb_term_turns = np.zeros((t_steps, n_envs), dtype=np.int32)
+
+    perf_profile_path = out_dir / "perf_profile.jsonl"
+    session_update_idx = 0
+    is_cuda = device.type == "cuda"
+    ema_params_list = list(ema_model.parameters())
+    model_params_list = list(model.parameters())
 
     last_metrics: dict[str, Any] = {}
     human_paths = _resolve_human_eval_paths(
@@ -966,6 +1217,22 @@ def train_ppo(cfg: TrainConfig) -> dict[str, Any]:
                 break
 
             update_idx += 1
+            session_update_idx += 1
+            prof_on = cfg.profile_perf
+            prof_sync = prof_on and is_cuda and (
+                session_update_idx == 2 or session_update_idx % 50 == 0
+            )
+            if prof_on:
+                if prof_sync:
+                    torch.cuda.synchronize()
+                t_upd_start = time.perf_counter()
+                t_roll_hero_ms = 0.0
+                t_roll_pfsp_ms = 0.0
+                t_roll_greedy_ms = 0.0
+                t_roll_env_ms = 0.0
+                t_roll_after_ms = 0.0
+                t_roll_boot_ms = 0.0
+
             lr_now = compute_wsd_lr(
                 global_step,
                 cfg.total_steps,
@@ -983,6 +1250,10 @@ def train_ppo(cfg: TrainConfig) -> dict[str, Any]:
                 _refresh_resident_opponents()
             episodes_finished = 0
             ep_scores_sum = 0.0
+            n_active_opps = len(active_opp_meta)
+
+            if prof_on:
+                t_rollout_start = time.perf_counter()
 
             with torch.no_grad():
                 for t in range(t_steps):
@@ -991,71 +1262,90 @@ def train_ppo(cfg: TrainConfig) -> dict[str, Any]:
                         rb_obs[k][t] = v
                     rb_active_player[t] = ap
 
-                    hero_mask_t = np.zeros(n_envs, dtype=np.bool_)
-                    greedy_idxs: list[int] = []
-                    opp_groups: dict[int, list[int]] = {}
-                    for i in range(n_envs):
-                        tier = env_tiers[i]
-                        if tier == "mirror" or int(ap[i]) == int(env_hero_seats[i]):
-                            hero_mask_t[i] = True
-                        elif tier == "greedy":
-                            greedy_idxs.append(i)
-                        else:
-                            slot = env_opp_slots[i]
-                            if 0 <= slot < len(active_opp_meta):
-                                opp_groups.setdefault(slot, []).append(i)
-                            else:
-                                hero_mask_t[i] = True
-
+                    is_mirror = env_tier_id == 0
+                    is_hero_turn = ap == env_hero_seats
+                    is_greedy_turn = (env_tier_id == 2) & (~is_hero_turn)
+                    valid_slot = (env_opp_slot_np >= 0) & (env_opp_slot_np < n_active_opps)
+                    is_pfsp_turn = (env_tier_id == 1) & (~is_hero_turn) & valid_slot
+                    hero_mask_t = is_mirror | is_hero_turn | ((env_tier_id == 1) & (~valid_slot))
                     rb_hero_mask[t] = hero_mask_t
 
-                    obs_t = _obs_np_to_torch(cur_obs, device)
+                    if prof_on:
+                        ts0 = time.perf_counter()
+                    obs_t = {
+                        k: v.to(device, non_blocking=True) for k, v in cur_obs_pin.items()
+                    }
+                    if use_cudagraphs:
+                        torch.compiler.cudagraph_mark_step_begin()
                     with torch.amp.autocast(
                         device.type, enabled=amp_enabled, dtype=amp_dtype
                     ):
-                        out = model(**obs_t, return_aux=False)
+                        out = hero_eval_model(**obs_t, return_aux=False)
                     logits = out["policy_logits"].to(torch.float32)
                     log_probs = F.log_softmax(logits, dim=-1)
                     probs = log_probs.exp()
-                    sampled = torch.multinomial(probs, num_samples=1).squeeze(-1)
-                    chosen_logp = log_probs.gather(1, sampled.unsqueeze(-1)).squeeze(-1)
-                    val_vecs_rel = (
-                        _value_vec_from_heads(out["v_dec_win"], obs_t["active_seats"])
-                        .cpu()
-                        .numpy()
-                        .astype(np.float32)
+                    actions_gpu = torch.multinomial(probs, num_samples=1).squeeze(-1)
+                    chosen_logp = log_probs.gather(1, actions_gpu.unsqueeze(-1)).squeeze(-1)
+                    val_scalar_gpu = _scalar_value_from_heads(
+                        out["v_dec_win"], obs_t["active_seats"]
                     )
+                    if prof_on:
+                        if prof_sync:
+                            torch.cuda.synchronize()
+                        t_roll_hero_ms += (time.perf_counter() - ts0) * 1000.0
 
-                    actions_np = sampled.cpu().numpy().astype(np.uint16)
+                    # Slice obs_t on GPU for active PFSP opponent slots (zero extra CPU->GPU obs copies).
+                    if prof_on:
+                        ts0 = time.perf_counter()
+                    if is_pfsp_turn.any():
+                        for slot in range(n_active_opps):
+                            slot_idxs = np.flatnonzero(is_pfsp_turn & (env_opp_slot_np == slot))
+                            if slot_idxs.size == 0:
+                                continue
+                            idx_t = torch.from_numpy(slot_idxs).to(
+                                device=device, dtype=torch.long, non_blocking=True
+                            )
+                            o_obs = {k: v.index_select(0, idx_t) for k, v in obs_t.items()}
+                            with torch.amp.autocast(
+                                device.type, enabled=amp_enabled, dtype=amp_dtype
+                            ):
+                                o_out = opp_eval_models[slot](**o_obs, return_aux=False)
+                            o_probs = F.softmax(o_out["policy_logits"].to(torch.float32), dim=-1)
+                            o_acts = torch.multinomial(o_probs, num_samples=1).squeeze(-1)
+                            actions_gpu.index_copy_(0, idx_t, o_acts)
+                    if prof_on:
+                        if prof_sync:
+                            torch.cuda.synchronize()
+                        t_roll_pfsp_ms += (time.perf_counter() - ts0) * 1000.0
+
+                    # Run Rayon GreedyTurnBot on CPU while GPU executes hero + PFSP forwards.
+                    if prof_on:
+                        ts0 = time.perf_counter()
+                    greedy_idxs = np.flatnonzero(is_greedy_turn)
+                    g_acts = (
+                        env.select_greedy_actions(greedy_idxs)
+                        if greedy_idxs.size > 0
+                        else None
+                    )
+                    if prof_on:
+                        t_roll_greedy_ms += (time.perf_counter() - ts0) * 1000.0
+
+                    # Synchronize step outputs back to CPU before step_into mutates cur_obs_pin.
+                    actions_np = actions_gpu.cpu().numpy().astype(np.uint16)
                     logp_np = chosen_logp.cpu().numpy().astype(np.float32)
-                    val_np = val_vecs_rel[:, 0]
-
-                    # Override non-hero opponent actions using resident GPU PFSP slots (zero load_state_dict per step).
-                    if greedy_idxs:
-                        g_arr = np.asarray(greedy_idxs, dtype=np.int64)
-                        g_acts = env.select_greedy_actions(g_arr)
-                        actions_np[g_arr] = g_acts
-
-                    for slot, idxs in opp_groups.items():
-                        idx_arr = np.asarray(idxs, dtype=np.int64)
-                        o_obs = _obs_np_to_torch(cur_obs, device, indices=idx_arr)
-                        with torch.amp.autocast(
-                            device.type, enabled=amp_enabled, dtype=amp_dtype
-                        ):
-                            o_out = opp_models[slot](**o_obs, return_aux=False)
-                        o_probs = F.softmax(o_out["policy_logits"].to(torch.float32), dim=-1)
-                        o_acts = torch.multinomial(o_probs, num_samples=1).squeeze(-1)
-                        actions_np[idx_arr] = o_acts.cpu().numpy().astype(np.uint16)
+                    val_np = val_scalar_gpu.cpu().numpy().astype(np.float32)
+                    if g_acts is not None:
+                        actions_np[greedy_idxs] = g_acts
 
                     rb_actions[t] = actions_np.astype(np.int64)
                     rb_logp[t] = logp_np
                     rb_val[t] = val_np
-                    for i in range(n_envs):
-                        rb_val_vec[t, i] = _rotate_rel_to_abs(
-                            val_vecs_rel[i], int(ap[i]), int(cur_obs["active_seats"][i])
-                        )
 
+                    if prof_on:
+                        ts0 = time.perf_counter()
                     env.step_into(actions_np, **cur_obs, **step_buf)
+                    if prof_on:
+                        t_roll_env_ms += (time.perf_counter() - ts0) * 1000.0
 
                     rb_done[t] = step_buf["done"]
                     rb_has_after[t] = step_buf["has_afterstate"]
@@ -1067,47 +1357,25 @@ def train_ppo(cfg: TrainConfig) -> dict[str, Any]:
                     rb_term_turns[t] = step_buf["episode_turns"]
 
                     after_idxs = np.flatnonzero(step_buf["has_afterstate"])
-                    if len(after_idxs) > 0:
+                    if after_idxs.size > 0:
                         for k in rb_after_obs:
                             rb_after_obs[k][t, after_idxs] = step_buf[f"after_{k}"][after_idxs]
-                        a_obs_t = {
-                            k: torch.from_numpy(step_buf[f"after_{k}"][after_idxs]).to(
-                                device, non_blocking=True
-                            )
-                            for k in rb_after_obs
-                        }
-                        with torch.amp.autocast(
-                            device.type, enabled=amp_enabled, dtype=amp_dtype
-                        ):
-                            a_out = model(**a_obs_t, action_mask=None, mask_illegal=False, return_aux=False)
-                        a_vecs_rel = (
-                            _value_vec_from_heads(a_out["v_after_win"], a_obs_t["active_seats"])
-                            .cpu()
-                            .numpy()
-                            .astype(np.float32)
-                        )
-                        rb_after_val[t, after_idxs] = a_vecs_rel[:, 0]
-                        for j, env_idx in enumerate(after_idxs):
-                            rb_after_val_vec[t, env_idx] = _rotate_rel_to_abs(
-                                a_vecs_rel[j],
-                                int(step_buf["afterstate_seat"][env_idx]),
-                                int(step_buf["after_active_seats"][env_idx]),
-                            )
 
                     done_idxs = np.flatnonzero(step_buf["done"])
-                    if len(done_idxs) > 0:
+                    if done_idxs.size > 0:
                         env_np_new = env.env_num_players()
                         for idx in done_idxs:
                             episodes_finished += 1
                             np_prev = int(rb_obs["active_seats"][t, idx])
                             hs = int(env_hero_seats[idx])
-                            if np_prev >= 2 and env_tiers[idx] != "mirror":
-                                if env_tiers[idx] == "greedy":
+                            tid = int(env_tier_id[idx])
+                            if np_prev >= 2 and tid != 0:
+                                if tid == 2:
                                     pool.update_wr_by_name(
                                         "greedy", "", float(step_buf["win_targets"][idx, hs])
                                     )
                                 else:
-                                    slot = env_opp_slots[idx]
+                                    slot = int(env_opp_slot_np[idx])
                                     if 0 <= slot < len(active_opp_meta):
                                         tr, ename = active_opp_meta[slot]
                                         pool.update_wr_by_name(
@@ -1117,9 +1385,15 @@ def train_ppo(cfg: TrainConfig) -> dict[str, Any]:
                             _assign_env_opponent(int(idx), int(env_np_new[idx]))
 
                 # Full 4-seat bootstrap value vectors for trailing incomplete episodes.
-                next_obs_t = _obs_np_to_torch(cur_obs, device)
+                if prof_on:
+                    ts0 = time.perf_counter()
+                next_obs_t = {
+                    k: v.to(device, non_blocking=True) for k, v in cur_obs_pin.items()
+                }
+                if use_cudagraphs:
+                    torch.compiler.cudagraph_mark_step_begin()
                 with torch.amp.autocast(device.type, enabled=amp_enabled, dtype=amp_dtype):
-                    next_out = model(**next_obs_t, return_aux=False)
+                    next_out = hero_eval_model(**next_obs_t, return_aux=False)
                 next_val_vecs_rel = (
                     _value_vec_from_heads(next_out["v_dec_win"], next_obs_t["active_seats"])
                     .cpu()
@@ -1127,151 +1401,181 @@ def train_ppo(cfg: TrainConfig) -> dict[str, Any]:
                     .astype(np.float32)
                 )
                 next_ap = env.active_players()
+                if prof_on:
+                    if prof_sync:
+                        torch.cuda.synchronize()
+                    t_roll_boot_ms = (time.perf_counter() - ts0) * 1000.0
 
-            # Backward pass: Afterstate-GAE + full-vector TD(lambda) value targets + terminal aux targets.
-            adv_np = np.zeros((t_steps, n_envs), dtype=np.float32)
-            has_term_target = np.zeros((t_steps, n_envs), dtype=np.bool_)
-            dec_win_targ = np.zeros((t_steps, n_envs, 4), dtype=np.float32)
-            dec_score_targ = np.zeros((t_steps, n_envs, 4), dtype=np.float32)
-            dec_cat_targ = np.zeros((t_steps, n_envs, 4, 9), dtype=np.float32)
-            dec_cube_targ = np.zeros((t_steps, n_envs, 4), dtype=np.float32)
-            dec_turns_left = np.zeros((t_steps, n_envs), dtype=np.float32)
-
-            aft_win_targ = np.zeros((t_steps, n_envs, 4), dtype=np.float32)
-            aft_score_targ = np.zeros((t_steps, n_envs, 4), dtype=np.float32)
-            aft_has_val = np.zeros((t_steps, n_envs), dtype=np.bool_)
-            aft_has_term = np.zeros((t_steps, n_envs), dtype=np.bool_)
-
-            for i in range(n_envs):
-                gae_by_seat = np.zeros(4, dtype=np.float32)
-                next_v_abs = _rotate_rel_to_abs(
-                    next_val_vecs_rel[i], int(next_ap[i]), int(cur_obs["active_seats"][i])
-                )
-                next_v_by_seat = next_v_abs.copy()
-                v_targ_abs = next_v_abs.copy()
-
-                cur_has_term = False
-                cur_win = np.zeros(4, dtype=np.float32)
-                cur_scores = np.zeros(4, dtype=np.float32)
-                cur_cats = np.zeros((4, 9), dtype=np.float32)
-                cur_cubes = np.zeros(4, dtype=np.float32)
-                cur_turns_rem = 0.0
-
-                for t in range(t_steps - 1, -1, -1):
-                    np_t = int(rb_obs["active_seats"][t, i])
-                    ap_t = int(rb_active_player[t, i])
-                    done_t = rb_done[t, i] != 0
-
-                    if done_t:
-                        cur_has_term = True
-                        cur_win = rb_term_win[t, i].copy()
-                        cur_scores = rb_term_scores[t, i].copy()
-                        cur_cats = rb_term_cats[t, i].copy()
-                        cur_cubes = rb_term_cubes[t, i].copy()
-                        cur_turns_rem = 0.0
-                        gae_by_seat.fill(0.0)
-                        v_targ_abs.fill(0.0)
-                        next_v_by_seat.fill(0.0)
-                        for s in range(np_t):
-                            tv = cur_win[s] if np_t >= 2 else (cur_scores[0] / 150.0)
-                            next_v_by_seat[s] = tv
-                            v_targ_abs[s] = tv
-
-                    # 100% of decision rows receive full-vector TD(lambda) value supervision.
-                    dec_win_targ[t, i] = _rotate_abs_to_rel(v_targ_abs, ap_t, np_t)
-
-                    if cur_has_term:
-                        has_term_target[t, i] = True
-                        dec_score_targ[t, i] = _rotate_abs_to_rel(cur_scores, ap_t, np_t)
-                        for r in range(np_t):
-                            abs_s = (ap_t + r) % np_t
-                            dec_cat_targ[t, i, r] = cur_cats[abs_s]
-                            dec_cube_targ[t, i, r] = cur_cubes[abs_s]
-                        dec_turns_left[t, i] = cur_turns_rem
-
-                    has_aft_t = rb_has_after[t, i] != 0
-                    if has_aft_t:
-                        aft_s = int(rb_after_seat[t, i])
-                        aft_has_val[t, i] = True
-                        aft_win_targ[t, i] = _rotate_abs_to_rel(v_targ_abs, aft_s, np_t)
-                        if cur_has_term:
-                            aft_has_term[t, i] = True
-                            aft_score_targ[t, i] = _rotate_abs_to_rel(cur_scores, aft_s, np_t)
-                            cur_turns_rem += 1.0
-                        if not done_t:
-                            # Blend full-vector value target across turn/refill boundary.
-                            v_targ_abs = (
-                                (1.0 - cfg.lambda_round) * rb_after_val_vec[t, i]
-                                + cfg.lambda_round * v_targ_abs
+                # Deferred single-batch GPU evaluation of all captured afterstates (reused in PPO).
+                if prof_on:
+                    ts0 = time.perf_counter()
+                aft_idxs = np.flatnonzero(rb_has_after.reshape(batch_size))
+                n_aft = int(aft_idxs.size)
+                eval_chunk = max(4096, cfg.minibatch_size)
+                if n_aft > 0:
+                    aft_obs_t = {
+                        k: torch.from_numpy(
+                            v.reshape((batch_size,) + v.shape[2:])[aft_idxs]
+                        ).to(device, non_blocking=True)
+                        for k, v in rb_after_obs.items()
+                    }
+                    aft_vecs_parts: list[np.ndarray] = []
+                    for a0 in range(0, n_aft, eval_chunk):
+                        a1 = min(n_aft, a0 + eval_chunk)
+                        a_chunk = {k: v[a0:a1] for k, v in aft_obs_t.items()}
+                        if use_cudagraphs:
+                            torch.compiler.cudagraph_mark_step_begin()
+                        with torch.amp.autocast(
+                            device.type, enabled=amp_enabled, dtype=amp_dtype
+                        ):
+                            a_out = hero_eval_model(
+                                **a_chunk, action_mask=None, mask_illegal=False, return_aux=False
                             )
-
-                    # Afterstate-GAE backup for active player `ap_t`.
-                    if done_t:
-                        r_t = cur_win[ap_t] if np_t >= 2 else (cur_scores[0] / 150.0)
-                        delta = r_t - rb_val[t, i]
-                        gae_by_seat[ap_t] = delta
-                    elif has_aft_t and int(rb_after_seat[t, i]) == ap_t:
-                        v_after = float(rb_after_val[t, i])
-                        delta_dec = cfg.gamma * v_after - rb_val[t, i]
-                        delta_aft = cfg.gamma * next_v_by_seat[ap_t] - v_after
-                        gae_by_seat[ap_t] = delta_dec + cfg.gamma * cfg.lambda_refill * (
-                            delta_aft + cfg.gamma * cfg.gae_lambda * gae_by_seat[ap_t]
+                        aft_vecs_parts.append(
+                            _value_vec_from_heads(a_out["v_after_win"], a_chunk["active_seats"])
+                            .cpu()
+                            .numpy()
+                            .astype(np.float32)
                         )
-                    else:
-                        delta = cfg.gamma * next_v_by_seat[ap_t] - rb_val[t, i]
-                        gae_by_seat[ap_t] = delta + cfg.gamma * cfg.gae_lambda * gae_by_seat[ap_t]
+                    aft_vecs_rel = np.concatenate(aft_vecs_parts, axis=0)
+                    aft_t_idx = aft_idxs // n_envs
+                    aft_e_idx = aft_idxs % n_envs
+                    rb_after_val[aft_t_idx, aft_e_idx] = aft_vecs_rel[:, 0]
+                    rb_after_val_vec[aft_t_idx, aft_e_idx] = _rotate_batch_4(
+                        aft_vecs_rel,
+                        rb_after_seat[aft_t_idx, aft_e_idx],
+                        rb_after_obs["active_seats"][aft_t_idx, aft_e_idx],
+                        to_abs=True,
+                    )
+                else:
+                    aft_obs_t = {}
+                if prof_on:
+                    if prof_sync:
+                        torch.cuda.synchronize()
+                    t_roll_after_ms = (time.perf_counter() - ts0) * 1000.0
+                    t_rollout_total_ms = (time.perf_counter() - t_rollout_start) * 1000.0
 
-                    adv_np[t, i] = gae_by_seat[ap_t]
-                    next_v_by_seat[ap_t] = float(rb_val[t, i])
+            # Vectorized backward pass: Afterstate-GAE + full-vector TD(lambda) + terminal aux targets.
+            if prof_on:
+                ts0 = time.perf_counter()
+            gae_out = compute_gae_and_targets(
+                rb_active_seats=rb_obs["active_seats"],
+                rb_active_player=rb_active_player,
+                rb_val=rb_val,
+                rb_done=rb_done,
+                rb_has_after=rb_has_after,
+                rb_after_val=rb_after_val,
+                rb_after_val_vec=rb_after_val_vec,
+                rb_after_seat=rb_after_seat,
+                rb_term_win=rb_term_win,
+                rb_term_scores=rb_term_scores,
+                rb_term_cats=rb_term_cats,
+                rb_term_cubes=rb_term_cubes,
+                next_val_vecs_rel=next_val_vecs_rel,
+                next_ap=next_ap,
+                next_active_seats=cur_obs["active_seats"],
+                gamma=cfg.gamma,
+                gae_lambda=cfg.gae_lambda,
+                lambda_refill=cfg.lambda_refill,
+                lambda_round=cfg.lambda_round,
+            )
+            adv_np = gae_out["adv_np"]
+            has_term_target = gae_out["has_term_target"]
+            dec_win_targ = gae_out["dec_win_targ"]
+            dec_score_targ = gae_out["dec_score_targ"]
+            dec_cat_targ = gae_out["dec_cat_targ"]
+            dec_cube_targ = gae_out["dec_cube_targ"]
+            dec_turns_left = gae_out["dec_turns_left"]
+            aft_win_targ = gae_out["aft_win_targ"]
+            aft_score_targ = gae_out["aft_score_targ"]
+            aft_has_term = gae_out["aft_has_term"]
+            if prof_on:
+                t_gae_cpu_ms = (time.perf_counter() - ts0) * 1000.0
 
             # Flatten rollout [T, N, ...] -> [B, ...]
+            if prof_on:
+                ts0 = time.perf_counter()
             flat_obs = {
-                k: torch.from_numpy(v.reshape((batch_size,) + v.shape[2:])).to(device)
+                k: torch.from_numpy(v.reshape((batch_size,) + v.shape[2:])).to(
+                    device, non_blocking=True
+                )
                 for k, v in rb_obs.items()
             }
-            flat_actions = torch.from_numpy(rb_actions.reshape(batch_size)).to(device)
-            flat_old_logp = torch.from_numpy(rb_logp.reshape(batch_size)).to(device)
-            flat_adv = torch.from_numpy(adv_np.reshape(batch_size)).to(device)
-            flat_hero_mask = torch.from_numpy(rb_hero_mask.reshape(batch_size)).to(device)
-            flat_has_term = torch.from_numpy(has_term_target.reshape(batch_size)).to(device)
-            flat_win_targ = torch.from_numpy(dec_win_targ.reshape(batch_size, 4)).to(device)
-            flat_score_targ = torch.from_numpy(dec_score_targ.reshape(batch_size, 4)).to(device)
-            flat_cat_targ = torch.from_numpy(dec_cat_targ.reshape(batch_size, 4, 9)).to(device)
-            flat_cube_targ = torch.from_numpy(dec_cube_targ.reshape(batch_size, 4)).to(device)
-            flat_turns_targ = torch.from_numpy(dec_turns_left.reshape(batch_size)).to(device)
+            flat_actions = torch.from_numpy(rb_actions.reshape(batch_size)).to(
+                device, non_blocking=True
+            )
+            flat_old_logp = torch.from_numpy(rb_logp.reshape(batch_size)).to(
+                device, non_blocking=True
+            )
+            flat_adv = torch.from_numpy(adv_np.reshape(batch_size)).to(
+                device, non_blocking=True
+            )
+            flat_hero_mask = torch.from_numpy(rb_hero_mask.reshape(batch_size)).to(
+                device, non_blocking=True
+            )
+            flat_has_term = torch.from_numpy(has_term_target.reshape(batch_size)).to(
+                device, non_blocking=True
+            )
+            flat_win_targ = torch.from_numpy(dec_win_targ.reshape(batch_size, 4)).to(
+                device, non_blocking=True
+            )
+            flat_score_targ = torch.from_numpy(dec_score_targ.reshape(batch_size, 4)).to(
+                device, non_blocking=True
+            )
+            flat_cat_targ = torch.from_numpy(dec_cat_targ.reshape(batch_size, 4, 9)).to(
+                device, non_blocking=True
+            )
+            flat_cube_targ = torch.from_numpy(dec_cube_targ.reshape(batch_size, 4)).to(
+                device, non_blocking=True
+            )
+            flat_turns_targ = torch.from_numpy(dec_turns_left.reshape(batch_size)).to(
+                device, non_blocking=True
+            )
 
             # Normalize advantages over hero_mask entries only.
             if flat_hero_mask.any():
                 h_adv = flat_adv[flat_hero_mask]
                 flat_adv = (flat_adv - h_adv.mean()) / (h_adv.std(unbiased=False) + 1e-8)
 
-            # Compact afterstate batch (all captured afterstates receive V_after; terminal-labeled ones also get PMF).
-            aft_valid_flat = aft_has_val.reshape(batch_size)
-            aft_idxs = np.flatnonzero(aft_valid_flat)
-            n_aft = len(aft_idxs)
+            # Upload afterstate targets (aft_obs_t is already resident on device).
             if n_aft > 0:
-                aft_obs_t = {
-                    k: torch.from_numpy(v.reshape((batch_size,) + v.shape[2:])[aft_idxs]).to(device)
-                    for k, v in rb_after_obs.items()
-                }
-                aft_win_t = torch.from_numpy(aft_win_targ.reshape(batch_size, 4)[aft_idxs]).to(device)
-                aft_score_t = torch.from_numpy(aft_score_targ.reshape(batch_size, 4)[aft_idxs]).to(device)
-                aft_has_term_t = torch.from_numpy(aft_has_term.reshape(batch_size)[aft_idxs]).to(device)
+                aft_win_t = torch.from_numpy(
+                    aft_win_targ.reshape(batch_size, 4)[aft_idxs]
+                ).to(device, non_blocking=True)
+                aft_score_t = torch.from_numpy(
+                    aft_score_targ.reshape(batch_size, 4)[aft_idxs]
+                ).to(device, non_blocking=True)
+                aft_has_term_t = torch.from_numpy(
+                    aft_has_term.reshape(batch_size)[aft_idxs]
+                ).to(device, non_blocking=True)
             else:
-                aft_obs_t = {}
                 aft_win_t = torch.empty((0, 4), device=device)
                 aft_score_t = torch.empty((0, 4), device=device)
                 aft_has_term_t = torch.empty((0,), device=device, dtype=torch.bool)
+            if prof_on:
+                if prof_sync:
+                    torch.cuda.synchronize()
+                t_flatten_h2d_ms = (time.perf_counter() - ts0) * 1000.0
 
-            # Precompute EMA policy log_probs once before update epochs (no grad).
+            # Precompute EMA policy log_probs on hero rows only in large 4096+ chunks.
+            if prof_on:
+                ts0 = time.perf_counter()
             with torch.no_grad():
-                ema_logp_all = torch.empty((batch_size, 283), device=device, dtype=torch.float32)
-                for s0 in range(0, batch_size, cfg.minibatch_size):
-                    s1 = min(batch_size, s0 + cfg.minibatch_size)
-                    mb_obs = {k: v[s0:s1] for k, v in flat_obs.items()}
+                ema_logp_all = torch.zeros((batch_size, 283), device=device, dtype=torch.float32)
+                hero_flat_idx = torch.nonzero(flat_hero_mask, as_tuple=False).squeeze(-1)
+                n_hero_flat = int(hero_flat_idx.shape[0])
+                for s0 in range(0, n_hero_flat, eval_chunk):
+                    h_slice = hero_flat_idx[s0 : s0 + eval_chunk]
+                    mb_obs = {k: v.index_select(0, h_slice) for k, v in flat_obs.items()}
                     with torch.amp.autocast(device.type, enabled=amp_enabled, dtype=amp_dtype):
-                        e_out = ema_model(**mb_obs, return_aux=False)
-                    ema_logp_all[s0:s1] = F.log_softmax(e_out["policy_logits"].to(torch.float32), dim=-1)
+                        e_out = ema_eval_model(**mb_obs, return_aux=False)
+                    ema_logp_all.index_copy_(
+                        0, h_slice, F.log_softmax(e_out["policy_logits"].to(torch.float32), dim=-1)
+                    )
+            if prof_on:
+                if prof_sync:
+                    torch.cuda.synchronize()
+                t_ema_precomp_ms = (time.perf_counter() - ts0) * 1000.0
 
             # Zero per-minibatch GPU syncs: accumulate all scalars on GPU tensors.
             acc_pg = torch.zeros((), device=device)
@@ -1284,6 +1588,8 @@ def train_ppo(cfg: TrainConfig) -> dict[str, Any]:
             acc_clip = torch.zeros((), device=device)
             n_mbs = 0
 
+            if prof_on:
+                t_ppo_start = time.perf_counter()
             model.train()
             for _epoch in range(cfg.update_epochs):
                 perm = torch.randperm(batch_size, device=device)
@@ -1293,6 +1599,7 @@ def train_ppo(cfg: TrainConfig) -> dict[str, Any]:
 
                 for s0 in range(0, batch_size, cfg.minibatch_size):
                     mb = perm[s0 : s0 + cfg.minibatch_size]
+                    b_dec = int(mb.shape[0])
                     mb_obs = {k: v[mb] for k, v in flat_obs.items()}
                     mb_act = flat_actions[mb]
                     mb_old_lp = flat_old_logp[mb]
@@ -1306,11 +1613,62 @@ def train_ppo(cfg: TrainConfig) -> dict[str, Any]:
                     mb_turns = flat_turns_targ[mb]
                     mb_ema_lp = ema_logp_all[mb]
 
+                    has_aft_mb = n_aft > 0 and aft_perm is not None and aft_cursor < n_aft
                     optimizer.zero_grad(set_to_none=True)
-                    with torch.amp.autocast(device.type, enabled=amp_enabled, dtype=amp_dtype):
-                        out = train_model(**mb_obs, return_aux=True)
+                    if use_cudagraphs:
+                        torch.compiler.cudagraph_mark_step_begin()
+                    if has_aft_mb:
+                        assert aft_perm is not None
+                        a_idx = aft_perm[aft_cursor : aft_cursor + aft_mb_size]
+                        aft_cursor += aft_mb_size
+                        a_seats = aft_obs_t["active_seats"][a_idx]
+                        comb_obs = {
+                            k: torch.cat([mb_obs[k], aft_obs_t[k][a_idx]], dim=0)
+                            for k in AFT_OBS_KEYS
+                        }
+                        with torch.amp.autocast(
+                            device.type, enabled=amp_enabled, dtype=amp_dtype
+                        ):
+                            comb_out = train_model(
+                                **comb_obs, action_mask=None, mask_illegal=False, return_aux=True
+                            )
+                        logits = comb_out["policy_logits"][:b_dec].to(torch.float32).masked_fill(
+                            mb_obs["action_mask"] == 0, MASKED_LOGIT
+                        )
+                        v_dec_win = comb_out["v_dec_win"][:b_dec]
+                        pmf_dec = comb_out["pmf_dec"][:b_dec]
+                        aux_cat_pred = comb_out["aux_cat_scores"][:b_dec]
+                        aux_cubes_pred = comb_out["aux_final_cubes"][:b_dec]
+                        aux_turns_pred = comb_out["aux_turns_left"][:b_dec]
 
-                    logits = out["policy_logits"].to(torch.float32)
+                        a_valid = torch.ones((a_idx.shape[0],), device=device, dtype=torch.bool)
+                        v_aft_loss = masked_value_loss(
+                            comb_out["v_after_win"][b_dec:],
+                            aft_win_t[a_idx],
+                            a_seats,
+                            aft_score_t[a_idx],
+                            a_valid,
+                        )
+                        pmf_aft_loss = masked_pmf_loss(
+                            comb_out["pmf_after"][b_dec:],
+                            aft_score_t[a_idx],
+                            a_seats,
+                            aft_has_term_t[a_idx],
+                        )
+                    else:
+                        with torch.amp.autocast(
+                            device.type, enabled=amp_enabled, dtype=amp_dtype
+                        ):
+                            out = train_model(**mb_obs, return_aux=True)
+                        logits = out["policy_logits"].to(torch.float32)
+                        v_dec_win = out["v_dec_win"]
+                        pmf_dec = out["pmf_dec"]
+                        aux_cat_pred = out["aux_cat_scores"]
+                        aux_cubes_pred = out["aux_final_cubes"]
+                        aux_turns_pred = out["aux_turns_left"]
+                        v_aft_loss = torch.zeros((), device=device)
+                        pmf_aft_loss = torch.zeros((), device=device)
+
                     log_p = F.log_softmax(logits, dim=-1)
                     probs = log_p.exp()
                     new_lp = log_p.gather(1, mb_act.unsqueeze(-1)).squeeze(-1)
@@ -1344,40 +1702,13 @@ def train_ppo(cfg: TrainConfig) -> dict[str, Any]:
                     kl_ema = (kl_per_row * hero_f).sum() / hero_f.sum().clamp_min(1.0)
 
                     # Decision value (100% of rows via TD-lambda) + Score-PMF (terminal-labeled rows).
-                    all_valid = torch.ones((mb.shape[0],), device=device, dtype=torch.bool)
+                    all_valid = torch.ones((b_dec,), device=device, dtype=torch.bool)
                     v_dec_loss = masked_value_loss(
-                        out["v_dec_win"], mb_win, mb_obs["active_seats"], mb_score, all_valid
+                        v_dec_win, mb_win, mb_obs["active_seats"], mb_score, all_valid
                     )
                     pmf_dec_loss = masked_pmf_loss(
-                        out["pmf_dec"], mb_score, mb_obs["active_seats"], mb_term
+                        pmf_dec, mb_score, mb_obs["active_seats"], mb_term
                     )
-
-                    # Afterstate value (all captured afterstates) + Score-PMF (terminal-labeled afterstates).
-                    if n_aft > 0 and aft_perm is not None and aft_cursor < n_aft:
-                        a_idx = aft_perm[aft_cursor : aft_cursor + aft_mb_size]
-                        aft_cursor += aft_mb_size
-                        a_mb_obs = {k: v[a_idx] for k, v in aft_obs_t.items()}
-                        with torch.amp.autocast(device.type, enabled=amp_enabled, dtype=amp_dtype):
-                            a_out = train_model(
-                                **a_mb_obs, action_mask=None, mask_illegal=False, return_aux=False
-                            )
-                        a_valid = torch.ones((a_idx.shape[0],), device=device, dtype=torch.bool)
-                        v_aft_loss = masked_value_loss(
-                            a_out["v_after_win"],
-                            aft_win_t[a_idx],
-                            a_mb_obs["active_seats"],
-                            aft_score_t[a_idx],
-                            a_valid,
-                        )
-                        pmf_aft_loss = masked_pmf_loss(
-                            a_out["pmf_after"],
-                            aft_score_t[a_idx],
-                            a_mb_obs["active_seats"],
-                            aft_has_term_t[a_idx],
-                        )
-                    else:
-                        v_aft_loss = torch.zeros((), device=device)
-                        pmf_aft_loss = torch.zeros((), device=device)
 
                     # Branchless KataGo-style auxiliary losses on terminal-labeled rows.
                     seat_idx = _seat_idx_tensor(device)
@@ -1385,14 +1716,14 @@ def train_ppo(cfg: TrainConfig) -> dict[str, Any]:
                     seat_w = seat_ok.to(torch.float32)
                     seat_denom = seat_w.sum().clamp_min(1.0)
 
-                    cat_err = (out["aux_cat_scores"].to(torch.float32) - mb_cat / 50.0).pow(2).mean(dim=-1)
+                    cat_err = (aux_cat_pred.to(torch.float32) - mb_cat / 50.0).pow(2).mean(dim=-1)
                     aux_cat_loss = (cat_err * seat_w).sum() / seat_denom
 
-                    cube_err = (out["aux_final_cubes"].to(torch.float32) - mb_cube / 20.0).pow(2)
+                    cube_err = (aux_cubes_pred.to(torch.float32) - mb_cube / 20.0).pow(2)
                     aux_cube_loss = (cube_err * seat_w).sum() / seat_denom
 
                     term_f = mb_term.to(torch.float32)
-                    turns_err = (out["aux_turns_left"].to(torch.float32) - mb_turns / 40.0).pow(2)
+                    turns_err = (aux_turns_pred.to(torch.float32) - mb_turns / 40.0).pow(2)
                     aux_turns_loss = (turns_err * term_f).sum() / term_f.sum().clamp_min(1.0)
 
                     aux_total = (
@@ -1434,12 +1765,58 @@ def train_ppo(cfg: TrainConfig) -> dict[str, Any]:
                         acc_kl_ema += kl_ema.detach()
                         acc_clip += clipfrac.detach()
                         n_mbs += 1
+            if prof_on:
+                if prof_sync:
+                    torch.cuda.synchronize()
+                t_ppo_update_ms = (time.perf_counter() - t_ppo_start) * 1000.0
 
-            # Update EMA model once per PPO update.
+            # Fused multi-tensor EMA update once per PPO update.
+            if prof_on:
+                ts0 = time.perf_counter()
             with torch.no_grad():
                 d = cfg.ema_decay
-                for p_ema, p_cur in zip(ema_model.parameters(), model.parameters()):
-                    p_ema.data.mul_(d).add_(p_cur.data, alpha=1.0 - d)
+                torch._foreach_mul_(ema_params_list, d)
+                torch._foreach_add_(ema_params_list, model_params_list, alpha=1.0 - d)
+            if prof_on:
+                if prof_sync:
+                    torch.cuda.synchronize()
+                t_ema_update_ms = (time.perf_counter() - ts0) * 1000.0
+                t_pure_train_ms = (time.perf_counter() - t_upd_start) * 1000.0
+                prof_row = {
+                    "update": update_idx,
+                    "session_update": session_update_idx,
+                    "global_step": global_step + batch_size,
+                    "batch_size": batch_size,
+                    "n_envs": n_envs,
+                    "t_steps": t_steps,
+                    "minibatch_size": cfg.minibatch_size,
+                    "n_aft": n_aft,
+                    "amp_dtype": str(amp_dtype),
+                    "compile": bool(cfg.compile),
+                    "compile_mode": cfg.compile_mode,
+                    "cuda_synced": bool(prof_sync),
+                    "t_rollout_total_ms": round(t_rollout_total_ms, 3),
+                    "t_rollout_hero_fwd_ms": round(t_roll_hero_ms, 3),
+                    "t_rollout_pfsp_opp_ms": round(t_roll_pfsp_ms, 3),
+                    "t_rollout_greedy_cpu_ms": round(t_roll_greedy_ms, 3),
+                    "t_rollout_env_step_ms": round(t_roll_env_ms, 3),
+                    "t_rollout_afterstate_ms": round(t_roll_after_ms, 3),
+                    "t_rollout_bootstrap_ms": round(t_roll_boot_ms, 3),
+                    "t_gae_cpu_ms": round(t_gae_cpu_ms, 3),
+                    "t_flatten_h2d_ms": round(t_flatten_h2d_ms, 3),
+                    "t_ema_precomp_ms": round(t_ema_precomp_ms, 3),
+                    "t_ppo_update_ms": round(t_ppo_update_ms, 3),
+                    "t_ema_update_ms": round(t_ema_update_ms, 3),
+                    "t_pure_train_ms": round(t_pure_train_ms, 3),
+                    "sps_pure_train": round(batch_size / max(1e-6, t_pure_train_ms / 1000.0), 1),
+                    "gpu_mem_peak_mb": (
+                        round(torch.cuda.max_memory_allocated(device) / (1024 * 1024), 1)
+                        if is_cuda
+                        else 0.0
+                    ),
+                }
+                with perf_profile_path.open("a", encoding="utf-8") as pf:
+                    pf.write(json.dumps(prof_row) + "\n")
 
             global_step += batch_size
             inv_mb = 1.0 / max(1, n_mbs)
@@ -1630,6 +2007,12 @@ def parse_args(argv: list[str] | None = None) -> TrainConfig:
     p.add_argument("--device", default="auto")
     p.add_argument("--amp", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--compile", action="store_true", default=False)
+    p.add_argument(
+        "--compile-mode",
+        choices=["default", "reduce-overhead", "max-autotune-no-cudagraphs"],
+        default="default",
+    )
+    p.add_argument("--profile-perf", action="store_true", default=False)
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--num-envs", type=int, default=256)
     p.add_argument("--num-steps", type=int, default=64)
@@ -1642,6 +2025,7 @@ def parse_args(argv: list[str] | None = None) -> TrainConfig:
     p.add_argument("--update-epochs", type=int, default=3)
     p.add_argument("--minibatch-size", type=int, default=512)
     p.add_argument("--pfsp", action=argparse.BooleanOptionalAction, default=True)
+    p.add_argument("--pfsp-active-k", type=int, default=4)
     p.add_argument("--snapshot-interval", type=int, default=10)
     p.add_argument("--eval-interval", type=int, default=25)
     p.add_argument("--eval-seeds", type=int, default=20)
@@ -1662,6 +2046,8 @@ def parse_args(argv: list[str] | None = None) -> TrainConfig:
         device=a.device,
         amp=a.amp,
         compile=a.compile,
+        compile_mode=a.compile_mode,
+        profile_perf=a.profile_perf,
         seed=a.seed,
         num_envs=a.num_envs,
         num_steps=a.num_steps,
@@ -1674,6 +2060,7 @@ def parse_args(argv: list[str] | None = None) -> TrainConfig:
         update_epochs=a.update_epochs,
         minibatch_size=a.minibatch_size,
         pfsp=a.pfsp,
+        pfsp_active_k=a.pfsp_active_k,
         snapshot_interval=a.snapshot_interval,
         eval_interval=a.eval_interval,
         eval_seeds=a.eval_seeds,
