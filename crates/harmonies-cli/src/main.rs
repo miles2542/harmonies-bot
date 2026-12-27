@@ -1,3 +1,5 @@
+mod replay_parity;
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::hint::black_box;
@@ -20,12 +22,20 @@ struct CatalogPatternStep {
 
 #[derive(Deserialize)]
 struct CatalogCard {
+    #[serde(rename = "type")]
+    card_type: u8,
     type_arg: u8,
+    #[serde(default)]
+    colors: Vec<u8>,
     #[serde(rename = "pointLocations")]
     point_locations: Vec<u8>,
     pattern: Vec<CatalogPatternStep>,
     #[serde(rename = "isSpirit")]
     is_spirit: bool,
+    #[serde(rename = "isWhisper", default)]
+    is_whisper: bool,
+    #[serde(rename = "isSanctuary", default)]
+    is_sanctuary: bool,
 }
 
 #[derive(Deserialize)]
@@ -128,11 +138,36 @@ fn verify_catalog() -> Result<(), String> {
         if jc.type_arg != rc.type_arg {
             return Err(format!("card {i}: type_arg mismatch"));
         }
+        if jc.card_type != rc.card_type {
+            return Err(format!("card {i}: type mismatch"));
+        }
         if jc.is_spirit != rc.is_spirit {
             return Err(format!("card {i}: isSpirit mismatch"));
         }
+        if jc.is_whisper != rc.is_whisper {
+            return Err(format!("card {i}: isWhisper mismatch"));
+        }
+        if jc.is_sanctuary != rc.is_sanctuary {
+            return Err(format!("card {i}: isSanctuary mismatch"));
+        }
+        let mut expected_colors_mask = 0u8;
+        for &c_arg in &jc.colors {
+            if let Some(col) = harmonies_core::Color::from_bga_type_arg(c_arg) {
+                expected_colors_mask |= 1u8 << (col as u8);
+            }
+        }
+        if expected_colors_mask != rc.colors_mask {
+            return Err(format!(
+                "card {i}: colors_mask mismatch json={expected_colors_mask:#x} core={:#x}",
+                rc.colors_mask
+            ));
+        }
         let rpts: Vec<u8> = rc.point_locations[..rc.point_len as usize].to_vec();
-        if jc.point_locations != rpts {
+        if jc.is_sanctuary {
+            if !rpts.is_empty() {
+                return Err(format!("card {i}: expected empty core pointLocations for Sanctuary"));
+            }
+        } else if jc.point_locations != rpts {
             return Err(format!(
                 "card {i}: pointLocations mismatch json={:?} core={rpts:?}",
                 jc.point_locations
@@ -336,12 +371,15 @@ fn bench() {
         score_iters
     );
 
-    // 2. Full random playouts across 4 configs.
+    // 2. Full random playouts across base, Arena, and Crescendo configs.
     let configs = [
         ("2P Side A Spirit", GameConfig::new(2, BoardSide::SideA, true), 4_000u64),
         ("2P Side B Spirit", GameConfig::new(2, BoardSide::SideB, true), 4_000u64),
         ("4P Side A", GameConfig::new(4, BoardSide::SideA, false), 4_000u64),
         ("1P Solo", GameConfig::new(1, BoardSide::SideA, false), 6_000u64),
+        ("2P Side C Cresc", GameConfig::crescendo(2, BoardSide::SideC, true), 4_000u64),
+        ("2P Side D Cresc", GameConfig::crescendo(2, BoardSide::SideD, true), 4_000u64),
+        ("4P Side C Cresc", GameConfig::crescendo(4, BoardSide::SideC, true), 2_000u64),
     ];
 
     for (label, cfg, games) in configs {
@@ -383,17 +421,21 @@ fn main() {
     let res = match args.get(1).map(|s| s.as_str()) {
         Some("verify-catalog") => verify_catalog(),
         Some("score-parity") => score_parity(),
+        Some("replay-parity") => match args.get(2) {
+            Some(p) => replay_parity::run_replay_parity(p),
+            None => Err("usage: harmonies-cli replay-parity <file-or-dir>".to_string()),
+        },
         Some("bench") => {
             bench();
             Ok(())
         }
         None => {
             println!("harmonies-cli {}", harmonies_core::CRATE_VERSION);
-            println!("subcommands: verify-catalog | score-parity | bench");
+            println!("subcommands: verify-catalog | score-parity | replay-parity <path> | bench");
             Ok(())
         }
         Some(other) => Err(format!(
-            "unknown subcommand '{other}' (expected verify-catalog | score-parity | bench)"
+            "unknown subcommand '{other}' (expected verify-catalog | score-parity | replay-parity | bench)"
         )),
     };
     if let Err(err) = res {

@@ -2,16 +2,17 @@ use std::collections::HashSet;
 use std::mem::size_of;
 
 use harmonies_core::{
-    coord_to_idx, get_card, get_card_placement, legal_cube_hexes_mask, score_player, solo_suns,
-    Action, ActiveCard, Board, BoardSide, Color, GameConfig, GameState, Phase, Rng, StackState,
-    BUILDING_STATE_MASK, END_TURN_ACTION, ILLEGAL, NEIGHBORS, NO_HEX, NUM_ANIMAL_CARDS,
-    NUM_CARDS, NUM_COLORS, PLACE_TRANSITION, TOTAL_TOKENS,
+    coord_to_idx, get_card, get_card_placement, legal_cube_hexes_mask, next_stack_state,
+    score_player, solo_suns, Action, ActiveCard, Board, BoardSide, Color, GameConfig, GameState,
+    Phase, Rng, StackState, BUILDING_STATE_MASK, END_TURN_ACTION, ILLEGAL, NEIGHBORS, NO_HEX,
+    NUM_ANIMAL_CARDS, NUM_CARDS, NUM_COLORS, PLACE_TRANSITION, SANCTUARY_STEPS,
+    SIDE_D_NON_ARID_MASK, TOTAL_TOKENS,
 };
 
 #[test]
 fn compact_struct_sizes() {
     assert!(
-        size_of::<Board>() <= 40,
+        size_of::<Board>() <= 44,
         "Board too large: {} bytes",
         size_of::<Board>()
     );
@@ -24,7 +25,12 @@ fn compact_struct_sizes() {
 
 #[test]
 fn geometry_symmetry_and_counts() {
-    for side in [BoardSide::SideA, BoardSide::SideB] {
+    for side in [
+        BoardSide::SideA,
+        BoardSide::SideB,
+        BoardSide::SideC,
+        BoardSide::SideD,
+    ] {
         let count = side.hex_count();
         assert_eq!(side.active_mask().count_ones() as usize, count);
         for i in 0..count {
@@ -45,10 +51,15 @@ fn geometry_symmetry_and_counts() {
     }
     assert_eq!(BoardSide::SideA.hex_count(), 23);
     assert_eq!(BoardSide::SideB.hex_count(), 25);
+    assert_eq!(BoardSide::SideC.hex_count(), 26);
+    assert_eq!(BoardSide::SideD.hex_count(), 25);
     assert_eq!(coord_to_idx(BoardSide::SideA, 1, 4), None);
     assert_eq!(coord_to_idx(BoardSide::SideA, 3, 4), None);
     assert_eq!(coord_to_idx(BoardSide::SideB, 6, 3), Some(24));
     assert_eq!(coord_to_idx(BoardSide::SideB, 5, 3), None);
+    assert_eq!(coord_to_idx(BoardSide::SideC, 3, 2), None); // central crater
+    assert_eq!(SIDE_D_NON_ARID_MASK.count_ones(), 7);
+    assert_eq!(NUM_CARDS, 72);
 }
 
 #[test]
@@ -145,10 +156,15 @@ fn building_pattern_rejects_bare_red1() {
 
 #[test]
 fn precomputed_placements_match_neighbor_walk() {
-    for side in [BoardSide::SideA, BoardSide::SideB] {
+    for side in [
+        BoardSide::SideA,
+        BoardSide::SideB,
+        BoardSide::SideC,
+        BoardSide::SideD,
+    ] {
         let count = side.hex_count();
         let nb = side.neighbors();
-        for cid in 1..=NUM_CARDS as u8 {
+        for cid in 1..=62u8 {
             let card = get_card(cid);
             // Independent brute-force reference for legal_cube_hexes_mask on random boards.
             let mut rng = Rng::new(0x1234_5678 + cid as u64 + side.index() as u64 * 100);
@@ -163,41 +179,49 @@ fn precomputed_placements_match_neighbor_walk() {
                 let fast = legal_cube_hexes_mask(&b, side, cid);
                 let mut brute = 0u32;
                 for start in 0..count as u8 {
-                    for rot in 0..6 {
-                        let mut ok = true;
-                        let mut cur = start;
-                        let mut used = 0u32;
-                        let mut cube_h = NO_HEX;
-                        for si in 0..card.pattern_len as usize {
-                            let step = card.pattern[si];
-                            if si > 0 {
-                                let d = (step.position as usize + rot) % 6;
-                                cur = nb[cur as usize][d];
-                                if cur == NO_HEX {
+                    for mirror in [false, true] {
+                        for rot in 0..6 {
+                            let mut ok = true;
+                            let mut cur = start;
+                            let mut used = 0u32;
+                            let mut cube_h = NO_HEX;
+                            for si in 0..card.pattern_len as usize {
+                                let step = card.pattern[si];
+                                if si > 0 {
+                                    let pos = step.position as usize % 6;
+                                    let d = if mirror { (6 - pos + rot) % 6 } else { (pos + rot) % 6 };
+                                    cur = nb[cur as usize][d];
+                                    if cur == NO_HEX {
+                                        ok = false;
+                                        break;
+                                    }
+                                }
+                                let bit = 1u32 << cur;
+                                if (used & bit) != 0 {
                                     ok = false;
                                     break;
                                 }
-                            }
-                            let bit = 1u32 << cur;
-                            if (used & bit) != 0 {
-                                ok = false;
-                                break;
-                            }
-                            used |= bit;
-                            if (step.state_mask & (1u16 << b.state_raw(cur))) == 0 {
-                                ok = false;
-                                break;
-                            }
-                            if step.allow_cube {
-                                if b.has_cube(cur) {
+                                used |= bit;
+                                if (step.state_mask & (1u16 << b.state_raw(cur))) == 0 {
                                     ok = false;
                                     break;
                                 }
-                                cube_h = cur;
+                                if step.allow_cube {
+                                    let blocked = if card.is_whisper {
+                                        b.has_whisper_cube(cur)
+                                    } else {
+                                        b.has_animal_cube(cur)
+                                    };
+                                    if blocked {
+                                        ok = false;
+                                        break;
+                                    }
+                                    cube_h = cur;
+                                }
                             }
-                        }
-                        if ok && cube_h != NO_HEX {
-                            brute |= 1u32 << cube_h;
+                            if ok && cube_h != NO_HEX {
+                                brute |= 1u32 << cube_h;
+                            }
                         }
                     }
                 }
@@ -439,16 +463,23 @@ fn solo_mode_and_suns_and_tiebreaker() {
     assert_eq!(solo_suns(110, BoardSide::SideA, Some(33)), 6); // 4 + 1 + 1 (group)
     assert_eq!(solo_suns(89, BoardSide::SideB, Some(35)), 2); // 2 + 0 + 0 (individual)
 
-    // Tiebreaker: same score, more animal cubes wins (spirit cube excluded).
-    let cfg = GameConfig::new(2, BoardSide::SideA, true);
+    // Tiebreaker (score_aux): board-placed Animal + Spirit + Whisper cubes count;
+    // Sanctuary-stored cubes are excluded.
+    let cfg = GameConfig::crescendo(2, BoardSide::SideA, true);
     let mut st = GameState::new_empty(cfg);
     st.players[0].completed_animal_points = 20;
-    st.players[0].animal_cubes_placed = 3;
+    for h in 0..4u8 {
+        st.players[0].board.set_cell(BoardSide::SideA, h, StackState::Field, true);
+    }
+    st.players[0].sanctuary_cubes_stored = 0;
     st.players[1].completed_animal_points = 20;
-    st.players[1].animal_cubes_placed = 4;
-    st.players[0].spirit_card = 33;
-    st.players[0].spirit_settled = true;
-    assert_eq!(st.winners_mask(), 0b10);
+    for h in 0..3u8 {
+        st.players[1].board.set_cell(BoardSide::SideA, h, StackState::Field, true);
+    }
+    st.players[1].sanctuary_cubes_stored = 2;
+    assert_eq!(st.winners_mask(), 0b01);
+    assert_eq!(st.score_player(0).cubes_placed, 4);
+    assert_eq!(st.score_player(1).cubes_placed, 3);
 
     // Solo discard river action legality.
     let mut rng = Rng::new(77);
@@ -494,9 +525,9 @@ fn explicit_refill_replay_hook() {
     let refill_tokens = [Color::Blue, Color::Grey, Color::Brown];
     // Find one card still in deck_mask.
     let next_card = (1..=NUM_ANIMAL_CARDS as u8)
-        .find(|&id| (st.deck_mask & (1u32 << (id - 1))) != 0)
+        .find(|&id| (st.deck_mask & (1u64 << (id - 1))) != 0)
         .unwrap();
-    st.apply_explicit_refill(&refill_tokens, Some(next_card));
+    st.apply_explicit_refill(&refill_tokens, Some(next_card), None);
     assert_eq!(st.phase, Phase::TurnPlay);
     assert_eq!(st.active_player, 1);
     assert_eq!(st.central_holes[0], [0, 1, 2]);
@@ -553,4 +584,320 @@ fn fuzz_2000_complete_games_all_modes() {
         }
     }
     assert!(games_played >= 2000);
+}
+
+#[test]
+fn side_c_and_side_d_scoring_rules() {
+    let no_cards = [ActiveCard::default(); 4];
+
+    // Side C: Buildings require >= 4 distinct adjacent colors and score 8 pts each.
+    let side_c = BoardSide::SideC;
+    let mut bc = Board::new(side_c);
+    let center = coord_to_idx(side_c, 2, 2).unwrap();
+    bc.set_cell(side_c, center, StackState::BuildingGrey, false);
+    let valid_nbs: Vec<u8> = side_c.neighbors()[center as usize]
+        .iter()
+        .copied()
+        .filter(|&h| h != NO_HEX)
+        .collect();
+    bc.set_cell(side_c, valid_nbs[0], StackState::Water, false); // Blue
+    bc.set_cell(side_c, valid_nbs[1], StackState::Tree1, false); // Green
+    bc.set_cell(side_c, valid_nbs[2], StackState::Field, false); // Yellow
+    // Only 3 distinct adjacent colors -> 0 pts on Side C.
+    assert_eq!(score_player(&bc, side_c, &no_cards, 0, 0, false).buildings, 0);
+    // Add 4th distinct color (Grey) -> 8 pts on Side C.
+    bc.set_cell(side_c, valid_nbs[3], StackState::Mountain1, false);
+    assert_eq!(score_player(&bc, side_c, &no_cards, 0, 0, false).buildings, 8);
+
+    // Side D: Arid vs non-arid irrigation for Trees (2/4/9) and Fields (6 if >=1 hex irrigated).
+    let side_d = BoardSide::SideD;
+    let mut bd = Board::new(side_d);
+    let non_arid_0 = coord_to_idx(side_d, 0, 1).unwrap();
+    let non_arid_1 = coord_to_idx(side_d, 0, 2).unwrap();
+    let non_arid_2 = coord_to_idx(side_d, 1, 0).unwrap();
+    let arid_a = coord_to_idx(side_d, 3, 2).unwrap();
+    let arid_b = coord_to_idx(side_d, 3, 3).unwrap();
+    assert_ne!(SIDE_D_NON_ARID_MASK & (1u32 << non_arid_0), 0);
+    assert_eq!(SIDE_D_NON_ARID_MASK & (1u32 << arid_a), 0);
+    assert_eq!(SIDE_D_NON_ARID_MASK & (1u32 << arid_b), 0);
+
+    // Irrigated trees on non-arid hexes: 2 + 4 + 9 = 15.
+    bd.set_cell(side_d, non_arid_0, StackState::Tree1, false);
+    bd.set_cell(side_d, non_arid_1, StackState::Tree2, false);
+    bd.set_cell(side_d, non_arid_2, StackState::Tree3, false);
+    // Unirrigated arid tree: 0 pts.
+    bd.set_cell(side_d, arid_a, StackState::Tree3, false);
+    assert_eq!(score_player(&bd, side_d, &no_cards, 0, 0, false).trees, 15);
+
+    // Place Water adjacent to arid_a -> now arid_a is irrigated (+9 pts -> 24 total).
+    bd.set_cell(side_d, arid_b, StackState::Water, false);
+    assert_eq!(score_player(&bd, side_d, &no_cards, 0, 0, false).trees, 24);
+
+    // Fields on Side D: component of 2 arid hexes scores 0; component touching non-arid scores 6.
+    let mut bd_f = Board::new(side_d);
+    let f_arid1 = coord_to_idx(side_d, 4, 2).unwrap();
+    let f_arid2 = coord_to_idx(side_d, 4, 3).unwrap();
+    bd_f.set_cell(side_d, f_arid1, StackState::Field, false);
+    bd_f.set_cell(side_d, f_arid2, StackState::Field, false);
+    assert_eq!(score_player(&bd_f, side_d, &no_cards, 0, 0, false).fields, 0);
+
+    // Field component with 1 non-arid hex (1,2) and 1 arid hex (2,2) -> 6 pts.
+    let f_non_arid = coord_to_idx(side_d, 1, 2).unwrap();
+    let f_adj_arid = coord_to_idx(side_d, 2, 2).unwrap();
+    assert_ne!(SIDE_D_NON_ARID_MASK & (1u32 << f_non_arid), 0);
+    assert_eq!(SIDE_D_NON_ARID_MASK & (1u32 << f_adj_arid), 0);
+    bd_f.set_cell(side_d, f_non_arid, StackState::Field, false);
+    bd_f.set_cell(side_d, f_adj_arid, StackState::Field, false);
+    assert_eq!(score_player(&bd_f, side_d, &no_cards, 0, 0, false).fields, 6);
+}
+
+#[test]
+fn whispers_cooccupancy_blocking_and_scoring() {
+    let side = BoardSide::SideA;
+    let h0 = coord_to_idx(side, 2, 2).unwrap();
+    let h1 = side.neighbors()[h0 as usize][0];
+    let no_cards = [ActiveCard::default(); 4];
+
+    // Whisper card 53: Field* adjacent to bare Red1.
+    let mut b53 = Board::new(side);
+    b53.set_cell(side, h0, StackState::Field, false);
+    b53.set_cell(side, h1, StackState::Red1, false);
+    assert_ne!(
+        legal_cube_hexes_mask(&b53, side, 53) & (1u32 << h0),
+        0,
+        "Whisper 53 should match Field* adjacent to bare Red1"
+    );
+
+    // Whisper card 55: Mountain1* adjacent to Water.
+    let mut b = Board::new(side);
+    b.set_cell(side, h0, StackState::Mountain1, false);
+    b.set_cell(side, h1, StackState::Water, false);
+    let m_w = legal_cube_hexes_mask(&b, side, 55);
+    assert_ne!(m_w & (1u32 << h0), 0, "Whisper 55 should match Mountain1*");
+
+    // Place Whisper cube on h0: solo Whisper scores 2, blocks 2nd Whisper, blocks token stacking,
+    // but still allows an Animal cube to co-occupy h0.
+    b.place_whisper_cube(h0);
+    assert!(b.has_whisper_cube(h0));
+    assert!(!b.has_animal_cube(h0));
+    assert_eq!(legal_cube_hexes_mask(&b, side, 55) & (1u32 << h0), 0);
+    assert_eq!(
+        b.legal_placement_mask(side, Color::Grey) & (1u32 << h0),
+        0,
+        "Whisper cube must block token stacking"
+    );
+    assert_eq!(score_player(&b, side, &no_cards, 0, 0, false).whispers, 2);
+
+    // Co-occupy h0 with an Animal cube -> Whisper score jumps from 2 to 5.
+    b.place_cube(h0);
+    assert!(b.has_animal_cube(h0) && b.has_whisper_cube(h0));
+    assert_eq!(score_player(&b, side, &no_cards, 0, 0, false).whispers, 5);
+}
+
+#[test]
+fn sanctuary_prefix_completion_unfinished_and_cube_storage() {
+    let side = BoardSide::SideA;
+    let no_cards = [ActiveCard::default(); 4];
+
+    // Sanctuary 63 (index 0): check SANCTUARY_STEPS[0] transitions.
+    let s63_steps = SANCTUARY_STEPS[0];
+    let held_63 = 1u16 << 0;
+    // Without holding S63, non-base transitions must be illegal.
+    // Test building Sanctuary 63 from Empty through all 4 tokens.
+    let mut b = Board::new(side);
+    let h_sanc = coord_to_idx(side, 2, 2).unwrap();
+    let mut cur = StackState::Empty as u8;
+    for &(from_st, col_u8, to_st) in &s63_steps {
+        if cur == StackState::Empty as u8 && from_st != StackState::Empty as u8 {
+            // Reach from_st via base placement (height 1) first.
+            let c0 = (0..6u8)
+                .find(|&c| PLACE_TRANSITION[0][c as usize] == from_st)
+                .unwrap();
+            let res0 = b.place_token_with_sanctuaries(h_sanc, Color::from_index(c0).unwrap(), held_63);
+            assert!(res0.is_some());
+            assert_eq!(b.state_raw(h_sanc), from_st);
+            cur = from_st;
+        }
+        assert_eq!(cur, from_st);
+        let col = Color::from_index(col_u8).unwrap();
+        let next = next_stack_state(cur, col, held_63);
+        assert_eq!(next, to_st);
+        let applied = b.place_token_with_sanctuaries(h_sanc, col, held_63);
+        assert!(applied.is_some());
+        assert_eq!(b.state_raw(h_sanc), to_st);
+        cur = to_st;
+    }
+    assert_ne!(b.sanctuary_done_mask() & (1u32 << h_sanc), 0);
+    // Completed Sanctuary is locked from further tokens.
+    for c in 0..6u8 {
+        assert_eq!(
+            b.legal_placement_mask_with_sanctuaries(side, Color::from_index(c).unwrap(), 0x3FF)
+                & (1u32 << h_sanc),
+            0
+        );
+    }
+
+    // Completed Sanctuary scores 3 per adjacent hex matching its colors_mask.
+    let sanc_def = get_card(63);
+    let match_color = (0..6u8)
+        .find(|&c| (sanc_def.colors_mask & (1u8 << c)) != 0)
+        .unwrap();
+    let match_state = StackState::from_u8(PLACE_TRANSITION[0][match_color as usize]).unwrap();
+    let nb0 = side.neighbors()[h_sanc as usize][0];
+    let nb1 = side.neighbors()[h_sanc as usize][1];
+    b.set_cell(side, nb0, match_state, false);
+    b.set_cell(side, nb1, match_state, false);
+    let sb = score_player(&b, side, &no_cards, 0, 0, false);
+    assert_eq!(sb.sanctuaries, 6);
+
+    // Unfinished Sanctuary stack [Green, Green] (S72 prefix) scores as height-2 Tree (+3 on Side A).
+    let mut b_unf = Board::new(side);
+    let h_u = coord_to_idx(side, 0, 0).unwrap();
+    let held_72 = 1u16 << (72 - 63);
+    assert!(b_unf.place_token_with_sanctuaries(h_u, Color::Green, held_72).is_some());
+    let res_gg = b_unf.place_token_with_sanctuaries(h_u, Color::Green, held_72);
+    assert_eq!(res_gg, Some(None));
+    assert_eq!(b_unf.sanctuary_done_mask() & (1u32 << h_u), 0);
+    assert_ne!(b_unf.state_raw(h_u), StackState::Tree2 as u8);
+    assert_eq!(score_player(&b_unf, side, &no_cards, 0, 0, false).trees, 3);
+
+    // Single-start Sanctuary binding: once S64 [5, 1, 1, 1] is started on one hex ([5, 1]),
+    // another Field ([5]) hex cannot start a second S64 stack while the first is in progress.
+    let mut b_bind = Board::new(side);
+    let h_a = coord_to_idx(side, 0, 0).unwrap();
+    let h_b = coord_to_idx(side, 0, 1).unwrap();
+    let held_64 = 1u16 << (64 - 63);
+    b_bind.set_cell(side, h_a, StackState::Field, false);
+    b_bind.set_cell(side, h_b, StackState::Field, false);
+    // Before starting S64, both Field hexes accept Blue.
+    let m_before = b_bind.legal_placement_mask_with_sanctuaries(side, Color::Blue, held_64);
+    assert_ne!(m_before & (1u32 << h_a), 0);
+    assert_ne!(m_before & (1u32 << h_b), 0);
+    // Start S64 on h_a ([5, 1]): now h_a still accepts Blue ([5, 1, 1]), but h_b does NOT.
+    assert_eq!(
+        b_bind.place_token_with_sanctuaries(h_a, Color::Blue, held_64),
+        Some(None)
+    );
+    let m_after = b_bind.legal_placement_mask_with_sanctuaries(side, Color::Blue, held_64);
+    assert_ne!(m_after & (1u32 << h_a), 0);
+    assert_eq!(m_after & (1u32 << h_b), 0);
+    assert_eq!(b_bind.place_token_with_sanctuaries(h_b, Color::Blue, held_64), None);
+
+    // Unsettled Spirit card lives in active_cards and counts exactly once toward the 4-card cap.
+    let cfg_sp = GameConfig::new(2, side, true);
+    let mut st_sp = GameState::new_empty(cfg_sp);
+    st_sp.players[0].spirit_options = [33, 34];
+    st_sp.river = [1, 2, 3, 5, 6];
+    st_sp.apply_action(Action::ChooseSpirit(0).encode());
+    assert_eq!(st_sp.players[0].spirit_card, 33);
+    assert_eq!(st_sp.players[0].unfinished_cards(), 1);
+    st_sp.players[0].active_cards[1] = ActiveCard { card_id: 1, remaining_cubes: 2 };
+    st_sp.players[0].active_cards[2] = ActiveCard { card_id: 2, remaining_cubes: 2 };
+    assert_eq!(st_sp.players[0].unfinished_cards(), 3);
+    assert!(st_sp.legal_actions().contains(Action::DraftRiver(3).encode()));
+    st_sp.players[0].active_cards[3] = ActiveCard { card_id: 3, remaining_cubes: 2 };
+    assert_eq!(st_sp.players[0].unfinished_cards(), 4);
+    assert!(!st_sp.legal_actions().contains(Action::DraftRiver(3).encode()));
+    // Settling the Spirit clears its active_cards slot and unlocks drafting again.
+    let h_tr = coord_to_idx(side, 2, 2).unwrap();
+    let h_f1 = side.neighbors()[h_tr as usize][0];
+    let h_f2 = side.neighbors()[h_f1 as usize][0];
+    st_sp.players[0].board.set_cell(side, h_tr, StackState::Tree2, false);
+    st_sp.players[0].board.set_cell(side, h_f1, StackState::Field, false);
+    st_sp.players[0].board.set_cell(side, h_f2, StackState::Field, false);
+    st_sp.apply_action(Action::SettleCube { slot: 0, hex: h_f1 }.encode());
+    assert!(st_sp.players[0].spirit_settled);
+    assert_eq!(st_sp.players[0].unfinished_cards(), 3);
+    assert!(st_sp.legal_actions().contains(Action::DraftRiver(3).encode()));
+
+    // Tight-board feasibility with a started Sanctuary must stay consistent with single-start binding
+    // (can_place_with_sanctuaries must agree with place_token_with_sanctuaries and never panic).
+    let cfg_tight = GameConfig::crescendo(2, side, false);
+    let mut st_tight = GameState::new_empty(cfg_tight);
+    st_tight.phase = Phase::TurnPlay;
+    st_tight.picked_group = true;
+    st_tight.hand_tokens[Color::Blue as usize] = 2;
+    st_tight.players[0].active_cards[0] = ActiveCard { card_id: 64, remaining_cubes: 0 };
+    for h in 0..20u8 {
+        st_tight.players[0].board.set_cell(side, h, StackState::Water, false);
+    }
+    st_tight.players[0].board.set_cell(side, 20, StackState::Prefix51, false);
+    st_tight.players[0].board.set_cell(side, 21, StackState::Field, false);
+    // Hex 22 remains Empty (empty_count == 1 < hand_remaining == 2).
+    assert_eq!(st_tight.players[0].board.empty_count(), 1);
+    assert!(!st_tight.players[0].board.can_place_with_sanctuaries(21, Color::Blue, held_64));
+    assert!(st_tight.players[0].board.can_place_with_sanctuaries(20, Color::Blue, held_64));
+    let tight_legal = st_tight.legal_actions();
+    assert!(!tight_legal.contains(Action::PlaceToken { color: Color::Blue, hex: 21 }.encode()));
+    assert!(tight_legal.contains(Action::PlaceToken { color: Color::Blue, hex: 20 }.encode()));
+    assert!(tight_legal.contains(Action::PlaceToken { color: Color::Blue, hex: 22 }.encode()));
+
+    // StoreSanctuaryCube removes a cube from an active Animal card without incrementing score_aux.
+    let cfg = GameConfig::crescendo(2, side, false);
+    let mut st = GameState::new_empty(cfg);
+    st.phase = Phase::TurnPlay;
+    st.picked_group = true;
+    st.players[0].completed_sanctuary_colors_mask = 1u8 << (Color::Blue as u8);
+    let c1 = get_card(1);
+    let card_for_blue = (1..=32u8)
+        .find(|&id| (get_card(id).colors_mask & (1u8 << (Color::Blue as u8))) != 0)
+        .unwrap_or(c1.type_arg);
+    st.players[0].active_cards[0] = ActiveCard {
+        card_id: card_for_blue,
+        remaining_cubes: 1,
+    };
+    let store_act = Action::StoreSanctuaryCube { slot: 0 }.encode();
+    assert!(st.legal_actions().contains(store_act));
+    st.apply_action(store_act);
+    assert_eq!(st.players[0].sanctuary_cubes_stored, 1);
+    assert_eq!(st.players[0].animal_cubes_placed, 0);
+    assert_eq!(st.players[0].completed_animal_count, 1);
+    assert_eq!(st.score_player(0).cubes_placed, 0);
+}
+
+#[test]
+fn fuzz_expansions_side_c_side_d_and_crescendo() {
+    let mut rng = Rng::new(0xC0DE_5AFE_1234_9876u64);
+    let configs = [
+        GameConfig::crescendo(2, BoardSide::SideA, true),
+        GameConfig::crescendo(2, BoardSide::SideB, true),
+        GameConfig::crescendo(2, BoardSide::SideC, true),
+        GameConfig::crescendo(2, BoardSide::SideD, true),
+        GameConfig::crescendo(3, BoardSide::SideC, false),
+        GameConfig::crescendo(4, BoardSide::SideD, true),
+        GameConfig::crescendo(1, BoardSide::SideC, false),
+        GameConfig::with_expansions(2, BoardSide::SideD, false, true, false, false),
+        GameConfig::with_expansions(2, BoardSide::SideC, false, false, true, false),
+        GameConfig::with_expansions(2, BoardSide::SideB, false, false, false, true),
+    ];
+
+    for &cfg in &configs {
+        for g in 0..40 {
+            let mut st = GameState::new_game(cfg, &mut rng);
+            assert_eq!(st.total_tokens_in_system(), TOTAL_TOKENS as u16);
+            let mut steps = 0usize;
+            while st.phase != Phase::GameOver {
+                steps += 1;
+                assert!(steps < 2500, "expansion game did not terminate: {cfg:?}");
+                if st.phase == Phase::AwaitingRefill {
+                    st.apply_refill(&mut rng);
+                    assert_eq!(st.total_tokens_in_system(), TOTAL_TOKENS as u16);
+                    continue;
+                }
+                let mask = if (g & 1) == 0 {
+                    st.canonical_actions()
+                } else {
+                    st.legal_actions()
+                };
+                let cnt = mask.count();
+                assert!(cnt > 0, "no legal actions in phase {:?} for {cfg:?}", st.phase);
+                let pick = rng.gen_range(cnt as usize) as u32;
+                let action = mask.nth_set(pick).unwrap();
+                st.apply_action(action);
+                assert_eq!(st.total_tokens_in_system(), TOTAL_TOKENS as u16);
+            }
+            assert_eq!(st.phase, Phase::GameOver);
+            assert_ne!(st.winners_mask(), 0);
+        }
+    }
 }

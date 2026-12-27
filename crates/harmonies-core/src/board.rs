@@ -1,7 +1,12 @@
 use crate::geometry::{BoardSide, MAX_HEXES};
 
 pub const NUM_COLORS: usize = 6;
-pub const NUM_STACK_STATES: usize = 15;
+pub const NUM_BASE_STACK_STATES: usize = 15;
+pub const NUM_STACK_STATES: usize = 41;
+pub const FIRST_SANCTUARY_DONE_STATE: u8 = 31;
+pub const NUM_SANCTUARY_CARDS: usize = 10;
+pub const FIRST_SANCTUARY_CARD_ID: u8 = 63;
+
 pub const ILLEGAL: u8 = 255;
 pub const NO_COLOR: u8 = 255;
 
@@ -67,24 +72,56 @@ impl Color {
     }
 }
 
+/// Closed 41-state stack lattice covering all 15 base stacks (`0..=14`),
+/// all 16 non-base unfinished Sanctuary prefixes (`15..=30`), and all 10
+/// completed 4-high Sanctuary stacks (`31..=40`, matching card IDs `63..=72`).
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
 pub enum StackState {
     Empty = 0,
-    Water = 1,         // Bl
-    Mountain1 = 2,     // Gr
-    Mountain2 = 3,     // Gr+Gr
-    Mountain3 = 4,     // Gr+Gr+Gr
-    Trunk1 = 5,        // Br
-    Trunk2 = 6,        // Br+Br
-    Tree1 = 7,         // G
-    Tree2 = 8,         // Br+G
-    Tree3 = 9,         // Br+Br+G
-    Field = 10,        // Y
-    Red1 = 11,         // R
-    BuildingGrey = 12, // Gr+R
-    BuildingBrown = 13,// Br+R
-    BuildingRed = 14,  // R+R
+    Water = 1,          // Bl
+    Mountain1 = 2,      // Gr
+    Mountain2 = 3,      // Gr+Gr
+    Mountain3 = 4,      // Gr+Gr+Gr
+    Trunk1 = 5,         // Br
+    Trunk2 = 6,         // Br+Br
+    Tree1 = 7,          // G
+    Tree2 = 8,          // Br+G
+    Tree3 = 9,          // Br+Br+G
+    Field = 10,         // Y
+    Red1 = 11,          // R
+    BuildingGrey = 12,  // Gr+R
+    BuildingBrown = 13, // Br+R
+    BuildingRed = 14,   // R+R
+    // Non-base unfinished Sanctuary prefixes (length 2, bottom -> top)
+    Prefix11 = 15,      // Bl+Bl
+    Prefix13 = 16,      // Bl+Br
+    Prefix44 = 17,      // G+G
+    Prefix51 = 18,      // Y+Bl
+    Prefix53 = 19,      // Y+Br
+    Prefix55 = 20,      // Y+Y
+    // Non-base unfinished Sanctuary prefixes (length 3, bottom -> top)
+    Prefix113 = 21,     // Bl+Bl+Br
+    Prefix134 = 22,     // Bl+Br+G
+    Prefix221 = 23,     // Gr+Gr+Bl
+    Prefix223 = 24,     // Gr+Gr+Br
+    Prefix336 = 25,     // Br+Br+R
+    Prefix362 = 26,     // Br+R+Gr
+    Prefix445 = 27,     // G+G+Y
+    Prefix511 = 28,     // Y+Bl+Bl
+    Prefix533 = 29,     // Y+Br+Br
+    Prefix552 = 30,     // Y+Y+Gr
+    // Completed 4-high Sanctuary stacks (`31 + (card_id - 63)`)
+    Sanc63 = 31,        // Gr+Gr+Bl+Bl
+    Sanc64 = 32,        // Y+Bl+Bl+Bl
+    Sanc65 = 33,        // Gr+Gr+Br+G
+    Sanc66 = 34,        // Br+Br+R+G
+    Sanc67 = 35,        // Bl+Br+G+G
+    Sanc68 = 36,        // Y+Br+Br+R
+    Sanc69 = 37,        // Bl+Bl+Br+R
+    Sanc70 = 38,        // Br+R+Gr+Gr
+    Sanc71 = 39,        // Y+Y+Gr+Gr
+    Sanc72 = 40,        // G+G+Y+Y
 }
 
 impl StackState {
@@ -106,6 +143,32 @@ impl StackState {
             12 => Some(StackState::BuildingGrey),
             13 => Some(StackState::BuildingBrown),
             14 => Some(StackState::BuildingRed),
+            15 => Some(StackState::Prefix11),
+            16 => Some(StackState::Prefix13),
+            17 => Some(StackState::Prefix44),
+            18 => Some(StackState::Prefix51),
+            19 => Some(StackState::Prefix53),
+            20 => Some(StackState::Prefix55),
+            21 => Some(StackState::Prefix113),
+            22 => Some(StackState::Prefix134),
+            23 => Some(StackState::Prefix221),
+            24 => Some(StackState::Prefix223),
+            25 => Some(StackState::Prefix336),
+            26 => Some(StackState::Prefix362),
+            27 => Some(StackState::Prefix445),
+            28 => Some(StackState::Prefix511),
+            29 => Some(StackState::Prefix533),
+            30 => Some(StackState::Prefix552),
+            31 => Some(StackState::Sanc63),
+            32 => Some(StackState::Sanc64),
+            33 => Some(StackState::Sanc65),
+            34 => Some(StackState::Sanc66),
+            35 => Some(StackState::Sanc67),
+            36 => Some(StackState::Sanc68),
+            37 => Some(StackState::Sanc69),
+            38 => Some(StackState::Sanc70),
+            39 => Some(StackState::Sanc71),
+            40 => Some(StackState::Sanc72),
             _ => None,
         }
     }
@@ -116,6 +179,21 @@ impl StackState {
             self,
             StackState::BuildingGrey | StackState::BuildingBrown | StackState::BuildingRed
         )
+    }
+
+    #[inline]
+    pub const fn is_completed_sanctuary(self) -> bool {
+        (self as u8) >= FIRST_SANCTUARY_DONE_STATE
+    }
+
+    #[inline]
+    pub const fn completed_sanctuary_card_id(self) -> Option<u8> {
+        let raw = self as u8;
+        if raw >= FIRST_SANCTUARY_DONE_STATE {
+            Some(FIRST_SANCTUARY_CARD_ID + (raw - FIRST_SANCTUARY_DONE_STATE))
+        } else {
+            None
+        }
     }
 
     #[inline]
@@ -136,81 +214,210 @@ pub const BUILDING_STATE_MASK: u16 = (1u16 << StackState::BuildingGrey as u8)
 
 /// Top token color for each stack state (`NO_COLOR` for Empty).
 pub const TOP_COLOR: [u8; NUM_STACK_STATES] = [
-    NO_COLOR,              // Empty
-    Color::Blue as u8,     // Water
-    Color::Grey as u8,     // Mountain1
-    Color::Grey as u8,     // Mountain2
-    Color::Grey as u8,     // Mountain3
-    Color::Brown as u8,    // Trunk1
-    Color::Brown as u8,    // Trunk2
-    Color::Green as u8,    // Tree1
-    Color::Green as u8,    // Tree2
-    Color::Green as u8,    // Tree3
-    Color::Yellow as u8,   // Field
-    Color::Red as u8,      // Red1
-    Color::Red as u8,      // BuildingGrey
-    Color::Red as u8,      // BuildingBrown
-    Color::Red as u8,      // BuildingRed
+    NO_COLOR,            // 0 Empty
+    Color::Blue as u8,   // 1 Water
+    Color::Grey as u8,   // 2 Mountain1
+    Color::Grey as u8,   // 3 Mountain2
+    Color::Grey as u8,   // 4 Mountain3
+    Color::Brown as u8,  // 5 Trunk1
+    Color::Brown as u8,  // 6 Trunk2
+    Color::Green as u8,  // 7 Tree1
+    Color::Green as u8,  // 8 Tree2
+    Color::Green as u8,  // 9 Tree3
+    Color::Yellow as u8, // 10 Field
+    Color::Red as u8,    // 11 Red1
+    Color::Red as u8,    // 12 BuildingGrey
+    Color::Red as u8,    // 13 BuildingBrown
+    Color::Red as u8,    // 14 BuildingRed
+    Color::Blue as u8,   // 15 Prefix11 (1,1)
+    Color::Brown as u8,  // 16 Prefix13 (1,3)
+    Color::Green as u8,  // 17 Prefix44 (4,4)
+    Color::Blue as u8,   // 18 Prefix51 (5,1)
+    Color::Brown as u8,  // 19 Prefix53 (5,3)
+    Color::Yellow as u8, // 20 Prefix55 (5,5)
+    Color::Brown as u8,  // 21 Prefix113 (1,1,3)
+    Color::Green as u8,  // 22 Prefix134 (1,3,4)
+    Color::Blue as u8,   // 23 Prefix221 (2,2,1)
+    Color::Brown as u8,  // 24 Prefix223 (2,2,3)
+    Color::Red as u8,    // 25 Prefix336 (3,3,6)
+    Color::Grey as u8,   // 26 Prefix362 (3,6,2)
+    Color::Yellow as u8, // 27 Prefix445 (4,4,5)
+    Color::Blue as u8,   // 28 Prefix511 (5,1,1)
+    Color::Brown as u8,  // 29 Prefix533 (5,3,3)
+    Color::Grey as u8,   // 30 Prefix552 (5,5,2)
+    Color::Blue as u8,   // 31 Sanc63 (2,2,1,1)
+    Color::Blue as u8,   // 32 Sanc64 (5,1,1,1)
+    Color::Green as u8,  // 33 Sanc65 (2,2,3,4)
+    Color::Green as u8,  // 34 Sanc66 (3,3,6,4)
+    Color::Green as u8,  // 35 Sanc67 (1,3,4,4)
+    Color::Red as u8,    // 36 Sanc68 (5,3,3,6)
+    Color::Red as u8,    // 37 Sanc69 (1,1,3,6)
+    Color::Grey as u8,   // 38 Sanc70 (3,6,2,2)
+    Color::Grey as u8,   // 39 Sanc71 (5,5,2,2)
+    Color::Yellow as u8, // 40 Sanc72 (4,4,5,5)
 ];
 
 pub const STACK_HEIGHT: [u8; NUM_STACK_STATES] = [
     0, // Empty
-    1, // Water
-    1, // Mountain1
-    2, // Mountain2
-    3, // Mountain3
-    1, // Trunk1
-    2, // Trunk2
-    1, // Tree1
-    2, // Tree2
-    3, // Tree3
-    1, // Field
-    1, // Red1
-    2, // BuildingGrey
-    2, // BuildingBrown
-    2, // BuildingRed
+    1, 1, 2, 3, 1, 2, 1, 2, 3, 1, 1, 2, 2, 2, // base 1..=14
+    2, 2, 2, 2, 2, 2, // len-2 prefixes 15..=20
+    3, 3, 3, 3, 3, 3, 3, 3, 3, 3, // len-3 prefixes 21..=30
+    4, 4, 4, 4, 4, 4, 4, 4, 4, 4, // completed sanctuaries 31..=40
 ];
 
-/// Exact O(1) stacking transition table `[current_state][placed_color] -> next_state | ILLEGAL`.
-/// Buildings are strictly max height 2 (`Gr+R`, `Br+R`, `R+R`).
+/// Standard base stacking transition table `[current_state][placed_color] -> next_state | ILLEGAL`.
+/// Non-base states (`15..=40`) return `ILLEGAL` here; active Sanctuary prefix extensions are
+/// resolved via `SANCTUARY_STEPS`.
 pub const PLACE_TRANSITION: [[u8; NUM_COLORS]; NUM_STACK_STATES] = {
     let x = ILLEGAL;
-    [
-        // [Blue, Grey, Brown, Green, Yellow, Red]
-        [
-            StackState::Water as u8,
-            StackState::Mountain1 as u8,
-            StackState::Trunk1 as u8,
-            StackState::Tree1 as u8,
-            StackState::Field as u8,
-            StackState::Red1 as u8,
-        ], // Empty
-        [x, x, x, x, x, x],                                         // Water
-        [x, StackState::Mountain2 as u8, x, x, x, StackState::BuildingGrey as u8], // Mountain1
-        [x, StackState::Mountain3 as u8, x, x, x, x],               // Mountain2
-        [x, x, x, x, x, x],                                         // Mountain3
-        [x, x, StackState::Trunk2 as u8, StackState::Tree2 as u8, x, StackState::BuildingBrown as u8], // Trunk1
-        [x, x, x, StackState::Tree3 as u8, x, x],                   // Trunk2
-        [x, x, x, x, x, x],                                         // Tree1
-        [x, x, x, x, x, x],                                         // Tree2
-        [x, x, x, x, x, x],                                         // Tree3
-        [x, x, x, x, x, x],                                         // Field
-        [x, x, x, x, x, StackState::BuildingRed as u8],             // Red1
-        [x, x, x, x, x, x],                                         // BuildingGrey
-        [x, x, x, x, x, x],                                         // BuildingBrown
-        [x, x, x, x, x, x],                                         // BuildingRed
-    ]
+    let mut t = [[x; NUM_COLORS]; NUM_STACK_STATES];
+    t[StackState::Empty as usize] = [
+        StackState::Water as u8,
+        StackState::Mountain1 as u8,
+        StackState::Trunk1 as u8,
+        StackState::Tree1 as u8,
+        StackState::Field as u8,
+        StackState::Red1 as u8,
+    ];
+    t[StackState::Mountain1 as usize][Color::Grey as usize] = StackState::Mountain2 as u8;
+    t[StackState::Mountain1 as usize][Color::Red as usize] = StackState::BuildingGrey as u8;
+    t[StackState::Mountain2 as usize][Color::Grey as usize] = StackState::Mountain3 as u8;
+    t[StackState::Trunk1 as usize][Color::Brown as usize] = StackState::Trunk2 as u8;
+    t[StackState::Trunk1 as usize][Color::Green as usize] = StackState::Tree2 as u8;
+    t[StackState::Trunk1 as usize][Color::Red as usize] = StackState::BuildingBrown as u8;
+    t[StackState::Trunk2 as usize][Color::Green as usize] = StackState::Tree3 as u8;
+    t[StackState::Red1 as usize][Color::Red as usize] = StackState::BuildingRed as u8;
+    t
 };
 
-const STATE_MASK_BITS: u8 = 0x0F;
-const CUBE_BIT: u8 = 0x10;
+/// For each Sanctuary `s` (`0..10`, corresponding to card `63 + s`), its 3 stack-extension steps
+/// `(from_state, color_idx, next_state)` advancing height 1->2, 2->3, and 3->4 (completed).
+pub const SANCTUARY_STEPS: [[(u8, u8, u8); 3]; NUM_SANCTUARY_CARDS] = [
+    // 63: [2, 2, 1, 1]
+    [
+        (StackState::Mountain1 as u8, Color::Grey as u8, StackState::Mountain2 as u8),
+        (StackState::Mountain2 as u8, Color::Blue as u8, StackState::Prefix221 as u8),
+        (StackState::Prefix221 as u8, Color::Blue as u8, StackState::Sanc63 as u8),
+    ],
+    // 64: [5, 1, 1, 1]
+    [
+        (StackState::Field as u8, Color::Blue as u8, StackState::Prefix51 as u8),
+        (StackState::Prefix51 as u8, Color::Blue as u8, StackState::Prefix511 as u8),
+        (StackState::Prefix511 as u8, Color::Blue as u8, StackState::Sanc64 as u8),
+    ],
+    // 65: [2, 2, 3, 4]
+    [
+        (StackState::Mountain1 as u8, Color::Grey as u8, StackState::Mountain2 as u8),
+        (StackState::Mountain2 as u8, Color::Brown as u8, StackState::Prefix223 as u8),
+        (StackState::Prefix223 as u8, Color::Green as u8, StackState::Sanc65 as u8),
+    ],
+    // 66: [3, 3, 6, 4]
+    [
+        (StackState::Trunk1 as u8, Color::Brown as u8, StackState::Trunk2 as u8),
+        (StackState::Trunk2 as u8, Color::Red as u8, StackState::Prefix336 as u8),
+        (StackState::Prefix336 as u8, Color::Green as u8, StackState::Sanc66 as u8),
+    ],
+    // 67: [1, 3, 4, 4]
+    [
+        (StackState::Water as u8, Color::Brown as u8, StackState::Prefix13 as u8),
+        (StackState::Prefix13 as u8, Color::Green as u8, StackState::Prefix134 as u8),
+        (StackState::Prefix134 as u8, Color::Green as u8, StackState::Sanc67 as u8),
+    ],
+    // 68: [5, 3, 3, 6]
+    [
+        (StackState::Field as u8, Color::Brown as u8, StackState::Prefix53 as u8),
+        (StackState::Prefix53 as u8, Color::Brown as u8, StackState::Prefix533 as u8),
+        (StackState::Prefix533 as u8, Color::Red as u8, StackState::Sanc68 as u8),
+    ],
+    // 69: [1, 1, 3, 6]
+    [
+        (StackState::Water as u8, Color::Blue as u8, StackState::Prefix11 as u8),
+        (StackState::Prefix11 as u8, Color::Brown as u8, StackState::Prefix113 as u8),
+        (StackState::Prefix113 as u8, Color::Red as u8, StackState::Sanc69 as u8),
+    ],
+    // 70: [3, 6, 2, 2]
+    [
+        (StackState::Trunk1 as u8, Color::Red as u8, StackState::BuildingBrown as u8),
+        (StackState::BuildingBrown as u8, Color::Grey as u8, StackState::Prefix362 as u8),
+        (StackState::Prefix362 as u8, Color::Grey as u8, StackState::Sanc70 as u8),
+    ],
+    // 71: [5, 5, 2, 2]
+    [
+        (StackState::Field as u8, Color::Yellow as u8, StackState::Prefix55 as u8),
+        (StackState::Prefix55 as u8, Color::Grey as u8, StackState::Prefix552 as u8),
+        (StackState::Prefix552 as u8, Color::Grey as u8, StackState::Sanc71 as u8),
+    ],
+    // 72: [4, 4, 5, 5]
+    [
+        (StackState::Tree1 as u8, Color::Green as u8, StackState::Prefix44 as u8),
+        (StackState::Prefix44 as u8, Color::Yellow as u8, StackState::Prefix445 as u8),
+        (StackState::Prefix445 as u8, Color::Yellow as u8, StackState::Sanc72 as u8),
+    ],
+];
 
-/// Compact zero-allocation board representation.
-/// Each cell packs `stack_state (bits 0..4) | (has_cube << 4)`.
+/// For each non-base Sanctuary prefix state (`15..=30`), the 10-bit mask `1 << (card_id - 63)`
+/// of the Sanctuary that owns it; `0` for base states (`0..=14`) and completed states (`31..=40`).
+pub const PREFIX_OWNER_SANCTUARY_BIT: [u16; NUM_STACK_STATES] = {
+    let mut table = [0u16; NUM_STACK_STATES];
+    table[StackState::Prefix221 as usize] = 1u16 << 0; // S63
+    table[StackState::Prefix51 as usize] = 1u16 << 1; // S64
+    table[StackState::Prefix511 as usize] = 1u16 << 1;
+    table[StackState::Prefix223 as usize] = 1u16 << 2; // S65
+    table[StackState::Prefix336 as usize] = 1u16 << 3; // S66
+    table[StackState::Prefix13 as usize] = 1u16 << 4; // S67
+    table[StackState::Prefix134 as usize] = 1u16 << 4;
+    table[StackState::Prefix53 as usize] = 1u16 << 5; // S68
+    table[StackState::Prefix533 as usize] = 1u16 << 5;
+    table[StackState::Prefix11 as usize] = 1u16 << 6; // S69
+    table[StackState::Prefix113 as usize] = 1u16 << 6;
+    table[StackState::Prefix362 as usize] = 1u16 << 7; // S70
+    table[StackState::Prefix55 as usize] = 1u16 << 8; // S71
+    table[StackState::Prefix552 as usize] = 1u16 << 8;
+    table[StackState::Prefix44 as usize] = 1u16 << 9; // S72
+    table[StackState::Prefix445 as usize] = 1u16 << 9;
+    table
+};
+
+/// Resolves `(cur_state, color)` under standard stacking plus any held unbuilt Sanctuaries
+/// (`held_sanctuary_mask` has bit `s` set when card `63 + s` is in hand).
+#[inline]
+pub const fn next_stack_state(cur_state: u8, color: Color, held_sanctuary_mask: u16) -> u8 {
+    let base = PLACE_TRANSITION[cur_state as usize][color as usize];
+    if base != ILLEGAL {
+        return base;
+    }
+    let mut m = held_sanctuary_mask;
+    let c = color as u8;
+    while m != 0 {
+        let s = m.trailing_zeros() as usize;
+        m &= m - 1;
+        let steps = SANCTUARY_STEPS[s];
+        if steps[0].0 == cur_state && steps[0].1 == c {
+            return steps[0].2;
+        }
+        if steps[1].0 == cur_state && steps[1].1 == c {
+            return steps[1].2;
+        }
+        if steps[2].0 == cur_state && steps[2].1 == c {
+            return steps[2].2;
+        }
+    }
+    ILLEGAL
+}
+
+pub const STATE_MASK_BITS: u8 = 0x3F;
+pub const ANIMAL_CUBE_BIT: u8 = 0x40;
+pub const WHISPER_CUBE_BIT: u8 = 0x80;
+pub const ANY_CUBE_BITS: u8 = ANIMAL_CUBE_BIT | WHISPER_CUBE_BIT;
+
+/// Compact 44-byte zero-allocation board representation.
+/// Each cell packs `stack_state (bits 0..6) | (animal_cube << 6) | (whisper_cube << 7)`.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
 pub struct Board {
     occupied_mask: u32,
-    cube_mask: u32,
+    animal_cube_mask: u32,
+    whisper_cube_mask: u32,
+    sanctuary_done_mask: u32,
     cells: [u8; MAX_HEXES],
     empty_count: u8,
 }
@@ -220,7 +427,9 @@ impl Board {
     pub const fn new(side: BoardSide) -> Self {
         Self {
             occupied_mask: 0,
-            cube_mask: 0,
+            animal_cube_mask: 0,
+            whisper_cube_mask: 0,
+            sanctuary_done_mask: 0,
             cells: [0u8; MAX_HEXES],
             empty_count: side.hex_count() as u8,
         }
@@ -240,8 +449,24 @@ impl Board {
     }
 
     #[inline]
+    pub const fn has_animal_cube(&self, hex: u8) -> bool {
+        (self.cells[hex as usize] & ANIMAL_CUBE_BIT) != 0
+    }
+
+    #[inline]
+    pub const fn has_whisper_cube(&self, hex: u8) -> bool {
+        (self.cells[hex as usize] & WHISPER_CUBE_BIT) != 0
+    }
+
+    #[inline]
+    pub const fn has_any_cube(&self, hex: u8) -> bool {
+        (self.cells[hex as usize] & ANY_CUBE_BITS) != 0
+    }
+
+    /// Backwards-compatible alias for `has_animal_cube`.
+    #[inline]
     pub const fn has_cube(&self, hex: u8) -> bool {
-        (self.cells[hex as usize] & CUBE_BIT) != 0
+        self.has_animal_cube(hex)
     }
 
     #[inline]
@@ -250,8 +475,29 @@ impl Board {
     }
 
     #[inline]
+    pub const fn animal_cube_mask(&self) -> u32 {
+        self.animal_cube_mask
+    }
+
+    #[inline]
+    pub const fn whisper_cube_mask(&self) -> u32 {
+        self.whisper_cube_mask
+    }
+
+    #[inline]
+    pub const fn any_cube_mask(&self) -> u32 {
+        self.animal_cube_mask | self.whisper_cube_mask
+    }
+
+    /// Backwards-compatible alias for `animal_cube_mask`.
+    #[inline]
     pub const fn cube_mask(&self) -> u32 {
-        self.cube_mask
+        self.animal_cube_mask
+    }
+
+    #[inline]
+    pub const fn sanctuary_done_mask(&self) -> u32 {
+        self.sanctuary_done_mask
     }
 
     #[inline]
@@ -264,49 +510,132 @@ impl Board {
         Color::from_index(TOP_COLOR[self.state_raw(hex) as usize])
     }
 
+    /// 10-bit mask of Sanctuaries that already have an in-progress non-base prefix stack on this board.
+    /// Once started on a hex, a Sanctuary cannot be started a second time on another hex.
     #[inline]
-    pub const fn can_place(&self, hex: u8, color: Color) -> bool {
+    pub const fn started_sanctuary_mask(&self) -> u16 {
+        let mut started = 0u16;
+        let mut occ = self.occupied_mask & !self.sanctuary_done_mask;
+        while occ != 0 {
+            let idx = occ.trailing_zeros() as usize;
+            occ &= occ - 1;
+            let st = (self.cells[idx] & STATE_MASK_BITS) as usize;
+            started |= PREFIX_OWNER_SANCTUARY_BIT[st];
+        }
+        started
+    }
+
+    #[inline]
+    pub const fn can_place_with_sanctuaries(
+        &self,
+        hex: u8,
+        color: Color,
+        held_sanctuary_mask: u16,
+    ) -> bool {
         let cell = self.cells[hex as usize];
-        if (cell & CUBE_BIT) != 0 {
+        if (cell & ANY_CUBE_BITS) != 0 {
             return false;
         }
-        PLACE_TRANSITION[(cell & STATE_MASK_BITS) as usize][color as usize] != ILLEGAL
+        let cur = cell & STATE_MASK_BITS;
+        if cur >= FIRST_SANCTUARY_DONE_STATE {
+            return false;
+        }
+        let eff_held = if held_sanctuary_mask != 0 && (cur as usize) < NUM_BASE_STACK_STATES {
+            held_sanctuary_mask & !self.started_sanctuary_mask()
+        } else {
+            held_sanctuary_mask
+        };
+        next_stack_state(cur, color, eff_held) != ILLEGAL
+    }
+
+    #[inline]
+    pub const fn can_place(&self, hex: u8, color: Color) -> bool {
+        self.can_place_with_sanctuaries(hex, color, 0)
+    }
+
+    /// Places `color` on `hex` allowing active Sanctuary prefix extensions.
+    /// Returns `Some(completed_sanctuary_card_id)` if the placement succeeded (`None` inside
+    /// `Some` when no Sanctuary completed, or `Some(63..=72)` when a Sanctuary completed);
+    /// returns `None` if the placement is illegal.
+    #[inline]
+    pub fn place_token_with_sanctuaries(
+        &mut self,
+        hex: u8,
+        color: Color,
+        held_sanctuary_mask: u16,
+    ) -> Option<Option<u8>> {
+        let idx = hex as usize;
+        let cell = self.cells[idx];
+        if (cell & ANY_CUBE_BITS) != 0 {
+            return None;
+        }
+        let cur = cell & STATE_MASK_BITS;
+        if cur >= FIRST_SANCTUARY_DONE_STATE {
+            return None;
+        }
+        let eff_held = if held_sanctuary_mask != 0 && (cur as usize) < NUM_BASE_STACK_STATES {
+            held_sanctuary_mask & !self.started_sanctuary_mask()
+        } else {
+            held_sanctuary_mask
+        };
+        let next = next_stack_state(cur, color, eff_held);
+        if next == ILLEGAL {
+            return None;
+        }
+        self.cells[idx] = next;
+        let bit = 1u32 << idx;
+        if cur == 0 {
+            self.occupied_mask |= bit;
+            self.empty_count -= 1;
+        }
+        if next >= FIRST_SANCTUARY_DONE_STATE {
+            self.sanctuary_done_mask |= bit;
+            Some(Some(FIRST_SANCTUARY_CARD_ID + (next - FIRST_SANCTUARY_DONE_STATE)))
+        } else {
+            Some(None)
+        }
     }
 
     #[inline]
     pub fn place_token(&mut self, hex: u8, color: Color) -> bool {
-        let idx = hex as usize;
-        let cell = self.cells[idx];
-        if (cell & CUBE_BIT) != 0 {
-            return false;
-        }
-        let cur = cell & STATE_MASK_BITS;
-        let next = PLACE_TRANSITION[cur as usize][color as usize];
-        if next == ILLEGAL {
-            return false;
-        }
-        self.cells[idx] = next;
-        if cur == 0 {
-            self.occupied_mask |= 1u32 << idx;
-            self.empty_count -= 1;
-        }
-        true
+        self.place_token_with_sanctuaries(hex, color, 0).is_some()
     }
 
     #[inline]
     pub fn place_cube(&mut self, hex: u8) -> bool {
         let idx = hex as usize;
         let cell = self.cells[idx];
-        if (cell & CUBE_BIT) != 0 || (cell & STATE_MASK_BITS) == 0 {
+        let st = cell & STATE_MASK_BITS;
+        if (cell & ANIMAL_CUBE_BIT) != 0 || st == 0 || st >= FIRST_SANCTUARY_DONE_STATE {
             return false;
         }
-        self.cells[idx] = cell | CUBE_BIT;
-        self.cube_mask |= 1u32 << idx;
+        self.cells[idx] = cell | ANIMAL_CUBE_BIT;
+        self.animal_cube_mask |= 1u32 << idx;
         true
     }
 
-    /// Sets a cell's stack state and cube flag directly (for fixtures/tests/replay loading).
-    pub fn set_cell(&mut self, side: BoardSide, hex: u8, state: StackState, has_cube: bool) {
+    #[inline]
+    pub fn place_whisper_cube(&mut self, hex: u8) -> bool {
+        let idx = hex as usize;
+        let cell = self.cells[idx];
+        let st = cell & STATE_MASK_BITS;
+        if (cell & WHISPER_CUBE_BIT) != 0 || st == 0 || st >= FIRST_SANCTUARY_DONE_STATE {
+            return false;
+        }
+        self.cells[idx] = cell | WHISPER_CUBE_BIT;
+        self.whisper_cube_mask |= 1u32 << idx;
+        true
+    }
+
+    /// Sets a cell's stack state and cube flags directly (for fixtures/tests/replay loading).
+    pub fn set_cell_full(
+        &mut self,
+        side: BoardSide,
+        hex: u8,
+        state: StackState,
+        has_animal_cube: bool,
+        has_whisper_cube: bool,
+    ) {
         debug_assert!((hex as usize) < side.hex_count());
         let idx = hex as usize;
         let bit = 1u32 << idx;
@@ -314,7 +643,9 @@ impl Board {
         let was_occ = (self.occupied_mask & bit) != 0;
         let now_occ = raw != 0;
 
-        self.cells[idx] = raw | if has_cube { CUBE_BIT } else { 0 };
+        self.cells[idx] = raw
+            | if has_animal_cube { ANIMAL_CUBE_BIT } else { 0 }
+            | if has_whisper_cube { WHISPER_CUBE_BIT } else { 0 };
         if now_occ {
             self.occupied_mask |= bit;
             if !was_occ {
@@ -326,30 +657,66 @@ impl Board {
                 self.empty_count += 1;
             }
         }
-        if has_cube {
-            self.cube_mask |= bit;
+        if has_animal_cube {
+            self.animal_cube_mask |= bit;
         } else {
-            self.cube_mask &= !bit;
+            self.animal_cube_mask &= !bit;
+        }
+        if has_whisper_cube {
+            self.whisper_cube_mask |= bit;
+        } else {
+            self.whisper_cube_mask &= !bit;
+        }
+        if raw >= FIRST_SANCTUARY_DONE_STATE {
+            self.sanctuary_done_mask |= bit;
+        } else {
+            self.sanctuary_done_mask &= !bit;
         }
     }
 
-    /// Returns a bitmask of all active hexes where `color` can legally be placed right now.
+    /// Sets a cell's stack state and Animal/Spirit cube flag (clears any Whisper cube).
+    pub fn set_cell(&mut self, side: BoardSide, hex: u8, state: StackState, has_cube: bool) {
+        self.set_cell_full(side, hex, state, has_cube, false);
+    }
+
+    /// Returns a bitmask of all active hexes where `color` can legally be placed right now,
+    /// accounting for any held unbuilt Sanctuaries (`held_sanctuary_mask`).
     #[inline]
-    pub fn legal_placement_mask(&self, side: BoardSide, color: Color) -> u32 {
+    pub fn legal_placement_mask_with_sanctuaries(
+        &self,
+        side: BoardSide,
+        color: Color,
+        held_sanctuary_mask: u16,
+    ) -> u32 {
         let active = side.active_mask();
         let empty = active & !self.occupied_mask;
         let mut mask = empty;
-        let c = color as usize;
-        let mut stackable = self.occupied_mask & !self.cube_mask;
+        let started_sanc = if held_sanctuary_mask != 0 {
+            self.started_sanctuary_mask()
+        } else {
+            0
+        };
+        let mut stackable = self.occupied_mask & !self.any_cube_mask() & !self.sanctuary_done_mask;
         while stackable != 0 {
             let idx = stackable.trailing_zeros() as usize;
             stackable &= stackable - 1;
             let st = self.cells[idx] & STATE_MASK_BITS;
-            if PLACE_TRANSITION[st as usize][c] != ILLEGAL {
+            let eff_held = if (st as usize) < NUM_BASE_STACK_STATES {
+                held_sanctuary_mask & !started_sanc
+            } else {
+                held_sanctuary_mask
+            };
+            if next_stack_state(st, color, eff_held) != ILLEGAL {
                 mask |= 1u32 << idx;
             }
         }
         mask
+    }
+
+    /// Returns a bitmask of all active hexes where `color` can legally be placed under base rules.
+    #[inline]
+    pub fn legal_placement_mask(&self, side: BoardSide, color: Color) -> u32 {
+        self.legal_placement_mask_with_sanctuaries(side, color, 0)
     }
 
     /// Total physical tokens on this board (used for conservation invariants).
