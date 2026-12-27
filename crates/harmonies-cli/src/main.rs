@@ -7,8 +7,8 @@ use std::path::Path;
 use std::time::Instant;
 
 use harmonies_core::{
-    coord_to_idx, ActiveCard, Board, BoardSide, GameConfig, GameState, Phase, Rng, StackState,
-    CARDS, NUM_CARDS,
+    coord_to_idx, encode_obs_v1_into, ActiveCard, Board, BoardSide, GameConfig, GameState,
+    HarmoniesNet, Hrm1Config, NnOutput, ObsV1, Phase, Rng, StackState, CARDS, NUM_CARDS,
 };
 use serde::Deserialize;
 
@@ -416,6 +416,115 @@ fn bench() {
     }
 }
 
+fn bench_nn() {
+    let mut rng = Rng::new(0x1234_5678_9ABC_DEF0);
+    let mut states = Vec::with_capacity(64);
+    let cfgs = [
+        GameConfig::new(2, BoardSide::SideA, true),
+        GameConfig::with_expansions(2, BoardSide::SideB, true, true, false, false),
+        GameConfig::crescendo(2, BoardSide::SideC, true),
+        GameConfig::crescendo(4, BoardSide::SideD, true),
+    ];
+    for &cfg in &cfgs {
+        for _ in 0..16 {
+            let mut st = GameState::new_game(cfg, &mut rng);
+            for _ in 0..35 {
+                if st.phase == Phase::GameOver {
+                    break;
+                }
+                if st.phase == Phase::AwaitingRefill {
+                    st.apply_refill(&mut rng);
+                    continue;
+                }
+                let m = st.canonical_actions();
+                let pick = rng.gen_range(m.count() as usize) as u32;
+                st.apply_action(m.nth_set(pick).unwrap());
+            }
+            if st.phase != Phase::GameOver {
+                states.push(st);
+            }
+        }
+    }
+
+    // 1. ObsV1 encode benchmark
+    let mut obs_buf = ObsV1::zeroed();
+    let enc_iters = 20_000usize;
+    let t0 = Instant::now();
+    let mut sink = 0.0f32;
+    for i in 0..enc_iters {
+        let st = &states[i % states.len()];
+        encode_obs_v1_into(st, true, st.phase == Phase::AwaitingRefill, &mut obs_buf);
+        sink += obs_buf.global_feats[47];
+    }
+    let dt_enc = t0.elapsed().as_secs_f64();
+    black_box(sink);
+    println!(
+        "ObsV1 encode    : {:>8.2} us/state ({:>9.0} states/sec, {} iters in {:.3}s)",
+        dt_enc * 1e6 / enc_iters as f64,
+        enc_iters as f64 / dt_enc,
+        enc_iters,
+        dt_enc
+    );
+
+    // Pre-encode 16 observations for NN eval benchmarks
+    let mut obs_batch = Vec::with_capacity(16);
+    for st in states.iter().take(16) {
+        let mut o = ObsV1::zeroed();
+        encode_obs_v1_into(st, true, st.phase == Phase::AwaitingRefill, &mut o);
+        obs_batch.push(o);
+    }
+
+    let presets = [
+        ("base", Hrm1Config::base(), 500usize),
+        ("medium", Hrm1Config::medium(), 250usize),
+        ("large", Hrm1Config::large(), 100usize),
+    ];
+    for (name, cfg, iters) in presets {
+        let params = cfg.expected_param_count().unwrap();
+        let net = HarmoniesNet::init_random(cfg, 0xCAFE_BABE);
+        let mut scratch = net.make_scratch();
+        let mut out = NnOutput::zeroed();
+
+        // Warmup
+        net.forward_into(&obs_batch[0], true, &mut scratch, &mut out);
+
+        // Single-eval
+        let t1 = Instant::now();
+        let mut acc = 0.0f32;
+        for i in 0..iters {
+            net.forward_into(&obs_batch[i % obs_batch.len()], true, &mut scratch, &mut out);
+            acc += out.v_dec_win[0] + out.policy_logits[0];
+        }
+        let dt_single = t1.elapsed().as_secs_f64();
+        black_box(acc);
+
+        // Batch-16 sequential eval
+        let batch_rounds = (iters / 16).max(4);
+        let t2 = Instant::now();
+        let mut acc2 = 0.0f32;
+        for _ in 0..batch_rounds {
+            for o in &obs_batch {
+                net.forward_into(o, true, &mut scratch, &mut out);
+                acc2 += out.v_dec_win[0];
+            }
+        }
+        let dt_batch = t2.elapsed().as_secs_f64();
+        black_box(acc2);
+        let batch_evals = batch_rounds * obs_batch.len();
+
+        println!(
+            "HRM1 {:6} ({:>4.2}M, {:>4.2}MB f16) | single: {:>7.1} us/eval ({:>6.0}/s) | batch-16: {:>7.1} us/eval ({:>6.0}/s)",
+            name,
+            params as f64 / 1e6,
+            (64 + params * 2) as f64 / (1024.0 * 1024.0),
+            dt_single * 1e6 / iters as f64,
+            iters as f64 / dt_single,
+            dt_batch * 1e6 / batch_evals as f64,
+            batch_evals as f64 / dt_batch
+        );
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let res = match args.get(1).map(|s| s.as_str()) {
@@ -429,13 +538,19 @@ fn main() {
             bench();
             Ok(())
         }
+        Some("bench-nn") => {
+            bench_nn();
+            Ok(())
+        }
         None => {
             println!("harmonies-cli {}", harmonies_core::CRATE_VERSION);
-            println!("subcommands: verify-catalog | score-parity | replay-parity <path> | bench");
+            println!(
+                "subcommands: verify-catalog | score-parity | replay-parity <path> | bench | bench-nn"
+            );
             Ok(())
         }
         Some(other) => Err(format!(
-            "unknown subcommand '{other}' (expected verify-catalog | score-parity | replay-parity | bench)"
+            "unknown subcommand '{other}' (expected verify-catalog | score-parity | replay-parity | bench | bench-nn)"
         )),
     };
     if let Err(err) = res {

@@ -1,0 +1,204 @@
+"""Exact PyTorch <-> Rust HRM1 parity and gradient-flow verification tests."""
+
+from __future__ import annotations
+
+import struct
+import zlib
+
+import harmonies_py as hp
+import numpy as np
+import pytest
+import torch
+
+from training.export_weights import HRM1_HEADER_BYTES, export_hrm1_bytes, make_f16_dequantized_copy
+from training.model import (
+    NUM_ACTIONS,
+    OBS_CARD_DIM,
+    OBS_CARD_SLOTS,
+    OBS_GLOBAL_DIM,
+    OBS_HEX_COUNT,
+    OBS_HEX_DIM,
+    OBS_HOLE_COUNT,
+    OBS_HOLE_DIM,
+    OBS_OPP_ACTIVE_CARDS,
+    OBS_OPP_COUNT,
+    OBS_OPP_DIM,
+    PRESETS,
+    HarmoniesNet,
+)
+
+
+def _sample_diverse_batch(n: int = 32, seed: int = 42) -> dict[str, np.ndarray]:
+    """Roll out real games spanning all 4 board sides (A, B, C, D) and Crescendo."""
+    env = hp.HarmoniesVecEnv(
+        num_envs=n,
+        seed=seed,
+        mode_mix={
+            "players": {1: 0.2, 2: 0.3, 3: 0.25, 4: 0.25},
+            "sides": {"A": 0.25, "B": 0.25, "C": 0.25, "D": 0.25},
+            "profiles": {
+                "base": 0.25,
+                "spirit": 0.25,
+                "arena_b_pulse": 0.25,
+                "crescendo_full": 0.25,
+            },
+        },
+        use_canonical_mask=True,
+        auto_step_forced=True,
+    )
+    obs = {
+        "hero_hex": np.zeros((n, OBS_HEX_COUNT, OBS_HEX_DIM), dtype=np.float32),
+        "card_ids": np.zeros((n, OBS_CARD_SLOTS), dtype=np.uint8),
+        "card_feats": np.zeros((n, OBS_CARD_SLOTS, OBS_CARD_DIM), dtype=np.float32),
+        "opp_card_ids": np.zeros((n, OBS_OPP_COUNT, OBS_OPP_ACTIVE_CARDS), dtype=np.uint8),
+        "opp_feats": np.zeros((n, OBS_OPP_COUNT, OBS_OPP_DIM), dtype=np.float32),
+        "holes": np.zeros((n, OBS_HOLE_COUNT, OBS_HOLE_DIM), dtype=np.float32),
+        "global_feats": np.zeros((n, OBS_GLOBAL_DIM), dtype=np.float32),
+        "side_idx": np.zeros((n,), dtype=np.uint8),
+        "active_seats": np.zeros((n,), dtype=np.uint8),
+        "action_mask": np.zeros((n, NUM_ACTIONS), dtype=np.uint8),
+    }
+    step = {
+        "done": np.zeros((n,), dtype=np.uint8),
+        "win_targets": np.zeros((n, 4), dtype=np.float32),
+        "final_scores": np.zeros((n, 4), dtype=np.float32),
+        "final_cat_scores": np.zeros((n, 4, 9), dtype=np.float32),
+        "final_cubes": np.zeros((n, 4), dtype=np.float32),
+        "episode_turns": np.zeros((n,), dtype=np.int32),
+        "has_afterstate": np.zeros((n,), dtype=np.uint8),
+        "afterstate_seat": np.zeros((n,), dtype=np.uint8),
+        "after_hero_hex": np.zeros((n, OBS_HEX_COUNT, OBS_HEX_DIM), dtype=np.float32),
+        "after_card_ids": np.zeros((n, OBS_CARD_SLOTS), dtype=np.uint8),
+        "after_card_feats": np.zeros((n, OBS_CARD_SLOTS, OBS_CARD_DIM), dtype=np.float32),
+        "after_opp_card_ids": np.zeros((n, OBS_OPP_COUNT, OBS_OPP_ACTIVE_CARDS), dtype=np.uint8),
+        "after_opp_feats": np.zeros((n, OBS_OPP_COUNT, OBS_OPP_DIM), dtype=np.float32),
+        "after_holes": np.zeros((n, OBS_HOLE_COUNT, OBS_HOLE_DIM), dtype=np.float32),
+        "after_global_feats": np.zeros((n, OBS_GLOBAL_DIM), dtype=np.float32),
+        "after_side_idx": np.zeros((n,), dtype=np.uint8),
+        "after_active_seats": np.zeros((n,), dtype=np.uint8),
+    }
+    env.encode_into(**obs)
+
+    rng = np.random.default_rng(seed)
+    # Advance 18 random legal steps so boards, cards, cubes, and opponents are richly populated
+    for _ in range(18):
+        actions = np.empty((n,), dtype=np.uint16)
+        for i in range(n):
+            legal = np.flatnonzero(obs["action_mask"][i])
+            actions[i] = int(legal[rng.integers(0, len(legal))])
+        env.step_into(actions, **obs, **step)
+
+    assert set(obs["side_idx"].tolist()) == {0, 1, 2, 3}, "batch must cover all 4 board sides"
+    return obs
+
+
+@pytest.mark.parametrize("preset", ["base", "medium", "large"])
+def test_pytorch_rust_hrm1_parity(preset: str) -> None:
+    torch.manual_seed(1234)
+    batch = _sample_diverse_batch(n=32, seed=77)
+
+    model = HarmoniesNet(PRESETS[preset]).eval()
+    blob, num_params, crc = export_hrm1_bytes(model)
+
+    # Verify header, param count, and CRC-32 match Rust codec
+    assert len(blob) == HRM1_HEADER_BYTES + num_params * 2
+    hdr = struct.unpack("<4s15I", blob[:HRM1_HEADER_BYTES])
+    assert hdr[0] == b"HRM1"
+    assert hdr[14] == num_params
+    assert hdr[15] == crc
+    assert (zlib.crc32(blob[HRM1_HEADER_BYTES:]) & 0xFFFFFFFF) == crc
+
+    rust_out = hp.rust_hrm1_forward_batch(
+        blob,
+        batch["hero_hex"],
+        batch["card_ids"],
+        batch["card_feats"],
+        batch["opp_card_ids"],
+        batch["opp_feats"],
+        batch["holes"],
+        batch["global_feats"],
+        batch["side_idx"],
+        batch["active_seats"],
+        batch["action_mask"],
+        mask_illegal=True,
+    )
+
+    t_in = {
+        "hero_hex": torch.from_numpy(batch["hero_hex"]),
+        "card_ids": torch.from_numpy(batch["card_ids"]),
+        "card_feats": torch.from_numpy(batch["card_feats"]),
+        "opp_card_ids": torch.from_numpy(batch["opp_card_ids"]),
+        "opp_feats": torch.from_numpy(batch["opp_feats"]),
+        "holes": torch.from_numpy(batch["holes"]),
+        "global_feats": torch.from_numpy(batch["global_feats"]),
+        "side_idx": torch.from_numpy(batch["side_idx"]),
+        "active_seats": torch.from_numpy(batch["active_seats"]),
+        "action_mask": torch.from_numpy(batch["action_mask"]),
+    }
+
+    with torch.no_grad():
+        # 1. Full f32 PyTorch vs f16-exported Rust (< 5e-3 tolerance)
+        pt_f32 = model(**t_in, mask_illegal=True)
+        for key in ("policy_logits", "v_dec_win", "pmf_dec", "v_after_win", "pmf_after"):
+            pt_arr = pt_f32[key].numpy()
+            rs_arr = rust_out[key]
+            assert pt_arr.shape == rs_arr.shape
+            max_diff = float(np.max(np.abs(pt_arr - rs_arr)))
+            assert max_diff < 5e-3, f"[{preset}] f32 vs rust {key} max_diff={max_diff:.6f}"
+
+        # 2. f16-dequantized PyTorch vs Rust (< 1e-4 exact arithmetic parity)
+        q_model, q_fused = make_f16_dequantized_copy(model)
+        pt_q = q_model(**t_in, mask_illegal=True, fused_card_embed_override=q_fused)
+        for key in ("policy_logits", "v_dec_win", "pmf_dec", "v_after_win", "pmf_after"):
+            pt_arr = pt_q[key].numpy()
+            rs_arr = rust_out[key]
+            max_diff = float(np.max(np.abs(pt_arr - rs_arr)))
+            assert max_diff < 1e-4, f"[{preset}] dequant vs rust {key} max_diff={max_diff:.6f}"
+
+
+def test_hrm1_all_trainable_params_receive_finite_nonzero_gradients() -> None:
+    torch.manual_seed(999)
+    batch = _sample_diverse_batch(n=32, seed=101)
+    model = HarmoniesNet("base").train()
+
+    out = model(
+        hero_hex=torch.from_numpy(batch["hero_hex"]),
+        card_ids=torch.from_numpy(batch["card_ids"]),
+        card_feats=torch.from_numpy(batch["card_feats"]),
+        opp_card_ids=torch.from_numpy(batch["opp_card_ids"]),
+        opp_feats=torch.from_numpy(batch["opp_feats"]),
+        holes=torch.from_numpy(batch["holes"]),
+        global_feats=torch.from_numpy(batch["global_feats"]),
+        side_idx=torch.from_numpy(batch["side_idx"]),
+        active_seats=torch.from_numpy(batch["active_seats"]),
+        action_mask=None,
+        mask_illegal=False,
+        return_aux=True,
+    )
+
+    loss = (
+        out["policy_logits"].pow(2).mean()
+        + out["v_dec_win"].pow(2).mean()
+        + out["pmf_dec"].pow(2).mean()
+        + out["v_after_win"].pow(2).mean()
+        + out["pmf_after"].pow(2).mean()
+        + out["aux_cat_scores"].pow(2).mean()
+        + out["aux_final_cubes"].pow(2).mean()
+        + out["aux_turns_left"].pow(2).mean()
+    )
+    loss.backward()
+
+    zero_grad_params: list[str] = []
+    non_finite_params: list[str] = []
+    for name, param in model.named_parameters():
+        assert param.requires_grad
+        if param.grad is None:
+            zero_grad_params.append(f"{name} (None)")
+            continue
+        if not torch.isfinite(param.grad).all():
+            non_finite_params.append(name)
+        if float(param.grad.abs().max()) == 0.0:
+            zero_grad_params.append(f"{name} (all zero)")
+
+    assert not non_finite_params, f"Non-finite gradients in: {non_finite_params}"
+    assert not zero_grad_params, f"Zero/missing gradients in: {zero_grad_params}"

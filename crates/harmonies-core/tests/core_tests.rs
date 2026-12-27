@@ -901,3 +901,180 @@ fn fuzz_expansions_side_c_side_d_and_crescendo() {
         }
     }
 }
+
+#[test]
+fn obs_v1_static_card_props_and_channel_invariants() {
+    use harmonies_core::obs::{
+        encode_obs_v1_into, static_card_props_v1, ObsV1, CARD_BEST_PROGRESS, CARD_IS_PRESENT,
+        CARD_IS_SANCTUARY_STARTED, GLOB_IS_AFTERSTATE, GLOB_IS_CHOOSE_SPIRIT, GLOB_SIDE_BASE,
+        HEX_IS_ACTIVE, HEX_IS_FIXED_NON_ARID, HEX_IS_IRRIGATED, HEX_PATTERN_PROGRESS_BASE,
+        OBS_CARD_VOCAB, OBS_GLOBAL_DIM, OBS_HEX_COUNT, OBS_HEX_DIM,
+    };
+
+    let props = static_card_props_v1();
+    assert_eq!(props.len(), OBS_CARD_VOCAB);
+    assert!(props[0].iter().all(|&v| v == 0.0));
+    for cid in 1..=72usize {
+        let kind_sum: f32 = props[cid][0..5].iter().sum();
+        assert!((kind_sum - 1.0).abs() < 1e-6, "card {cid} kind one-hot");
+        for &v in &props[cid] {
+            assert!(v.is_finite(), "non-finite prop on card {cid}");
+        }
+    }
+
+    // Side D irrigation + inactive hex zeroing + Sanctuary single-start binding in ObsV1.
+    let cfg = GameConfig::crescendo(3, BoardSide::SideD, true);
+    let mut rng = Rng::new(42);
+    let mut st = GameState::new_game(cfg, &mut rng);
+    let mut obs = ObsV1::zeroed();
+    encode_obs_v1_into(&st, true, false, &mut obs);
+    assert_eq!(obs.side_idx, 3);
+    assert_eq!(obs.active_seats, 3);
+    assert_eq!(obs.global_feats[GLOB_SIDE_BASE + 3], 1.0);
+    assert_eq!(obs.global_feats[GLOB_IS_CHOOSE_SPIRIT], 1.0);
+    assert_eq!(obs.global_feats[GLOB_IS_AFTERSTATE], 0.0);
+    // Inactive hex 25 on Side D (25 active hexes) must be completely zeroed.
+    assert!(obs.hero_hex[25].iter().all(|&v| v == 0.0));
+    for h in 0..25 {
+        assert_eq!(obs.hero_hex[h][HEX_IS_ACTIVE], 1.0);
+        let expected_fixed = if (SIDE_D_NON_ARID_MASK & (1u32 << h)) != 0 {
+            1.0
+        } else {
+            0.0
+        };
+        assert_eq!(obs.hero_hex[h][HEX_IS_FIXED_NON_ARID], expected_fixed);
+        assert_eq!(obs.hero_hex[h][HEX_IS_IRRIGATED], expected_fixed);
+    }
+    // Spirit options present during ChooseSpirit.
+    assert_ne!(obs.card_ids[12], 0);
+    assert_ne!(obs.card_ids[13], 0);
+    assert_eq!(obs.card_feats[12][CARD_IS_PRESENT], 1.0);
+
+    // Choose spirit -> TurnPlay: spirit options cleared, opponent relative seats populated.
+    st.apply_action(Action::ChooseSpirit(0).encode());
+    let h_a = coord_to_idx(BoardSide::SideD, 0, 1).unwrap();
+    let h_b = coord_to_idx(BoardSide::SideD, 0, 2).unwrap();
+    st.players[0].active_cards[1] = ActiveCard {
+        card_id: 64,
+        remaining_cubes: 0,
+    };
+    st.players[0]
+        .board
+        .set_cell(BoardSide::SideD, h_a, StackState::Prefix51, false);
+    st.players[0]
+        .board
+        .set_cell(BoardSide::SideD, h_b, StackState::Field, false);
+    encode_obs_v1_into(&st, true, false, &mut obs);
+    assert_eq!(obs.card_ids[12], 0);
+    assert_eq!(obs.card_ids[13], 0);
+    assert_eq!(obs.card_feats[1][CARD_IS_SANCTUARY_STARTED], 1.0);
+    assert!((obs.card_feats[1][CARD_BEST_PROGRESS] - 0.5).abs() < 1e-6);
+    assert!((obs.hero_hex[h_a as usize][HEX_PATTERN_PROGRESS_BASE + 1] - 0.5).abs() < 1e-6);
+    // Single-start binding: h_b cannot start a second S64 once started on h_a.
+    assert_eq!(obs.hero_hex[h_b as usize][HEX_PATTERN_PROGRESS_BASE + 1], 0.0);
+    // 3P -> opp 0 and opp 1 present, opp 2 zeroed.
+    assert_eq!(obs.opp_feats[0][0], 1.0);
+    assert_eq!(obs.opp_feats[1][0], 1.0);
+    assert!(obs.opp_feats[2].iter().all(|&v| v == 0.0));
+
+    // Fuzz ObsV1 across all 4 board sides, player counts, and afterstates: no NaN/Inf, exact mask match.
+    for side in [
+        BoardSide::SideA,
+        BoardSide::SideB,
+        BoardSide::SideC,
+        BoardSide::SideD,
+    ] {
+        let cfg_s = GameConfig::crescendo(2, side, true);
+        let mut g = GameState::new_game(cfg_s, &mut rng);
+        for _ in 0..80 {
+            if g.phase == Phase::GameOver {
+                break;
+            }
+            if g.phase == Phase::AwaitingRefill {
+                encode_obs_v1_into(&g, true, true, &mut obs);
+                assert_eq!(obs.global_feats[GLOB_IS_AFTERSTATE], 1.0);
+                assert!(obs.action_mask.iter().all(|&m| m == 0));
+                g.apply_refill(&mut rng);
+                continue;
+            }
+            encode_obs_v1_into(&g, true, false, &mut obs);
+            assert_eq!(obs.side_idx as usize, side.index());
+            for h in side.hex_count()..OBS_HEX_COUNT {
+                assert!(obs.hero_hex[h].iter().all(|&v| v == 0.0));
+            }
+            for h in 0..OBS_HEX_COUNT {
+                for c in 0..OBS_HEX_DIM {
+                    assert!(obs.hero_hex[h][c].is_finite());
+                }
+            }
+            for i in 0..OBS_GLOBAL_DIM {
+                assert!(obs.global_feats[i].is_finite());
+            }
+            let mask = g.canonical_actions();
+            let mut ones = 0u32;
+            for (idx, &m) in obs.action_mask.iter().enumerate() {
+                assert_eq!(m != 0, mask.contains(idx as u16));
+                ones += m as u32;
+            }
+            assert_eq!(ones, mask.count());
+            let pick = rng.gen_range(ones as usize) as u32;
+            g.apply_action(mask.nth_set(pick).unwrap());
+        }
+    }
+}
+
+#[test]
+fn hrm1_codec_crc32_and_forward_all_presets() {
+    use harmonies_core::{
+        crc32_ieee, encode_obs_v1, f16_bits_to_f32, f32_to_f16_bits, HarmoniesNet, Hrm1Config,
+        HRM1_HEADER_BYTES, NUM_ACTIONS,
+    };
+
+    // Standard CRC-32 check vector ("123456789" -> 0xCBF43926).
+    assert_eq!(crc32_ieee(b"123456789"), 0xCBF4_3926);
+
+    // f16 roundtrip on key values including subnormals and negatives.
+    for &v in &[0.0f32, -0.0, 1.0, -1.0, 0.5, 1.5, 65504.0, -0.000061035156] {
+        let rt = f16_bits_to_f32(f32_to_f16_bits(v));
+        assert!((rt - v).abs() <= 1e-3, "f16 roundtrip failed for {v}: got {rt}");
+    }
+
+    let mut rng = Rng::new(0xABCD_EF01);
+    let st = GameState::new_game(GameConfig::crescendo(3, BoardSide::SideD, true), &mut rng);
+    let obs = encode_obs_v1(&st, true, false);
+
+    for cfg in [Hrm1Config::base(), Hrm1Config::medium(), Hrm1Config::large()] {
+        let expected_params = cfg.expected_param_count().unwrap();
+        let net = HarmoniesNet::init_random(cfg, 12345);
+        let blob = net.to_hrm1_bytes();
+        assert_eq!(blob.len(), HRM1_HEADER_BYTES + expected_params * 2);
+
+        // Corrupt 1 payload byte -> CRC-32 must reject.
+        let mut bad = blob.clone();
+        bad[HRM1_HEADER_BYTES + 7] ^= 0x01;
+        assert!(HarmoniesNet::from_hrm1_bytes(&bad).is_err());
+
+        // Reload and verify deterministic finite outputs & legal-masking.
+        let loaded = HarmoniesNet::from_hrm1_bytes(&blob).unwrap();
+        let mut scratch = loaded.make_scratch();
+        let out_masked = loaded.forward(&obs, true, &mut scratch);
+        let out_unmasked = loaded.forward(&obs, false, &mut scratch);
+
+        for a in 0..NUM_ACTIONS {
+            assert!(out_unmasked.policy_logits[a].is_finite());
+            if obs.action_mask[a] == 0 {
+                assert_eq!(out_masked.policy_logits[a], -1.0e9);
+            } else {
+                assert_eq!(out_masked.policy_logits[a], out_unmasked.policy_logits[a]);
+            }
+        }
+        for p in 0..4 {
+            assert!(out_masked.v_dec_win[p].is_finite());
+            assert!(out_masked.v_after_win[p].is_finite());
+            for b in 0..40 {
+                assert!(out_masked.pmf_dec[p][b].is_finite());
+                assert!(out_masked.pmf_after[p][b].is_finite());
+            }
+        }
+    }
+}
