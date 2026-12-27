@@ -1,3 +1,4 @@
+mod human_eval;
 mod replay_parity;
 
 use std::collections::BTreeMap;
@@ -7,8 +8,10 @@ use std::path::Path;
 use std::time::Instant;
 
 use harmonies_core::{
-    coord_to_idx, encode_obs_v1_into, ActiveCard, Board, BoardSide, GameConfig, GameState,
-    HarmoniesNet, Hrm1Config, NnOutput, ObsV1, Phase, Rng, StackState, CARDS, NUM_CARDS,
+    coord_to_idx, encode_obs_v1_into, run_crn_arena, ActiveCard, ArenaConfig, Board, BoardSide,
+    Bot, GameConfig, GameState, GreedyTurnBot, HarmoniesNet, Hrm1Config, NnOutput, NnPolicyBot,
+    ObsV1, Phase, RandomBot, Rng, SearchBot, SearchConfig, SearchSession, StackState, CARDS,
+    NUM_CARDS,
 };
 use serde::Deserialize;
 
@@ -525,6 +528,314 @@ fn bench_nn() {
     }
 }
 
+fn parse_config_preset(name: &str) -> Result<GameConfig, String> {
+    match name {
+        "2p-arena" => Ok(GameConfig::with_expansions(2, BoardSide::SideB, false, true, false, false)),
+        "2p-base-a" => Ok(GameConfig::with_expansions(2, BoardSide::SideA, false, false, false, false)),
+        "2p-spirit-a" => Ok(GameConfig::with_expansions(2, BoardSide::SideA, true, false, false, false)),
+        "2p-crescendo-c" => Ok(GameConfig::with_expansions(2, BoardSide::SideC, false, true, true, true)),
+        "2p-crescendo-d" => Ok(GameConfig::with_expansions(2, BoardSide::SideD, false, true, true, true)),
+        "3p-crescendo" => Ok(GameConfig::with_expansions(3, BoardSide::SideC, false, true, true, true)),
+        "4p-crescendo" => Ok(GameConfig::with_expansions(4, BoardSide::SideC, false, true, true, true)),
+        "4p-base-a" => Ok(GameConfig::with_expansions(4, BoardSide::SideA, false, false, false, false)),
+        "1p-solo" => Ok(GameConfig::with_expansions(1, BoardSide::SideA, false, false, false, false)),
+        other => Err(format!(
+            "unknown config preset '{other}' (expected 2p-arena | 2p-base-a | 2p-spirit-a | 2p-crescendo-c | 2p-crescendo-d | 3p-crescendo | 4p-crescendo | 4p-base-a | 1p-solo)"
+        )),
+    }
+}
+
+fn load_model_spec(spec: &str) -> Result<HarmoniesNet, String> {
+    match spec {
+        "random-base" => Ok(HarmoniesNet::init_random(Hrm1Config::base(), 0xCAFE_BABE)),
+        "random-medium" => Ok(HarmoniesNet::init_random(Hrm1Config::medium(), 0xCAFE_BABE)),
+        "random-large" => Ok(HarmoniesNet::init_random(Hrm1Config::large(), 0xCAFE_BABE)),
+        path => {
+            let bytes = fs::read(path)
+                .map_err(|e| format!("failed to read weights file '{path}': {e}"))?;
+            HarmoniesNet::from_hrm1_bytes(&bytes)
+                .map_err(|e| format!("failed to load HRM1 weights '{path}': {e:?}"))
+        }
+    }
+}
+
+enum ParsedBotSpec {
+    Random,
+    Greedy,
+    Nn(HarmoniesNet),
+    Search(HarmoniesNet, SearchConfig),
+}
+
+fn parse_bot_spec(spec: &str) -> Result<ParsedBotSpec, String> {
+    if spec == "random" {
+        return Ok(ParsedBotSpec::Random);
+    }
+    if spec == "greedy" {
+        return Ok(ParsedBotSpec::Greedy);
+    }
+    if let Some(rest) = spec.strip_prefix("nn:") {
+        return Ok(ParsedBotSpec::Nn(load_model_spec(rest)?));
+    }
+    if let Some(rest) = spec.strip_prefix("search:") {
+        let mut cfg = SearchConfig::default();
+        let mut path_parts: Vec<&str> = Vec::new();
+        for part in rest.split(':') {
+            if let Some(v) = part.strip_prefix("sims=") {
+                cfg.sims = v
+                    .parse::<u32>()
+                    .map_err(|_| format!("invalid sims='{v}' in '{spec}'"))?;
+            } else if let Some(v) = part.strip_prefix("worlds=") {
+                cfg.num_worlds = v
+                    .parse::<u32>()
+                    .map_err(|_| format!("invalid worlds='{v}' in '{spec}'"))?;
+            } else if let Some(v) = part.strip_prefix("c_puct=") {
+                cfg.c_puct = v
+                    .parse::<f32>()
+                    .map_err(|_| format!("invalid c_puct='{v}' in '{spec}'"))?;
+            } else {
+                path_parts.push(part);
+            }
+        }
+        let model_path = path_parts.join(":");
+        return Ok(ParsedBotSpec::Search(load_model_spec(&model_path)?, cfg));
+    }
+    Err(format!(
+        "unknown bot spec '{spec}' (expected random | greedy | nn:<path> | search:<path>[:sims=64][:worlds=1][:c_puct=1.5])"
+    ))
+}
+
+struct OwnedBot<'a> {
+    inner: Box<dyn Bot + 'a>,
+}
+
+impl<'a> Bot for OwnedBot<'a> {
+    fn select_action(&mut self, state: &GameState, rng: &mut Rng) -> u16 {
+        self.inner.select_action(state, rng)
+    }
+}
+
+fn instantiate_bot<'a>(spec: &'a ParsedBotSpec) -> OwnedBot<'a> {
+    match spec {
+        ParsedBotSpec::Random => OwnedBot {
+            inner: Box::new(RandomBot),
+        },
+        ParsedBotSpec::Greedy => OwnedBot {
+            inner: Box::new(GreedyTurnBot),
+        },
+        ParsedBotSpec::Nn(net) => OwnedBot {
+            inner: Box::new(NnPolicyBot::new(net, 0.0)),
+        },
+        ParsedBotSpec::Search(net, cfg) => OwnedBot {
+            inner: Box::new(SearchBot::new(net, *cfg)),
+        },
+    }
+}
+
+fn run_arena_cmd(args: &[String]) -> Result<(), String> {
+    let mut hero_s: Option<String> = None;
+    let mut opp_s: Option<String> = None;
+    let mut cfg_s = "2p-arena".to_string();
+    let mut num_seeds = 20u32;
+    let mut base_seed = 42u64;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--hero" => {
+                i += 1;
+                hero_s = args.get(i).cloned();
+            }
+            "--opp" => {
+                i += 1;
+                opp_s = args.get(i).cloned();
+            }
+            "--config" => {
+                i += 1;
+                cfg_s = args
+                    .get(i)
+                    .cloned()
+                    .ok_or_else(|| "missing value for --config".to_string())?;
+            }
+            "--seeds" => {
+                i += 1;
+                num_seeds = args
+                    .get(i)
+                    .ok_or_else(|| "missing value for --seeds".to_string())?
+                    .parse::<u32>()
+                    .map_err(|_| "invalid --seeds value".to_string())?;
+            }
+            "--seed" => {
+                i += 1;
+                base_seed = args
+                    .get(i)
+                    .ok_or_else(|| "missing value for --seed".to_string())?
+                    .parse::<u64>()
+                    .map_err(|_| "invalid --seed value".to_string())?;
+            }
+            other => return Err(format!("unknown flag '{other}' for arena")),
+        }
+        i += 1;
+    }
+
+    let hero_str = hero_s.ok_or_else(|| {
+        "usage: harmonies-cli arena --hero <spec> --opp <spec> [--config <preset>] [--seeds <N>] [--seed <S>]".to_string()
+    })?;
+    let opp_str = opp_s.ok_or_else(|| {
+        "usage: harmonies-cli arena --hero <spec> --opp <spec> [--config <preset>] [--seeds <N>] [--seed <S>]".to_string()
+    })?;
+
+    let game_config = parse_config_preset(&cfg_s)?;
+    let hero_parsed = parse_bot_spec(&hero_str)?;
+    let opp_parsed = parse_bot_spec(&opp_str)?;
+    let mut hero_bot = instantiate_bot(&hero_parsed);
+    let mut opp_bot = instantiate_bot(&opp_parsed);
+
+    let t0 = Instant::now();
+    let res = run_crn_arena(
+        ArenaConfig {
+            game_config,
+            num_seeds,
+            base_seed,
+        },
+        &mut hero_bot,
+        &mut opp_bot,
+    );
+    let dt = t0.elapsed().as_secs_f64();
+
+    println!(
+        "arena ({cfg_s}, {} games across {num_seeds} CRN seeds, {:.2}s):",
+        res.games_played, dt
+    );
+    println!("  hero={hero_str} vs opp={opp_str}");
+    println!(
+        "  WinRate : {:.2}% ({:.1}/{}) | Elo {:+.1} (95% CI [{:+.1}, {:+.1}])",
+        res.hero_win_rate * 100.0,
+        res.hero_wins,
+        res.games_played,
+        res.elo_delta,
+        res.elo_ci95_low,
+        res.elo_ci95_high
+    );
+    println!(
+        "  Scores  : hero={:.2} | opp={:.2} | margin={:+.2} | mean_turns={:.1}",
+        res.hero_mean_score, res.opp_mean_score, res.mean_score_margin, res.mean_turns
+    );
+    Ok(())
+}
+
+fn run_search_bench_cmd(args: &[String]) -> Result<(), String> {
+    if args.is_empty() {
+        return Err(
+            "usage: harmonies-cli search-bench <path.hrm1 | random-base> [--sims 64] [--worlds 1] [--positions 16]"
+                .to_string(),
+        );
+    }
+    let model_spec = &args[0];
+    let mut sims = 64u32;
+    let mut worlds = 1u32;
+    let mut positions = 16usize;
+
+    let mut i = 1usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--sims" => {
+                i += 1;
+                sims = args
+                    .get(i)
+                    .ok_or_else(|| "missing value for --sims".to_string())?
+                    .parse::<u32>()
+                    .map_err(|_| "invalid --sims".to_string())?;
+            }
+            "--worlds" => {
+                i += 1;
+                worlds = args
+                    .get(i)
+                    .ok_or_else(|| "missing value for --worlds".to_string())?
+                    .parse::<u32>()
+                    .map_err(|_| "invalid --worlds".to_string())?;
+            }
+            "--positions" => {
+                i += 1;
+                positions = args
+                    .get(i)
+                    .ok_or_else(|| "missing value for --positions".to_string())?
+                    .parse::<usize>()
+                    .map_err(|_| "invalid --positions".to_string())?;
+            }
+            other => return Err(format!("unknown flag '{other}' for search-bench")),
+        }
+        i += 1;
+    }
+
+    let net = load_model_spec(model_spec)?;
+    let configs = [
+        GameConfig::with_expansions(2, BoardSide::SideA, true, false, false, false),
+        GameConfig::with_expansions(2, BoardSide::SideB, false, true, false, false),
+        GameConfig::with_expansions(2, BoardSide::SideC, false, true, true, true),
+        GameConfig::with_expansions(3, BoardSide::SideD, false, true, true, true),
+    ];
+
+    let mut rng = Rng::new(0x5EA1_C801);
+    let mut states = Vec::with_capacity(positions);
+    let mut greedy = GreedyTurnBot;
+    for idx in 0..positions {
+        let cfg = configs[idx % configs.len()];
+        let mut st = GameState::new_game(cfg, &mut rng);
+        let target_steps = 12 + (idx % 24);
+        for _ in 0..target_steps {
+            if st.phase == Phase::GameOver {
+                break;
+            }
+            if st.phase == Phase::AwaitingRefill {
+                st.apply_refill(&mut rng);
+                continue;
+            }
+            let act = greedy.select_action(&st, &mut rng);
+            st.apply_action(act);
+        }
+        while st.phase == Phase::AwaitingRefill {
+            st.apply_refill(&mut rng);
+        }
+        if st.phase != Phase::GameOver {
+            states.push(st);
+        }
+    }
+
+    let scfg = SearchConfig {
+        sims,
+        num_worlds: worlds,
+        ..SearchConfig::default()
+    };
+
+    let t0 = Instant::now();
+    let mut total_sims = 0u64;
+    let mut total_evals = 0u64;
+    let mut sink = 0u64;
+    for (idx, st) in states.iter().enumerate() {
+        let mut sess = SearchSession::new(*st, &net, scfg, 1000 + idx as u64);
+        let adv = sess.finish(&net);
+        total_sims += adv.sims_done as u64;
+        total_evals += adv.nn_evals as u64;
+        sink = sink.wrapping_add(adv.best_action as u64);
+    }
+    let dt = t0.elapsed().as_secs_f64();
+    black_box(sink);
+
+    let n = states.len().max(1) as f64;
+    println!(
+        "search-bench (model={model_spec}, positions={}, sims={sims}, worlds={worlds}):",
+        states.len()
+    );
+    println!(
+        "  ms/move={:.2} | sims/sec={:.0} | nn_evals/move={:.1} | total_time={:.3}s",
+        dt * 1000.0 / n,
+        total_sims as f64 / dt.max(1e-9),
+        total_evals as f64 / n,
+        dt
+    );
+    Ok(())
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let res = match args.get(1).map(|s| s.as_str()) {
@@ -534,6 +845,9 @@ fn main() {
             Some(p) => replay_parity::run_replay_parity(p),
             None => Err("usage: harmonies-cli replay-parity <file-or-dir>".to_string()),
         },
+        Some("arena") => run_arena_cmd(&args[2..]),
+        Some("search-bench") => run_search_bench_cmd(&args[2..]),
+        Some("human-eval") => human_eval::run_human_eval(&args[2..]),
         Some("bench") => {
             bench();
             Ok(())
@@ -545,12 +859,12 @@ fn main() {
         None => {
             println!("harmonies-cli {}", harmonies_core::CRATE_VERSION);
             println!(
-                "subcommands: verify-catalog | score-parity | replay-parity <path> | bench | bench-nn"
+                "subcommands: verify-catalog | score-parity | replay-parity <path> | arena | search-bench | human-eval | bench | bench-nn"
             );
             Ok(())
         }
         Some(other) => Err(format!(
-            "unknown subcommand '{other}' (expected verify-catalog | score-parity | replay-parity | bench | bench-nn)"
+            "unknown subcommand '{other}' (expected verify-catalog | score-parity | replay-parity | arena | search-bench | human-eval | bench | bench-nn)"
         )),
     };
     if let Err(err) = res {

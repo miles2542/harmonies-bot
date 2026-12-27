@@ -2,12 +2,15 @@
 
 pub mod action;
 pub mod board;
+pub mod bot;
 mod card_tables;
 pub mod cards;
+pub mod eval;
 pub mod geometry;
 pub mod nn;
 pub mod obs;
 pub mod scoring;
+pub mod search;
 pub mod state;
 
 pub const CRATE_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -47,7 +50,16 @@ pub use obs::{
     OBS_MODE_DIM, OBS_OPP_ACTIVE_CARDS, OBS_OPP_COUNT, OBS_OPP_DIM, OBS_STATIC_CARD_PROP_DIM,
     STATIC_CARD_PROPS_V1,
 };
+pub use bot::{Bot, GreedyTurnBot, NnPolicyBot, RandomBot};
+pub use eval::{
+    compute_elo_with_ci, finalize_arena_result, play_crn_game, run_crn_arena, run_crn_seed,
+    ArenaConfig, ArenaResult,
+};
 pub use scoring::{score_animal_card, score_player, solo_suns, ScoreBreakdown};
+pub use search::{
+    eval_value_vec, terminal_value_vec, SearchAdvice, SearchBot, SearchCandidate, SearchConfig,
+    SearchSession,
+};
 pub use state::{
     GameConfig, GameState, Phase, PlayerState, Rng, MAX_HOLES, MAX_PLAYERS, MAX_RIVER,
     MAX_SANCTUARY_RIVER, NO_HOLE, NO_PLACED_KEY, SOLO_HOLES, SOLO_RIVER,

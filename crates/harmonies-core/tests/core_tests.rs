@@ -1078,3 +1078,139 @@ fn hrm1_codec_crc32_and_forward_all_presets() {
         }
     }
 }
+
+#[test]
+fn greedy_turn_bot_beats_random_in_crn_arena() {
+    use harmonies_core::{run_crn_arena, ArenaConfig, GreedyTurnBot, RandomBot};
+
+    let cfg = ArenaConfig {
+        game_config: GameConfig::new(2, BoardSide::SideA, true),
+        num_seeds: 20,
+        base_seed: 2026,
+    };
+    let mut hero = GreedyTurnBot;
+    let mut opp = RandomBot;
+    let res = run_crn_arena(cfg, &mut hero, &mut opp);
+
+    assert_eq!(res.games_played, 40);
+    assert!(
+        res.hero_win_rate > 0.95,
+        "GreedyTurnBot win rate vs RandomBot too low: {:.3} (hero={:.1}, opp={:.1})",
+        res.hero_win_rate,
+        res.hero_mean_score,
+        res.opp_mean_score
+    );
+    assert!(
+        res.hero_mean_score > 70.0,
+        "GreedyTurnBot avg score on 2P Side A Spirit too low: {:.1}",
+        res.hero_mean_score
+    );
+    assert!(res.elo_delta > 300.0);
+    assert!(res.elo_ci95_low < res.elo_delta && res.elo_delta <= res.elo_ci95_high);
+}
+
+#[test]
+fn crn_arena_determinism_and_solo_support() {
+    use harmonies_core::{run_crn_arena, ArenaConfig, GreedyTurnBot, RandomBot};
+
+    let cfg_2p = ArenaConfig {
+        game_config: GameConfig::crescendo(2, BoardSide::SideC, true),
+        num_seeds: 4,
+        base_seed: 777,
+    };
+    let r1 = run_crn_arena(cfg_2p, &mut GreedyTurnBot, &mut RandomBot);
+    let r2 = run_crn_arena(cfg_2p, &mut GreedyTurnBot, &mut RandomBot);
+    assert_eq!(r1.games_played, 8);
+    assert_eq!(r1.hero_wins, r2.hero_wins);
+    assert_eq!(r1.hero_mean_score, r2.hero_mean_score);
+
+    let cfg_1p = ArenaConfig {
+        game_config: GameConfig::new(1, BoardSide::SideA, false),
+        num_seeds: 6,
+        base_seed: 888,
+    };
+    let r_solo = run_crn_arena(cfg_1p, &mut GreedyTurnBot, &mut RandomBot);
+    assert_eq!(r_solo.games_played, 6);
+    assert!(
+        r_solo.hero_mean_score > r_solo.opp_mean_score + 15.0,
+        "GreedyTurnBot should beat RandomBot in Solo: hero={:.1} opp={:.1}",
+        r_solo.hero_mean_score,
+        r_solo.opp_mean_score
+    );
+}
+
+#[test]
+fn search_session_chunked_determinism_and_completed_q_policy() {
+    use harmonies_core::{
+        Bot, HarmoniesNet, Hrm1Config, NnPolicyBot, SearchConfig, SearchSession, NUM_ACTIONS,
+    };
+
+    let tiny_cfg = Hrm1Config {
+        d_hex: 16,
+        hex_blocks: 1,
+        d_card: 16,
+        attn_layers: 1,
+        attn_heads: 2,
+        d_trunk: 32,
+        d_v: 16,
+    };
+    let net = HarmoniesNet::init_random(tiny_cfg, 0x1234_5678);
+
+    // Advance a 2P Crescendo game to a mid-turn decision state.
+    let mut rng = Rng::new(42);
+    let mut st = GameState::new_game(GameConfig::crescendo(2, BoardSide::SideB, true), &mut rng);
+    let mut pol_bot = NnPolicyBot::new(&net, 0.0);
+    for _ in 0..8 {
+        if st.phase == Phase::AwaitingRefill {
+            st.apply_refill(&mut rng);
+        } else {
+            let a = pol_bot.select_action(&st, &mut rng);
+            assert!(st.canonical_actions().contains(a));
+            st.apply_action(a);
+        }
+    }
+    if st.phase == Phase::AwaitingRefill {
+        st.apply_refill(&mut rng);
+    }
+
+    let scfg = SearchConfig {
+        sims: 16,
+        num_worlds: 2,
+        c_puct: 1.5,
+        c_scale: 50.0,
+        max_root_children: 16,
+        max_internal_children: 8,
+        cross_turn_lookahead: true,
+        max_refill_children: 2,
+        add_gumbel_noise: false,
+        use_canonical_mask: true,
+    };
+
+    // Run chunked in steps of 5 sims vs one-shot finish and assert identical results.
+    let mut s1 = SearchSession::new(st, &net, scfg, 999);
+    while !s1.step_sims(&net, 5) {}
+    let adv1 = s1.snapshot();
+
+    let mut s2 = SearchSession::new(st, &net, scfg, 999);
+    let adv2 = s2.finish(&net);
+
+    assert_eq!(adv1.best_action, adv2.best_action);
+    assert_eq!(adv1.sims_done, 32);
+    assert_eq!(adv1.nn_evals, adv2.nn_evals);
+
+    let legal = st.canonical_actions();
+    assert!(legal.contains(adv1.best_action));
+    let mut prob_sum = 0.0f32;
+    for a in 0..NUM_ACTIONS {
+        let p = adv1.completed_q_policy[a];
+        assert!(p.is_finite() && p >= 0.0);
+        if !legal.contains(a as u16) {
+            assert_eq!(p, 0.0, "illegal action {a} had nonzero completed_q_policy");
+        }
+        prob_sum += p;
+    }
+    assert!(
+        (prob_sum - 1.0).abs() < 1e-4,
+        "completed_q_policy sum != 1.0: {prob_sum}"
+    );
+}
