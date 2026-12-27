@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import os
 import struct
 import zlib
 from pathlib import Path
@@ -167,9 +168,16 @@ def export_hrm1_bytes(model: HarmoniesNet) -> tuple[bytes, int, int]:
 
 
 def export_hrm1_file(model: HarmoniesNet, path: str | Path) -> tuple[int, int]:
-    """Export `HarmoniesNet` to an `.hrm1` file on disk. Returns `(num_params, crc32)`."""
+    """Atomically export `HarmoniesNet` to an `.hrm1` file on disk. Returns `(num_params, crc32)`."""
     blob, num_params, crc = export_hrm1_bytes(model)
-    Path(path).write_bytes(blob)
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_name(target.name + ".tmp")
+    with open(tmp, "wb") as f:
+        f.write(blob)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, target)
     return num_params, crc
 
 

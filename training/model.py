@@ -282,7 +282,7 @@ class HarmoniesNet(nn.Module):
         dv = cfg.d_v
 
         # Static tables from Rust single source of truth
-        static_props = torch.from_numpy(hp.static_card_props_v1().copy())  # [73, 24] f32
+        static_props = torch.from_numpy(hp.static_card_props_v1().copy())  # [73, 22] f32
         self.register_buffer("static_card_props", static_props)
 
         vocab_mask = torch.ones(OBS_CARD_VOCAB, 1, dtype=torch.float32)

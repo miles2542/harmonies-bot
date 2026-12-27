@@ -662,17 +662,21 @@ impl HarmoniesVecEnv {
                     }
 
                     slot.state.apply_action(act);
+                    let mut captured_afterstate = false;
 
                     loop {
                         match slot.state.phase {
                             Phase::AwaitingRefill => {
-                                if let Some((ha_ptr, seat_ptr, a_ptrs)) = after_bundle {
-                                    encode_obs_v1_into(&slot.state, use_canon, true, after_obs);
-                                    unsafe {
-                                        ha_ptr.write(i, 1);
-                                        seat_ptr.write(i, slot.state.active_player);
-                                        a_ptrs.write_obs(i, after_obs);
+                                if !captured_afterstate {
+                                    if let Some((ha_ptr, seat_ptr, a_ptrs)) = after_bundle {
+                                        encode_obs_v1_into(&slot.state, use_canon, true, after_obs);
+                                        unsafe {
+                                            ha_ptr.write(i, 1);
+                                            seat_ptr.write(i, slot.state.active_player);
+                                            a_ptrs.write_obs(i, after_obs);
+                                        }
                                     }
+                                    captured_afterstate = true;
                                 }
                                 slot.episode_turns += 1;
                                 slot.state.apply_refill(&mut slot.rng);
