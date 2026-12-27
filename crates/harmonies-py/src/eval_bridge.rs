@@ -291,10 +291,13 @@ struct CardInst {
 
 struct ParsedReplay {
     num_players: usize,
-    decisions: Vec<(GameState, u16)>,
+    decisions: Vec<(GameState, u16, u32)>,
     afterstates: Vec<GameState>,
+    total_turns: u32,
     final_scores: [f32; 4],
     final_win_targets: [f32; 4],
+    final_cat_scores: [[f32; 9]; 4],
+    final_cubes: [f32; 4],
     unmapped: usize,
 }
 
@@ -540,10 +543,16 @@ fn parse_replay_file(path: &Path) -> Result<ParsedReplay, String> {
     let mut afterstates = Vec::new();
     let mut unmapped = 0usize;
 
-    fn push_dec(decisions: &mut Vec<(GameState, u16)>, unmapped: &mut usize, s: &GameState, a: Action) {
+    fn push_dec(
+        decisions: &mut Vec<(GameState, u16, u32)>,
+        unmapped: &mut usize,
+        s: &GameState,
+        a: Action,
+        turn_idx: u32,
+    ) {
         let code = a.encode();
         if s.legal_actions().contains(code) {
-            decisions.push((*s, code));
+            decisions.push((*s, code, turn_idx));
         } else {
             *unmapped += 1;
         }
@@ -575,7 +584,7 @@ fn parse_replay_file(path: &Path) -> Result<ParsedReplay, String> {
                                     st.central_holes[h_idx] = cols;
                                 }
                                 st.phase = Phase::TurnPlay;
-                                push_dec(&mut decisions, &mut unmapped, &st, Action::PickGroup(h_idx as u8));
+                                push_dec(&mut decisions, &mut unmapped, &st, Action::PickGroup(h_idx as u8), turns_completed);
                                 st.central_holes[h_idx] = [NO_COLOR; 3];
                                 st.emptied_hole = h_idx as u8;
                             } else {
@@ -617,7 +626,7 @@ fn parse_replay_file(path: &Path) -> Result<ParsedReplay, String> {
                         {
                             st.active_player = p_idx as u8;
                             st.phase = Phase::TurnPlay;
-                            push_dec(&mut decisions, &mut unmapped, &st, Action::StoreSanctuaryCube { slot: slot as u8 });
+                            push_dec(&mut decisions, &mut unmapped, &st, Action::StoreSanctuaryCube { slot: slot as u8 }, turns_completed);
                             let ac = &mut st.players[p_idx].active_cards[slot];
                             if ac.remaining_cubes > 0 {
                                 ac.remaining_cubes -= 1;
@@ -733,7 +742,7 @@ fn parse_replay_file(path: &Path) -> Result<ParsedReplay, String> {
                                         let mut sp_st = st;
                                         sp_st.active_player = p_idx as u8;
                                         sp_st.phase = Phase::ChooseSpirit;
-                                        push_dec(&mut decisions, &mut unmapped, &sp_st, Action::ChooseSpirit(opt_idx as u8));
+                                        push_dec(&mut decisions, &mut unmapped, &sp_st, Action::ChooseSpirit(opt_idx as u8), turns_completed);
                                     } else if opts_p != [0, 0] {
                                         unmapped += 1;
                                     }
@@ -747,7 +756,7 @@ fn parse_replay_file(path: &Path) -> Result<ParsedReplay, String> {
                                     {
                                         st.active_player = p_idx as u8;
                                         st.phase = Phase::TurnPlay;
-                                        push_dec(&mut decisions, &mut unmapped, &st, Action::DraftSanctuary(sslot as u8));
+                                        push_dec(&mut decisions, &mut unmapped, &st, Action::DraftSanctuary(sslot as u8), turns_completed);
                                         st.sanctuary_river[sslot] = 0;
                                     } else {
                                         unmapped += 1;
@@ -759,7 +768,7 @@ fn parse_replay_file(path: &Path) -> Result<ParsedReplay, String> {
                                     {
                                         st.active_player = p_idx as u8;
                                         st.phase = Phase::TurnPlay;
-                                        push_dec(&mut decisions, &mut unmapped, &st, Action::DraftRiver(rslot as u8));
+                                        push_dec(&mut decisions, &mut unmapped, &st, Action::DraftRiver(rslot as u8), turns_completed);
                                         st.river[rslot] = 0;
                                     } else {
                                         unmapped += 1;
@@ -846,7 +855,7 @@ fn parse_replay_file(path: &Path) -> Result<ParsedReplay, String> {
                                 };
                                 st.active_player = p_idx as u8;
                                 st.phase = Phase::TurnPlay;
-                                push_dec(&mut decisions, &mut unmapped, &st, Action::PlaceToken { color, hex });
+                                push_dec(&mut decisions, &mut unmapped, &st, Action::PlaceToken { color, hex }, turns_completed);
                                 let held_sanc = st.players[p_idx].held_sanctuary_mask();
                                 let _ = st.players[p_idx]
                                     .board
@@ -877,12 +886,15 @@ fn parse_replay_file(path: &Path) -> Result<ParsedReplay, String> {
                                 {
                                     st.active_player = p_idx as u8;
                                     st.phase = Phase::TurnPlay;
-                                    push_dec(&mut decisions, &mut unmapped, 
+                                    push_dec(
+                                        &mut decisions,
+                                        &mut unmapped,
                                         &st,
                                         Action::SettleCube {
                                             slot: slot as u8,
                                             hex,
                                         },
+                                        turns_completed,
                                     );
                                 } else {
                                     unmapped += 1;
@@ -926,7 +938,7 @@ fn parse_replay_file(path: &Path) -> Result<ParsedReplay, String> {
                     if gs_id == 80 {
                         if st.picked_group && st.hand_remaining() == 0 {
                             st.phase = Phase::TurnPlay;
-                            push_dec(&mut decisions, &mut unmapped, &st, Action::EndTurn);
+                            push_dec(&mut decisions, &mut unmapped, &st, Action::EndTurn, turns_completed);
                             let mut after_st = st;
                             after_st.phase = Phase::AwaitingRefill;
                             afterstates.push(after_st);
@@ -981,31 +993,49 @@ fn parse_replay_file(path: &Path) -> Result<ParsedReplay, String> {
     let mut totals = [0u16; 4];
     let mut cubes = [0u16; 4];
     let mut final_scores = [0.0f32; 4];
+    let mut final_cat_scores = [[0.0f32; 9]; 4];
+    let mut final_cubes = [0.0f32; 4];
     for p_idx in 0..(pc as usize) {
         let sb = st.score_player(p_idx);
         totals[p_idx] = sb.total;
         cubes[p_idx] = sb.cubes_placed as u16;
         final_scores[p_idx] = sb.total as f32;
+        final_cubes[p_idx] = sb.cubes_placed as f32;
+        final_cat_scores[p_idx] = [
+            sb.trees as f32,
+            sb.mountains as f32,
+            sb.fields as f32,
+            sb.buildings as f32,
+            sb.water as f32,
+            sb.animals as f32,
+            sb.spirit as f32,
+            sb.whispers as f32,
+            sb.sanctuaries as f32,
+        ];
     }
-    let mut best_key = (0u16, 0u16);
-    for p_idx in 0..(pc as usize) {
-        let k = (totals[p_idx], cubes[p_idx]);
-        if k > best_key {
-            best_key = k;
-        }
-    }
-    let n_winners = (0..(pc as usize))
-        .filter(|&p| (totals[p], cubes[p]) == best_key)
-        .count();
-    let share = if n_winners > 0 {
-        1.0 / (n_winners as f32)
-    } else {
-        0.0
-    };
     let mut final_win_targets = [0.0f32; 4];
-    for p_idx in 0..(pc as usize) {
-        if (totals[p_idx], cubes[p_idx]) == best_key {
-            final_win_targets[p_idx] = share;
+    if pc == 1 {
+        final_win_targets[0] = final_scores[0] / 150.0;
+    } else {
+        let mut best_key = (0u16, 0u16);
+        for p_idx in 0..(pc as usize) {
+            let k = (totals[p_idx], cubes[p_idx]);
+            if k > best_key {
+                best_key = k;
+            }
+        }
+        let n_winners = (0..(pc as usize))
+            .filter(|&p| (totals[p], cubes[p]) == best_key)
+            .count();
+        let share = if n_winners > 0 {
+            1.0 / (n_winners as f32)
+        } else {
+            0.0
+        };
+        for p_idx in 0..(pc as usize) {
+            if (totals[p_idx], cubes[p_idx]) == best_key {
+                final_win_targets[p_idx] = share;
+            }
         }
     }
 
@@ -1013,8 +1043,11 @@ fn parse_replay_file(path: &Path) -> Result<ParsedReplay, String> {
         num_players: pc as usize,
         decisions,
         afterstates,
+        total_turns: turns_completed,
         final_scores,
         final_win_targets,
+        final_cat_scores,
+        final_cubes,
         unmapped,
     })
 }
@@ -1120,7 +1153,7 @@ pub fn rust_eval_human_replays<'py>(
         for rep in &replays {
             n_unmapped += rep.unmapped;
             let np = rep.num_players;
-            for &(st, act) in &rep.decisions {
+            for &(st, act, _turn_idx) in &rep.decisions {
                 encode_obs_v1_into(&st, false, false, &mut obs);
                 net.forward_into(&obs, false, &mut scratch, &mut out);
                 let a_idx = act as usize;
@@ -1298,23 +1331,40 @@ pub fn extract_replay_dataset<'py>(
     let replays = parsed.map_err(PyValueError::new_err)?;
 
     let n_dec: usize = replays.iter().map(|r| r.decisions.len()).sum();
+    let n_aft: usize = replays.iter().map(|r| r.afterstates.len()).sum();
     let n_unmapped: usize = replays.iter().map(|r| r.unmapped).sum();
 
-    let (
-        hero_hex,
-        card_ids,
-        card_feats,
-        opp_card_ids,
-        opp_feats,
-        holes,
-        global_feats,
-        side_idx,
-        active_seats,
-        action_mask,
-        actions,
-        win_targets,
-        final_scores,
-    ) = py.allow_threads(|| {
+    struct SlExtracted {
+        hero_hex: Vec<f32>,
+        card_ids: Vec<u8>,
+        card_feats: Vec<f32>,
+        opp_card_ids: Vec<u8>,
+        opp_feats: Vec<f32>,
+        holes: Vec<f32>,
+        global_feats: Vec<f32>,
+        side_idx: Vec<u8>,
+        active_seats: Vec<u8>,
+        action_mask: Vec<u8>,
+        actions: Vec<u16>,
+        win_targets: Vec<f32>,
+        final_scores: Vec<f32>,
+        final_cat_scores: Vec<f32>,
+        final_cubes: Vec<f32>,
+        turns_left: Vec<f32>,
+        after_hero_hex: Vec<f32>,
+        after_card_ids: Vec<u8>,
+        after_card_feats: Vec<f32>,
+        after_opp_card_ids: Vec<u8>,
+        after_opp_feats: Vec<f32>,
+        after_holes: Vec<f32>,
+        after_global_feats: Vec<f32>,
+        after_side_idx: Vec<u8>,
+        after_active_seats: Vec<u8>,
+        after_win_targets: Vec<f32>,
+        after_final_scores: Vec<f32>,
+    }
+
+    let ext = py.allow_threads(|| {
         let mut hero_hex = Vec::with_capacity(n_dec * OBS_HEX_COUNT * OBS_HEX_DIM);
         let mut card_ids = Vec::with_capacity(n_dec * OBS_CARD_SLOTS);
         let mut card_feats = Vec::with_capacity(n_dec * OBS_CARD_SLOTS * OBS_CARD_DIM);
@@ -1328,11 +1378,27 @@ pub fn extract_replay_dataset<'py>(
         let mut actions = Vec::with_capacity(n_dec);
         let mut win_targets = Vec::with_capacity(n_dec * 4);
         let mut final_scores = Vec::with_capacity(n_dec * 4);
+        let mut final_cat_scores = Vec::with_capacity(n_dec * 4 * 9);
+        let mut final_cubes = Vec::with_capacity(n_dec * 4);
+        let mut turns_left = Vec::with_capacity(n_dec);
+
+        let mut after_hero_hex = Vec::with_capacity(n_aft * OBS_HEX_COUNT * OBS_HEX_DIM);
+        let mut after_card_ids = Vec::with_capacity(n_aft * OBS_CARD_SLOTS);
+        let mut after_card_feats = Vec::with_capacity(n_aft * OBS_CARD_SLOTS * OBS_CARD_DIM);
+        let mut after_opp_card_ids =
+            Vec::with_capacity(n_aft * OBS_OPP_COUNT * OBS_OPP_ACTIVE_CARDS);
+        let mut after_opp_feats = Vec::with_capacity(n_aft * OBS_OPP_COUNT * OBS_OPP_DIM);
+        let mut after_holes = Vec::with_capacity(n_aft * OBS_HOLE_COUNT * OBS_HOLE_DIM);
+        let mut after_global_feats = Vec::with_capacity(n_aft * OBS_GLOBAL_DIM);
+        let mut after_side_idx = Vec::with_capacity(n_aft);
+        let mut after_active_seats = Vec::with_capacity(n_aft);
+        let mut after_win_targets = Vec::with_capacity(n_aft * 4);
+        let mut after_final_scores = Vec::with_capacity(n_aft * 4);
 
         let mut obs = ObsV1::zeroed();
         for rep in &replays {
             let np = rep.num_players;
-            for &(st, act) in &rep.decisions {
+            for &(st, act, turn_idx) in &rep.decisions {
                 encode_obs_v1_into(&st, false, false, &mut obs);
                 for h in 0..OBS_HEX_COUNT {
                     hero_hex.extend_from_slice(&obs.hero_hex[h]);
@@ -1357,16 +1423,55 @@ pub fn extract_replay_dataset<'py>(
                 let ap = st.active_player as usize;
                 let mut rel_w = [0.0f32; 4];
                 let mut rel_s = [0.0f32; 4];
+                let mut rel_c = [0.0f32; 4 * 9];
+                let mut rel_cb = [0.0f32; 4];
+                for r in 0..np {
+                    let abs_p = (ap + r) % np;
+                    rel_w[r] = rep.final_win_targets[abs_p];
+                    rel_s[r] = rep.final_scores[abs_p];
+                    rel_c[r * 9..(r + 1) * 9].copy_from_slice(&rep.final_cat_scores[abs_p]);
+                    rel_cb[r] = rep.final_cubes[abs_p];
+                }
+                win_targets.extend_from_slice(&rel_w);
+                final_scores.extend_from_slice(&rel_s);
+                final_cat_scores.extend_from_slice(&rel_c);
+                final_cubes.extend_from_slice(&rel_cb);
+                turns_left.push(rep.total_turns.saturating_sub(turn_idx) as f32);
+            }
+
+            for &st in &rep.afterstates {
+                encode_obs_v1_into(&st, false, true, &mut obs);
+                for h in 0..OBS_HEX_COUNT {
+                    after_hero_hex.extend_from_slice(&obs.hero_hex[h]);
+                }
+                after_card_ids.extend_from_slice(&obs.card_ids);
+                for c in 0..OBS_CARD_SLOTS {
+                    after_card_feats.extend_from_slice(&obs.card_feats[c]);
+                }
+                for o in 0..OBS_OPP_COUNT {
+                    after_opp_card_ids.extend_from_slice(&obs.opp_card_ids[o]);
+                    after_opp_feats.extend_from_slice(&obs.opp_feats[o]);
+                }
+                for h in 0..OBS_HOLE_COUNT {
+                    after_holes.extend_from_slice(&obs.holes[h]);
+                }
+                after_global_feats.extend_from_slice(&obs.global_feats);
+                after_side_idx.push(obs.side_idx);
+                after_active_seats.push(obs.active_seats);
+
+                let ap = st.active_player as usize;
+                let mut rel_w = [0.0f32; 4];
+                let mut rel_s = [0.0f32; 4];
                 for r in 0..np {
                     let abs_p = (ap + r) % np;
                     rel_w[r] = rep.final_win_targets[abs_p];
                     rel_s[r] = rep.final_scores[abs_p];
                 }
-                win_targets.extend_from_slice(&rel_w);
-                final_scores.extend_from_slice(&rel_s);
+                after_win_targets.extend_from_slice(&rel_w);
+                after_final_scores.extend_from_slice(&rel_s);
             }
         }
-        (
+        SlExtracted {
             hero_hex,
             card_ids,
             card_feats,
@@ -1380,54 +1485,124 @@ pub fn extract_replay_dataset<'py>(
             actions,
             win_targets,
             final_scores,
-        )
+            final_cat_scores,
+            final_cubes,
+            turns_left,
+            after_hero_hex,
+            after_card_ids,
+            after_card_feats,
+            after_opp_card_ids,
+            after_opp_feats,
+            after_holes,
+            after_global_feats,
+            after_side_idx,
+            after_active_seats,
+            after_win_targets,
+            after_final_scores,
+        }
     });
 
     let d = PyDict::new(py);
     d.set_item("num_decisions", n_dec)?;
+    d.set_item("num_afterstates", n_aft)?;
     d.set_item("unmapped_actions", n_unmapped)?;
     d.set_item(
         "hero_hex",
-        PyArray1::from_vec(py, hero_hex).reshape([n_dec, OBS_HEX_COUNT, OBS_HEX_DIM])?,
+        PyArray1::from_vec(py, ext.hero_hex).reshape([n_dec, OBS_HEX_COUNT, OBS_HEX_DIM])?,
     )?;
     d.set_item(
         "card_ids",
-        PyArray1::from_vec(py, card_ids).reshape([n_dec, OBS_CARD_SLOTS])?,
+        PyArray1::from_vec(py, ext.card_ids).reshape([n_dec, OBS_CARD_SLOTS])?,
     )?;
     d.set_item(
         "card_feats",
-        PyArray1::from_vec(py, card_feats).reshape([n_dec, OBS_CARD_SLOTS, OBS_CARD_DIM])?,
+        PyArray1::from_vec(py, ext.card_feats).reshape([n_dec, OBS_CARD_SLOTS, OBS_CARD_DIM])?,
     )?;
     d.set_item(
         "opp_card_ids",
-        PyArray1::from_vec(py, opp_card_ids).reshape([n_dec, OBS_OPP_COUNT, OBS_OPP_ACTIVE_CARDS])?,
+        PyArray1::from_vec(py, ext.opp_card_ids)
+            .reshape([n_dec, OBS_OPP_COUNT, OBS_OPP_ACTIVE_CARDS])?,
     )?;
     d.set_item(
         "opp_feats",
-        PyArray1::from_vec(py, opp_feats).reshape([n_dec, OBS_OPP_COUNT, OBS_OPP_DIM])?,
+        PyArray1::from_vec(py, ext.opp_feats).reshape([n_dec, OBS_OPP_COUNT, OBS_OPP_DIM])?,
     )?;
     d.set_item(
         "holes",
-        PyArray1::from_vec(py, holes).reshape([n_dec, OBS_HOLE_COUNT, OBS_HOLE_DIM])?,
+        PyArray1::from_vec(py, ext.holes).reshape([n_dec, OBS_HOLE_COUNT, OBS_HOLE_DIM])?,
     )?;
     d.set_item(
         "global_feats",
-        PyArray1::from_vec(py, global_feats).reshape([n_dec, OBS_GLOBAL_DIM])?,
+        PyArray1::from_vec(py, ext.global_feats).reshape([n_dec, OBS_GLOBAL_DIM])?,
     )?;
-    d.set_item("side_idx", PyArray1::from_vec(py, side_idx))?;
-    d.set_item("active_seats", PyArray1::from_vec(py, active_seats))?;
+    d.set_item("side_idx", PyArray1::from_vec(py, ext.side_idx))?;
+    d.set_item("active_seats", PyArray1::from_vec(py, ext.active_seats))?;
     d.set_item(
         "action_mask",
-        PyArray1::from_vec(py, action_mask).reshape([n_dec, NUM_ACTIONS])?,
+        PyArray1::from_vec(py, ext.action_mask).reshape([n_dec, NUM_ACTIONS])?,
     )?;
-    d.set_item("actions", PyArray1::from_vec(py, actions))?;
+    d.set_item("actions", PyArray1::from_vec(py, ext.actions))?;
     d.set_item(
         "win_targets",
-        PyArray1::from_vec(py, win_targets).reshape([n_dec, 4])?,
+        PyArray1::from_vec(py, ext.win_targets).reshape([n_dec, 4])?,
     )?;
     d.set_item(
         "final_scores",
-        PyArray1::from_vec(py, final_scores).reshape([n_dec, 4])?,
+        PyArray1::from_vec(py, ext.final_scores).reshape([n_dec, 4])?,
+    )?;
+    d.set_item(
+        "final_cat_scores",
+        PyArray1::from_vec(py, ext.final_cat_scores).reshape([n_dec, 4, 9])?,
+    )?;
+    d.set_item(
+        "final_cubes",
+        PyArray1::from_vec(py, ext.final_cubes).reshape([n_dec, 4])?,
+    )?;
+    d.set_item("turns_left", PyArray1::from_vec(py, ext.turns_left))?;
+
+    d.set_item(
+        "after_hero_hex",
+        PyArray1::from_vec(py, ext.after_hero_hex).reshape([n_aft, OBS_HEX_COUNT, OBS_HEX_DIM])?,
+    )?;
+    d.set_item(
+        "after_card_ids",
+        PyArray1::from_vec(py, ext.after_card_ids).reshape([n_aft, OBS_CARD_SLOTS])?,
+    )?;
+    d.set_item(
+        "after_card_feats",
+        PyArray1::from_vec(py, ext.after_card_feats)
+            .reshape([n_aft, OBS_CARD_SLOTS, OBS_CARD_DIM])?,
+    )?;
+    d.set_item(
+        "after_opp_card_ids",
+        PyArray1::from_vec(py, ext.after_opp_card_ids)
+            .reshape([n_aft, OBS_OPP_COUNT, OBS_OPP_ACTIVE_CARDS])?,
+    )?;
+    d.set_item(
+        "after_opp_feats",
+        PyArray1::from_vec(py, ext.after_opp_feats)
+            .reshape([n_aft, OBS_OPP_COUNT, OBS_OPP_DIM])?,
+    )?;
+    d.set_item(
+        "after_holes",
+        PyArray1::from_vec(py, ext.after_holes).reshape([n_aft, OBS_HOLE_COUNT, OBS_HOLE_DIM])?,
+    )?;
+    d.set_item(
+        "after_global_feats",
+        PyArray1::from_vec(py, ext.after_global_feats).reshape([n_aft, OBS_GLOBAL_DIM])?,
+    )?;
+    d.set_item("after_side_idx", PyArray1::from_vec(py, ext.after_side_idx))?;
+    d.set_item(
+        "after_active_seats",
+        PyArray1::from_vec(py, ext.after_active_seats),
+    )?;
+    d.set_item(
+        "after_win_targets",
+        PyArray1::from_vec(py, ext.after_win_targets).reshape([n_aft, 4])?,
+    )?;
+    d.set_item(
+        "after_final_scores",
+        PyArray1::from_vec(py, ext.after_final_scores).reshape([n_aft, 4])?,
     )?;
     Ok(d.unbind())
 }
