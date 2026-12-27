@@ -20,6 +20,9 @@ from training.train_ppo import (
     _atomic_export_hrm1,
     _atomic_torch_save,
     _atomic_write_json,
+    _configure_cuda_backend,
+    _make_adamw,
+    _seat_idx_tensor,
     _select_amp_dtype,
     _select_device,
     _value_vec_from_heads,
@@ -313,6 +316,7 @@ def train_sl(cfg: SlConfig) -> dict[str, Any]:
     torch.manual_seed(cfg.seed)
     np.random.seed(cfg.seed)
     device = _select_device(cfg.device)
+    _configure_cuda_backend(device)
     amp_enabled, amp_dtype, use_scaler = _select_amp_dtype(device, cfg.amp)
     scaler = torch.amp.GradScaler("cuda", enabled=use_scaler)
 
@@ -338,8 +342,8 @@ def train_sl(cfg: SlConfig) -> dict[str, Any]:
     )
 
     model = HarmoniesNet(cfg.preset).to(device)
-    optimizer = torch.optim.AdamW(
-        model.parameters(), lr=cfg.lr, weight_decay=cfg.weight_decay
+    optimizer = _make_adamw(
+        model.parameters(), lr=cfg.lr, weight_decay=cfg.weight_decay, device=device
     )
 
     steps_per_epoch = max(1, math.ceil(n_dec / cfg.batch_size))
@@ -355,12 +359,12 @@ def train_sl(cfg: SlConfig) -> dict[str, Any]:
         aft_mb_size = max(1, math.ceil(n_aft / steps_per_epoch)) if n_aft > 0 else 0
         aft_cursor = 0
 
-        acc_loss = 0.0
-        acc_pi = 0.0
-        acc_vdec = 0.0
-        acc_vaft = 0.0
-        acc_pmf = 0.0
-        acc_aux = 0.0
+        acc_loss = torch.zeros((), device=device)
+        acc_pi = torch.zeros((), device=device)
+        acc_vdec = torch.zeros((), device=device)
+        acc_vaft = torch.zeros((), device=device)
+        acc_pmf = torch.zeros((), device=device)
+        acc_aux = torch.zeros((), device=device)
         n_batches = 0
 
         for s0 in range(0, n_dec, cfg.batch_size):
@@ -415,7 +419,7 @@ def train_sl(cfg: SlConfig) -> dict[str, Any]:
                 v_aft_loss = torch.zeros((), device=device)
                 pmf_aft_loss = torch.zeros((), device=device)
 
-            seat_idx = torch.arange(4, device=device).unsqueeze(0)
+            seat_idx = _seat_idx_tensor(device)
             seat_w = (seat_idx < mb_obs["active_seats"].long().unsqueeze(1)).to(torch.float32)
             seat_denom = seat_w.sum().clamp_min(1.0)
             cat_err = (out["aux_cat_scores"].to(torch.float32) - mb_cat / 50.0).pow(2).mean(dim=-1)
@@ -445,12 +449,13 @@ def train_sl(cfg: SlConfig) -> dict[str, Any]:
                 nn.utils.clip_grad_norm_(model.parameters(), cfg.max_grad_norm)
                 optimizer.step()
 
-            acc_loss += float(loss.detach().item())
-            acc_pi += float(pi_loss.detach().item())
-            acc_vdec += float(v_dec_loss.detach().item())
-            acc_vaft += float(v_aft_loss.detach().item())
-            acc_pmf += float(pmf_total.detach().item())
-            acc_aux += float(aux_total.detach().item())
+            with torch.no_grad():
+                acc_loss += loss.detach()
+                acc_pi += pi_loss.detach()
+                acc_vdec += v_dec_loss.detach()
+                acc_vaft += v_aft_loss.detach()
+                acc_pmf += pmf_total.detach()
+                acc_aux += aux_total.detach()
             n_batches += 1
 
         if not _weights_are_finite(model):
@@ -469,15 +474,18 @@ def train_sl(cfg: SlConfig) -> dict[str, Any]:
         val_stats = _eval_sl_dataset(model, eval_ds, device, cfg.batch_size, amp_enabled, amp_dtype)
 
         inv_b = 1.0 / max(1, n_batches)
+        ep_stats = (
+            torch.stack([acc_loss, acc_pi, acc_vdec, acc_vaft, acc_pmf, acc_aux]) * inv_b
+        ).cpu().tolist()
         row: dict[str, Any] = {
             "epoch": epoch,
             "lr": lr_now,
-            "train_loss": acc_loss * inv_b,
-            "train_pi_loss": acc_pi * inv_b,
-            "train_v_dec_loss": acc_vdec * inv_b,
-            "train_v_after_loss": acc_vaft * inv_b,
-            "train_pmf_loss": acc_pmf * inv_b,
-            "train_aux_loss": acc_aux * inv_b,
+            "train_loss": ep_stats[0],
+            "train_pi_loss": ep_stats[1],
+            "train_v_dec_loss": ep_stats[2],
+            "train_v_after_loss": ep_stats[3],
+            "train_pmf_loss": ep_stats[4],
+            "train_aux_loss": ep_stats[5],
             **val_stats,
             "elapsed_sec": round(time.monotonic() - t_start, 3),
         }

@@ -21,6 +21,11 @@ from training.train_ppo import (
     _atomic_export_hrm1,
     _atomic_torch_save,
     _atomic_write_json,
+    _configure_cuda_backend,
+    _load_optimizer_state,
+    _load_scaler_state,
+    _make_adamw,
+    _seat_idx_tensor,
     _select_amp_dtype,
     _select_device,
     _weights_are_finite,
@@ -370,6 +375,7 @@ def train_reanalyze(cfg: ReanalyzeConfig) -> dict[str, Any]:
     torch.manual_seed(cfg.seed)
     np.random.seed(cfg.seed)
     device = _select_device(cfg.device)
+    _configure_cuda_backend(device)
     amp_enabled, amp_dtype, use_scaler = _select_amp_dtype(device, cfg.amp)
     scaler = torch.amp.GradScaler("cuda", enabled=use_scaler)
 
@@ -390,8 +396,8 @@ def train_reanalyze(cfg: ReanalyzeConfig) -> dict[str, Any]:
         raise ValueError("loaded 0 training decisions from shards")
 
     model = HarmoniesNet(cfg.preset).to(device)
-    optimizer = torch.optim.AdamW(
-        model.parameters(), lr=cfg.lr, weight_decay=cfg.weight_decay
+    optimizer = _make_adamw(
+        model.parameters(), lr=cfg.lr, weight_decay=cfg.weight_decay, device=device
     )
 
     start_epoch = 0
@@ -406,9 +412,8 @@ def train_reanalyze(cfg: ReanalyzeConfig) -> dict[str, Any]:
         ckpt = torch.load(ckpt_path, map_location=device, weights_only=False)
         model.load_state_dict(ckpt["model"])
         if "optimizer" in ckpt:
-            optimizer.load_state_dict(ckpt["optimizer"])
-        if "scaler" in ckpt and use_scaler:
-            scaler.load_state_dict(ckpt["scaler"])
+            _load_optimizer_state(optimizer, ckpt["optimizer"], device)
+        _load_scaler_state(scaler, ckpt.get("scaler"), use_scaler)
         start_epoch = int(ckpt.get("epoch", 0))
         if ckpt.get("best_val_loss") is not None:
             best_val_loss = float(ckpt["best_val_loss"])
@@ -502,7 +507,7 @@ def train_reanalyze(cfg: ReanalyzeConfig) -> dict[str, Any]:
             aft_mb_size = max(1, math.ceil(n_aft / steps_per_epoch)) if n_aft > 0 else 0
             aft_cursor = 0
 
-            acc_loss = 0.0
+            acc_loss = torch.zeros((), device=device)
             n_batches = 0
             lr_now = cfg.lr
 
@@ -565,7 +570,7 @@ def train_reanalyze(cfg: ReanalyzeConfig) -> dict[str, Any]:
                     v_aft_loss = torch.zeros((), device=device)
                     pmf_aft_loss = torch.zeros((), device=device)
 
-                seat_idx = torch.arange(4, device=device).unsqueeze(0)
+                seat_idx = _seat_idx_tensor(device)
                 seat_w = (seat_idx < obs["active_seats"].long().unsqueeze(1)).to(torch.float32)
                 seat_denom = seat_w.sum().clamp_min(1.0)
                 cat_l = (
@@ -599,7 +604,8 @@ def train_reanalyze(cfg: ReanalyzeConfig) -> dict[str, Any]:
                     nn.utils.clip_grad_norm_(model.parameters(), cfg.max_grad_norm)
                     optimizer.step()
 
-                acc_loss += float(loss.detach().item())
+                with torch.no_grad():
+                    acc_loss += loss.detach()
                 n_batches += 1
 
             if not _weights_are_finite(model):
@@ -613,7 +619,7 @@ def train_reanalyze(cfg: ReanalyzeConfig) -> dict[str, Any]:
             row: dict[str, Any] = {
                 "epoch": epoch,
                 "lr": lr_now,
-                "train_loss": acc_loss / max(1, n_batches),
+                "train_loss": float((acc_loss / max(1, n_batches)).item()),
                 **val_stats,
                 "elapsed_sec": round(time.monotonic() - t_start, 3),
             }

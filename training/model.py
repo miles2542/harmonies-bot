@@ -103,38 +103,38 @@ class HexResBlock(nn.Module):
         self,
         x: torch.Tensor,
         active_mask: torch.Tensor,
-        active_count: torch.Tensor,
-        nb_idx: torch.Tensor,
-        nb_valid: torch.Tensor,
+        inactive_mask: torch.Tensor,
+        active_inv_count: torch.Tensor,
+        nb_flat_pad: torch.Tensor,
     ) -> torch.Tensor:
         """
         x: [B, 26, d_hex] (zero on inactive hexes)
-        active_mask: [B, 26, 1] float (1.0 active, 0.0 inactive)
-        active_count: [B, 1, 1] float
-        nb_idx: [B, 26, 6] long (clamped to 0..25)
-        nb_valid: [B, 26, 6, 1] float (1.0 valid neighbor, 0.0 absent)
+        active_mask: [B, 26, 1] compute dtype (1.0 active, 0.0 inactive)
+        inactive_mask: [B, 26, 1] bool (True for inactive hexes)
+        active_inv_count: [B, 1] compute dtype (1.0 / active_hex_count)
+        nb_flat_pad: [B, 156] long (0..25 valid neighbors, 26 = zero-padded absent slot)
         """
         b, h_cnt, d = x.shape
-        y = self.ln(x) * active_mask  # [B, 26, d]
+        y = self.ln(x).to(x.dtype) * active_mask  # [B, 26, d]
 
         # Global pool (mean + max over active hexes)
-        gp_mean = y.sum(dim=1) / active_count.squeeze(-1)  # [B, d]
-        y_for_max = y.masked_fill(active_mask < 0.5, float("-inf"))
+        gp_mean = y.sum(dim=1) * active_inv_count  # [B, d]
+        y_for_max = y.masked_fill(inactive_mask, float("-inf"))
         gp_max = y_for_max.max(dim=1).values  # [B, d]
         gp = self.gp_proj(torch.cat([gp_mean, gp_max], dim=-1))  # [B, d]
 
-        # Gather 6 neighbors: [B, 26, 6, d]
-        flat_idx = nb_idx.reshape(b, h_cnt * 6)
+        # Gather 6 neighbors via zero-padded row 26: [B, 26, 6, d]
+        y_pad = F.pad(y, (0, 0, 0, 1))
         gathered = torch.gather(
-            y,
+            y_pad,
             dim=1,
-            index=flat_idx.unsqueeze(-1).expand(-1, -1, d),
+            index=nb_flat_pad.unsqueeze(-1).expand(-1, -1, d),
         ).view(b, h_cnt, 6, d)
-        gathered = gathered * nb_valid
 
+        dw_w = self.dw_w.to(y.dtype)
         nb_sum = gathered.sum(dim=2)  # [B, 26, d]
-        dw = y * self.dw_w[0].view(1, 1, d) + (
-            gathered * self.dw_w[1:].view(1, 1, 6, d)
+        dw = y * dw_w[0].view(1, 1, d) + (
+            gathered * dw_w[1:].view(1, 1, 6, d)
         ).sum(dim=2)
 
         cat = torch.cat([y, nb_sum, dw], dim=-1)  # [B, 26, 3*d]
@@ -182,10 +182,13 @@ class CrossAttnBlock(nn.Module):
         k = k.view(b, n_k, nh, dh).transpose(1, 2)
         v = v.view(b, n_k, nh, dh).transpose(1, 2)
 
-        scores = torch.matmul(q, k.transpose(-2, -1)) / math.sqrt(dh)  # [B, nh, 14, 26]
-        scores = scores.masked_fill(~hex_active_bool[:, None, None, :], float("-inf"))
-        attn = torch.softmax(scores, dim=-1)
-        ctx = torch.matmul(attn, v).transpose(1, 2).reshape(b, n_q, dc)
+        ctx = (
+            F.scaled_dot_product_attention(
+                q, k, v, attn_mask=hex_active_bool[:, None, None, :]
+            )
+            .transpose(1, 2)
+            .reshape(b, n_q, dc)
+        )
         cards = cards + self.out_proj(ctx)
 
         h = F.silu(self.ffn1(self.ffn_ln(cards)))
@@ -223,10 +226,13 @@ class SelfAttnLayer(nn.Module):
         k = k.view(b, n, nh, dh).transpose(1, 2)
         v = v.view(b, n, nh, dh).transpose(1, 2)
 
-        scores = torch.matmul(q, k.transpose(-2, -1)) / math.sqrt(dh)
-        scores = scores.masked_fill(~key_present[:, None, None, :], float("-inf"))
-        attn = torch.softmax(scores, dim=-1)
-        ctx = torch.matmul(attn, v).transpose(1, 2).reshape(b, n, dc)
+        ctx = (
+            F.scaled_dot_product_attention(
+                q, k, v, attn_mask=key_present[:, None, None, :]
+            )
+            .transpose(1, 2)
+            .reshape(b, n, dc)
+        )
         x = x + self.out_proj(ctx)
 
         h = F.silu(self.ffn1(self.ln2(x)))
@@ -295,13 +301,41 @@ class HarmoniesNet(nn.Module):
         self.register_buffer("nb_table_idx", nb_clamped)
         self.register_buffer("nb_table_valid", nb_valid)
 
+        # Non-persistent precomputed tables keep strict=True checkpoint compatibility.
+        nb_pad = torch.where(
+            nb_raw >= 0, nb_raw, torch.full_like(nb_raw, OBS_HEX_COUNT)
+        )
+        self.register_buffer(
+            "nb_table_flat_pad",
+            nb_pad.reshape(4, OBS_HEX_COUNT * 6),
+            persistent=False,
+        )
+
         active_mask_table = torch.zeros(4, OBS_HEX_COUNT, 1, dtype=torch.float32)
         active_count_table = torch.zeros(4, 1, 1, dtype=torch.float32)
+        active_inv_count_table = torch.zeros(4, 1, dtype=torch.float32)
         for s_idx, cnt in enumerate(HEX_COUNTS):
             active_mask_table[s_idx, :cnt, 0] = 1.0
             active_count_table[s_idx, 0, 0] = float(cnt)
+            active_inv_count_table[s_idx, 0] = 1.0 / float(cnt)
         self.register_buffer("hex_active_mask_table", active_mask_table)
         self.register_buffer("hex_active_count_table", active_count_table)
+        self.register_buffer(
+            "hex_inactive_mask_table", active_mask_table < 0.5, persistent=False
+        )
+        self.register_buffer(
+            "hex_active_inv_count_table", active_inv_count_table, persistent=False
+        )
+        self.register_buffer(
+            "opp_idx_plus1",
+            torch.arange(1, OBS_OPP_COUNT + 1, dtype=torch.long).unsqueeze(0),
+            persistent=False,
+        )
+        self.register_buffer(
+            "hole_present_one",
+            torch.ones(1, OBS_HOLE_COUNT, dtype=torch.bool),
+            persistent=False,
+        )
 
         # 1. FiLM mode conditioning
         self.film_fc1 = nn.Linear(OBS_MODE_DIM, FILM_HID)
@@ -420,11 +454,6 @@ class HarmoniesNet(nn.Module):
         dv = self.cfg.d_v
 
         side_l = side_idx.long().clamp(0, 3)
-        active_mask = self.hex_active_mask_table[side_l]  # [B, 26, 1]
-        active_count = self.hex_active_count_table[side_l]  # [B, 1, 1]
-        hex_active_bool = active_mask.squeeze(-1) > 0.5  # [B, 26]
-        nb_idx = self.nb_table_idx[side_l]  # [B, 26, 6]
-        nb_valid = self.nb_table_valid[side_l]  # [B, 26, 6, 1]
 
         # 1. FiLM mode conditioning
         film_h = F.silu(self.film_fc1(global_feats[:, :OBS_MODE_DIM]))
@@ -435,15 +464,20 @@ class HarmoniesNet(nn.Module):
 
         # 2. Hex-Spatial stem + FiLM + HexResBlocks + final LN
         hex_x = self.hex_stem(hero_hex)
+        compute_dtype = hex_x.dtype
+        active_mask = self.hex_active_mask_table[side_l].to(compute_dtype)  # [B, 26, 1]
+        inactive_mask = self.hex_inactive_mask_table[side_l]  # [B, 26, 1] bool
+        active_inv_count = self.hex_active_inv_count_table[side_l].to(compute_dtype)  # [B, 1]
+        hex_active_bool = ~inactive_mask.squeeze(-1)  # [B, 26]
+        nb_flat_pad = self.nb_table_flat_pad[side_l]  # [B, 156]
+
         hex_x = ((1.0 + gamma_hex.unsqueeze(1)) * hex_x + beta_hex.unsqueeze(1)) * active_mask
         for blk in self.hex_blocks:
-            hex_x = blk(hex_x, active_mask, active_count, nb_idx, nb_valid)
-        hex_x = self.hex_final_ln(hex_x) * active_mask
+            hex_x = blk(hex_x, active_mask, inactive_mask, active_inv_count, nb_flat_pad)
+        hex_x = self.hex_final_ln(hex_x).to(compute_dtype) * active_mask
 
-        hex_mean = hex_x.sum(dim=1) / active_count.squeeze(-1)
-        hex_max = hex_x.masked_fill(~hex_active_bool.unsqueeze(-1), float("-inf")).max(
-            dim=1
-        ).values
+        hex_mean = hex_x.sum(dim=1) * active_inv_count
+        hex_max = hex_x.masked_fill(inactive_mask, float("-inf")).max(dim=1).values
         hex_pool = torch.cat([hex_mean, hex_max], dim=-1)  # [B, 2*dh]
 
         # 3. Entity tokenizers
@@ -477,9 +511,8 @@ class HarmoniesNet(nn.Module):
         # 5. Entity Self-Attention over 22 tokens
         ent = torch.cat([c_tok, h_tok, o_tok], dim=1)  # [B, 22, dc]
         card_present = c_ids != 0  # [B, 14]
-        hole_present = torch.ones(b, OBS_HOLE_COUNT, dtype=torch.bool, device=ent.device)
-        opp_idx = torch.arange(OBS_OPP_COUNT, device=ent.device).unsqueeze(0)  # [1, 3]
-        opp_present = (opp_idx + 1) < active_seats.long().unsqueeze(1)  # [B, 3]
+        hole_present = self.hole_present_one.expand(b, -1)  # [B, 5]
+        opp_present = self.opp_idx_plus1 < active_seats.long().unsqueeze(1)  # [B, 3]
         key_present = torch.cat([card_present, hole_present, opp_present], dim=1)  # [B, 22]
 
         for layer in self.self_attn:
@@ -506,8 +539,10 @@ class HarmoniesNet(nn.Module):
 
         # 7. Spatial-Factored 283-Action Policy Head
         def _tok_glob_head(head: nn.Linear, toks: torch.Tensor) -> torch.Tensor:
-            g_exp = g_emb.unsqueeze(1).expand(-1, toks.shape[1], -1)
-            return head(torch.cat([toks, g_exp], dim=-1)).squeeze(-1)
+            dc_dim = toks.shape[-1]
+            return F.linear(toks, head.weight[:, :dc_dim]).squeeze(-1) + F.linear(
+                g_emb, head.weight[:, dc_dim:], head.bias
+            )
 
         l_choose_spirit = _tok_glob_head(self.pol_choose_spirit, c_out[:, 12:14, :])  # [B, 2]
         l_pick_group = _tok_glob_head(self.pol_pick_group, h_out)  # [B, 5]
@@ -544,7 +579,9 @@ class HarmoniesNet(nn.Module):
         )  # [B, 283]
 
         if mask_illegal and action_mask is not None:
-            policy_logits = policy_logits.masked_fill(action_mask == 0, MASKED_LOGIT)
+            policy_logits = policy_logits.to(torch.float32).masked_fill(
+                action_mask == 0, MASKED_LOGIT
+            )
 
         # 8. Dual Decision / Afterstate Value & Score-PMF Heads
         hero_seat_tok = self.val_hero_proj(g_emb).unsqueeze(1)  # [B, 1, dc]
