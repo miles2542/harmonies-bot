@@ -1,0 +1,2156 @@
+use crate::action::NUM_ACTIONS;
+use crate::geometry::{HEX_COUNT, MAX_HEXES, NEIGHBORS, NO_HEX};
+use crate::obs::{
+    ObsV1, OBS_CARD_DIM, OBS_CARD_SLOTS, OBS_CARD_VOCAB, OBS_GLOBAL_DIM, OBS_HEX_COUNT,
+    OBS_HEX_DIM, OBS_HOLE_COUNT, OBS_HOLE_DIM, OBS_MODE_DIM, OBS_OPP_ACTIVE_CARDS, OBS_OPP_COUNT,
+    OBS_OPP_DIM,
+};
+use crate::state::{Rng, MAX_PLAYERS};
+
+pub const HRM1_MAGIC: [u8; 4] = *b"HRM1";
+pub const HRM1_VERSION: u32 = 1;
+pub const HRM1_QUANT_F16: u32 = 0;
+pub const HRM1_HEADER_BYTES: usize = 64;
+
+pub const FILM_HID: usize = 32;
+pub const TRUNK_RES_BLOCKS: usize = 2;
+pub const ENTITY_TOKENS: usize = OBS_CARD_SLOTS + OBS_HOLE_COUNT + OBS_OPP_COUNT; // 22
+pub const SCORE_PMF_BINS: usize = 40;
+pub const SCORE_PMF_MIN: f32 = 20.0;
+pub const SCORE_PMF_STEP: f32 = 5.0;
+
+const LN_EPS: f32 = 1e-5;
+const MASKED_LOGIT: f32 = -1.0e9;
+
+// ============================================================================
+// IEEE-754 f16 Codec & IEEE 802.3 CRC-32 (Zero Dependencies)
+// ============================================================================
+
+/// Converts IEEE-754 binary16 bits to `f32`.
+#[inline]
+pub fn f16_bits_to_f32(bits: u16) -> f32 {
+    let sign = ((bits & 0x8000) as u32) << 16;
+    let exp = ((bits >> 10) & 0x1F) as u32;
+    let frac = (bits & 0x03FF) as u32;
+
+    let f32_bits = if exp == 0 {
+        if frac == 0 {
+            sign
+        } else {
+            let mut m = frac;
+            let mut e: i32 = -14;
+            while (m & 0x0400) == 0 {
+                m <<= 1;
+                e -= 1;
+            }
+            m &= 0x03FF;
+            let exp32 = ((e + 127) as u32) << 23;
+            sign | exp32 | (m << 13)
+        }
+    } else if exp == 31 {
+        sign | 0x7F80_0000 | (frac << 13)
+    } else {
+        let exp32 = (exp + 112) << 23;
+        sign | exp32 | (frac << 13)
+    };
+    f32::from_bits(f32_bits)
+}
+
+/// Converts `f32` to IEEE-754 binary16 bits (round-to-nearest-even).
+#[inline]
+pub fn f32_to_f16_bits(val: f32) -> u16 {
+    let bits = val.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xFF) as i32;
+    let frac = bits & 0x007F_FFFF;
+
+    if exp == 255 {
+        if frac != 0 {
+            return sign | 0x7E00 | ((frac >> 13) as u16);
+        }
+        return sign | 0x7C00;
+    }
+
+    let unbiased = exp - 127;
+    if unbiased > 15 {
+        return sign | 0x7C00;
+    }
+    if unbiased < -24 {
+        return sign;
+    }
+    if unbiased < -14 {
+        let shift = (-14 - unbiased) as u32;
+        let mant = 0x0080_0000 | frac;
+        let half = 1u32 << (shift + 12);
+        let round_up = (mant & ((1u32 << (shift + 13)) - 1)) > half
+            || ((mant & ((1u32 << (shift + 13)) - 1)) == half && ((mant >> (shift + 13)) & 1) != 0);
+        let mut sub = (mant >> (shift + 13)) as u16;
+        if round_up {
+            sub += 1;
+        }
+        return sign | sub;
+    }
+
+    let mut exp16 = (unbiased + 15) as u16;
+    let mut frac16 = (frac >> 13) as u16;
+    let rem = frac & 0x1FFF;
+    if rem > 0x1000 || (rem == 0x1000 && (frac16 & 1) != 0) {
+        frac16 += 1;
+        if frac16 == 0x0400 {
+            frac16 = 0;
+            exp16 += 1;
+            if exp16 >= 31 {
+                return sign | 0x7C00;
+            }
+        }
+    }
+    sign | (exp16 << 10) | frac16
+}
+
+const CRC32_TABLE: [u32; 256] = {
+    let mut table = [0u32; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let mut c = i as u32;
+        let mut k = 0;
+        while k < 8 {
+            c = if (c & 1) != 0 {
+                0xEDB8_8320 ^ (c >> 1)
+            } else {
+                c >> 1
+            };
+            k += 1;
+        }
+        table[i] = c;
+        i += 1;
+    }
+    table
+};
+
+/// Standard IEEE 802.3 CRC-32 matching Python `zlib.crc32(data) & 0xFFFFFFFF`.
+#[inline]
+pub fn crc32_ieee(data: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &b in data {
+        crc = CRC32_TABLE[((crc ^ b as u32) & 0xFF) as usize] ^ (crc >> 8);
+    }
+    !crc
+}
+
+// ============================================================================
+// HRM1 Architecture Config & Parameter Accounting
+// ============================================================================
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct Hrm1Config {
+    pub d_hex: usize,
+    pub hex_blocks: usize,
+    pub d_card: usize,
+    pub attn_layers: usize,
+    pub attn_heads: usize,
+    pub d_trunk: usize,
+    pub d_v: usize,
+}
+
+impl Default for Hrm1Config {
+    fn default() -> Self {
+        Self::base()
+    }
+}
+
+impl Hrm1Config {
+    pub const fn base() -> Self {
+        Self {
+            d_hex: 96,
+            hex_blocks: 6,
+            d_card: 64,
+            attn_layers: 2,
+            attn_heads: 4,
+            d_trunk: 256,
+            d_v: 64,
+        }
+    }
+
+    pub const fn medium() -> Self {
+        Self {
+            d_hex: 128,
+            hex_blocks: 8,
+            d_card: 96,
+            attn_layers: 2,
+            attn_heads: 4,
+            d_trunk: 320,
+            d_v: 96,
+        }
+    }
+
+    pub const fn large() -> Self {
+        Self {
+            d_hex: 192,
+            hex_blocks: 10,
+            d_card: 128,
+            attn_layers: 3,
+            attn_heads: 8,
+            d_trunk: 512,
+            d_v: 128,
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        for (name, val) in [
+            ("d_hex", self.d_hex),
+            ("d_card", self.d_card),
+            ("d_trunk", self.d_trunk),
+            ("d_v", self.d_v),
+        ] {
+            if val == 0 || val % 4 != 0 {
+                return Err(format!("HRM1 {name} must be a positive multiple of 4 (got {val})"));
+            }
+        }
+        if self.hex_blocks == 0 || self.hex_blocks > 64 {
+            return Err(format!("HRM1 hex_blocks out of range (got {})", self.hex_blocks));
+        }
+        if self.attn_layers == 0 || self.attn_layers > 32 {
+            return Err(format!("HRM1 attn_layers out of range (got {})", self.attn_layers));
+        }
+        if self.attn_heads == 0 || self.d_card % self.attn_heads != 0 {
+            return Err(format!(
+                "HRM1 d_card ({}) must be divisible by attn_heads ({})",
+                self.d_card, self.attn_heads
+            ));
+        }
+        Ok(())
+    }
+
+    #[inline]
+    pub const fn d_head(&self) -> usize {
+        self.d_card / self.attn_heads
+    }
+
+    #[inline]
+    pub const fn trunk_in_dim(&self) -> usize {
+        2 * self.d_hex + 4 * self.d_card + OBS_GLOBAL_DIM
+    }
+
+    /// Exact inference parameter count serialized in the `HRM1` binary payload.
+    pub fn expected_param_count(&self) -> Result<usize, String> {
+        self.validate()?;
+        let dh = self.d_hex;
+        let dc = self.d_card;
+        let dt = self.d_trunk;
+        let dv = self.d_v;
+        let lin = |i: usize, o: usize| i * o + o;
+        let ln = |d: usize| 2 * d;
+
+        let p_film = lin(OBS_MODE_DIM, FILM_HID)
+            + lin(FILM_HID, 2 * dh)
+            + lin(FILM_HID, 2 * dt);
+
+        let p_hex_blk = ln(dh) + 7 * dh + lin(2 * dh, dh) + lin(3 * dh, dh) + lin(dh, dh);
+        let p_hex = lin(OBS_HEX_DIM, dh) + self.hex_blocks * p_hex_blk + ln(dh);
+
+        let p_card_emb = OBS_CARD_VOCAB * dc;
+
+        let p_card_tok = lin(dc + OBS_CARD_DIM, dc) + ln(dc) + lin(dc, dc) + ln(dc) + OBS_CARD_SLOTS * dc;
+        let p_hole_tok = lin(OBS_HOLE_DIM, dc) + ln(dc) + lin(dc, dc) + ln(dc) + OBS_HOLE_COUNT * dc;
+        let p_opp_tok = lin(dc + OBS_OPP_DIM, dc) + ln(dc) + lin(dc, dc) + ln(dc);
+
+        let p_cross = ln(dc)
+            + ln(dh)
+            + lin(dc, dc)
+            + lin(dh, 2 * dc)
+            + lin(dc, dc)
+            + ln(dc)
+            + lin(dc, 2 * dc)
+            + lin(2 * dc, dc);
+
+        let p_self_layer = ln(dc)
+            + lin(dc, 3 * dc)
+            + lin(dc, dc)
+            + ln(dc)
+            + lin(dc, 2 * dc)
+            + lin(2 * dc, dc);
+        let p_self = self.attn_layers * p_self_layer;
+
+        let p_trunk_blk = ln(dt) + lin(dt, dt) + lin(dt, dt);
+        let p_trunk = lin(self.trunk_in_dim(), dt)
+            + ln(dt)
+            + TRUNK_RES_BLOCKS * p_trunk_blk
+            + ln(dt);
+
+        let p_pol = 4 * lin(dc + dt, 1)
+            + lin(dh, dh)
+            + lin(dt, dh)
+            + lin(dh, 6)
+            + lin(dc, dv)
+            + lin(dh, dv)
+            + 1
+            + lin(dc + dt, 1)
+            + lin(dt, 1)
+            + lin(dc + dt, 1);
+
+        let p_val_head = lin(dc, dv) + lin(dt, dv) + lin(dv, 1) + lin(dv, SCORE_PMF_BINS);
+        let p_val = lin(dt, dc) + 2 * p_val_head;
+
+        Ok(p_film + p_hex + p_card_emb + p_card_tok + p_hole_tok + p_opp_tok + p_cross + p_self + p_trunk + p_pol + p_val)
+    }
+}
+
+// ============================================================================
+// Core Primitives (Linear, LayerNorm, SiLU)
+// ============================================================================
+
+#[inline]
+fn silu(x: f32) -> f32 {
+    x / (1.0 + (-x).exp())
+}
+
+#[inline]
+fn next_uniform_sym(rng: &mut Rng) -> f32 {
+    let u = ((rng.next_u64() >> 40) as f32) * (1.0 / ((1u32 << 24) as f32));
+    u * 2.0 - 1.0
+}
+
+#[derive(Clone, Debug)]
+struct Linear {
+    in_dim: usize,
+    out_dim: usize,
+    weight: Vec<f32>,
+    bias: Vec<f32>,
+}
+
+impl Linear {
+    fn init_xavier(rng: &mut Rng, in_dim: usize, out_dim: usize) -> Self {
+        let limit = (6.0f32 / ((in_dim + out_dim) as f32)).sqrt();
+        let mut weight = Vec::with_capacity(out_dim * in_dim);
+        for _ in 0..(out_dim * in_dim) {
+            weight.push(next_uniform_sym(rng) * limit);
+        }
+        let bias = vec![0.0f32; out_dim];
+        Self {
+            in_dim,
+            out_dim,
+            weight,
+            bias,
+        }
+    }
+
+    fn read_from(reader: &mut F16Reader<'_>, in_dim: usize, out_dim: usize) -> Result<Self, String> {
+        let weight = reader.read_vec(out_dim * in_dim)?;
+        let bias = reader.read_vec(out_dim)?;
+        Ok(Self {
+            in_dim,
+            out_dim,
+            weight,
+            bias,
+        })
+    }
+
+    fn write_to(&self, out: &mut Vec<u8>) {
+        write_f16_slice(&self.weight, out);
+        write_f16_slice(&self.bias, out);
+    }
+
+    #[inline]
+    fn forward_one(&self, input: &[f32], output: &mut [f32]) {
+        debug_assert_eq!(input.len(), self.in_dim);
+        debug_assert_eq!(output.len(), self.out_dim);
+        let in_dim = self.in_dim;
+        let out_dim = self.out_dim;
+        let o4 = out_dim & !3;
+        let x_chunks = input.chunks_exact(4);
+        let x_rem = x_chunks.remainder();
+
+        let mut o = 0;
+        while o < o4 {
+            let w0 = &self.weight[o * in_dim..(o + 1) * in_dim];
+            let w1 = &self.weight[(o + 1) * in_dim..(o + 2) * in_dim];
+            let w2 = &self.weight[(o + 2) * in_dim..(o + 3) * in_dim];
+            let w3 = &self.weight[(o + 3) * in_dim..(o + 4) * in_dim];
+
+            let mut a0 = [0.0f32; 4];
+            let mut a1 = [0.0f32; 4];
+            let mut a2 = [0.0f32; 4];
+            let mut a3 = [0.0f32; 4];
+
+            let c0 = w0.chunks_exact(4);
+            let c1 = w1.chunks_exact(4);
+            let c2 = w2.chunks_exact(4);
+            let c3 = w3.chunks_exact(4);
+            let (r0, r1, r2, r3) = (c0.remainder(), c1.remainder(), c2.remainder(), c3.remainder());
+
+            for ((((k0, k1), k2), k3), xv) in c0.zip(c1).zip(c2).zip(c3).zip(x_chunks.clone()) {
+                for j in 0..4 {
+                    let x = xv[j];
+                    a0[j] += k0[j] * x;
+                    a1[j] += k1[j] * x;
+                    a2[j] += k2[j] * x;
+                    a3[j] += k3[j] * x;
+                }
+            }
+
+            let mut s0 = self.bias[o] + (a0[0] + a0[1]) + (a0[2] + a0[3]);
+            let mut s1 = self.bias[o + 1] + (a1[0] + a1[1]) + (a1[2] + a1[3]);
+            let mut s2 = self.bias[o + 2] + (a2[0] + a2[1]) + (a2[2] + a2[3]);
+            let mut s3 = self.bias[o + 3] + (a3[0] + a3[1]) + (a3[2] + a3[3]);
+            for j in 0..x_rem.len() {
+                let x = x_rem[j];
+                s0 += r0[j] * x;
+                s1 += r1[j] * x;
+                s2 += r2[j] * x;
+                s3 += r3[j] * x;
+            }
+            output[o] = s0;
+            output[o + 1] = s1;
+            output[o + 2] = s2;
+            output[o + 3] = s3;
+            o += 4;
+        }
+
+        while o < out_dim {
+            let row = &self.weight[o * in_dim..(o + 1) * in_dim];
+            let mut a = [0.0f32; 4];
+            let rc = row.chunks_exact(4);
+            let rr = rc.remainder();
+            for (wv, xv) in rc.zip(x_chunks.clone()) {
+                for j in 0..4 {
+                    a[j] += wv[j] * xv[j];
+                }
+            }
+            let mut acc = self.bias[o] + (a[0] + a[1]) + (a[2] + a[3]);
+            for j in 0..x_rem.len() {
+                acc += rr[j] * x_rem[j];
+            }
+            output[o] = acc;
+            o += 1;
+        }
+    }
+
+    /// 4-output x 2-row register-tiled matrix multiply for `[rows, in_dim] -> [rows, out_dim]`.
+    #[inline]
+    fn forward_rows(&self, inputs: &[f32], outputs: &mut [f32], rows: usize) {
+        debug_assert!(inputs.len() >= rows * self.in_dim);
+        debug_assert!(outputs.len() >= rows * self.out_dim);
+        let in_dim = self.in_dim;
+        let out_dim = self.out_dim;
+        let o4 = out_dim & !3;
+        let r2 = rows & !1;
+
+        let mut o = 0;
+        while o < o4 {
+            let w0 = &self.weight[o * in_dim..(o + 1) * in_dim];
+            let w1 = &self.weight[(o + 1) * in_dim..(o + 2) * in_dim];
+            let w2 = &self.weight[(o + 2) * in_dim..(o + 3) * in_dim];
+            let w3 = &self.weight[(o + 3) * in_dim..(o + 4) * in_dim];
+            let b0 = self.bias[o];
+            let b1 = self.bias[o + 1];
+            let b2 = self.bias[o + 2];
+            let b3 = self.bias[o + 3];
+
+            let c0 = w0.chunks_exact(4);
+            let c1 = w1.chunks_exact(4);
+            let c2 = w2.chunks_exact(4);
+            let c3 = w3.chunks_exact(4);
+            let (rw0, rw1, rw2, rw3) = (c0.remainder(), c1.remainder(), c2.remainder(), c3.remainder());
+
+            let mut r = 0;
+            while r < r2 {
+                let x0 = &inputs[r * in_dim..(r + 1) * in_dim];
+                let x1 = &inputs[(r + 1) * in_dim..(r + 2) * in_dim];
+                let xc0 = x0.chunks_exact(4);
+                let xc1 = x1.chunks_exact(4);
+                let xr0 = xc0.remainder();
+                let xr1 = xc1.remainder();
+
+                let mut a00 = [0.0f32; 4];
+                let mut a01 = [0.0f32; 4];
+                let mut a02 = [0.0f32; 4];
+                let mut a03 = [0.0f32; 4];
+                let mut a10 = [0.0f32; 4];
+                let mut a11 = [0.0f32; 4];
+                let mut a12 = [0.0f32; 4];
+                let mut a13 = [0.0f32; 4];
+
+                for (((((k0, k1), k2), k3), xv0), xv1) in c0
+                    .clone()
+                    .zip(c1.clone())
+                    .zip(c2.clone())
+                    .zip(c3.clone())
+                    .zip(xc0)
+                    .zip(xc1)
+                {
+                    for j in 0..4 {
+                        let v0 = xv0[j];
+                        let v1 = xv1[j];
+                        let m0 = k0[j];
+                        let m1 = k1[j];
+                        let m2 = k2[j];
+                        let m3 = k3[j];
+                        a00[j] += m0 * v0;
+                        a01[j] += m1 * v0;
+                        a02[j] += m2 * v0;
+                        a03[j] += m3 * v0;
+                        a10[j] += m0 * v1;
+                        a11[j] += m1 * v1;
+                        a12[j] += m2 * v1;
+                        a13[j] += m3 * v1;
+                    }
+                }
+
+                let mut s00 = b0 + (a00[0] + a00[1]) + (a00[2] + a00[3]);
+                let mut s01 = b1 + (a01[0] + a01[1]) + (a01[2] + a01[3]);
+                let mut s02 = b2 + (a02[0] + a02[1]) + (a02[2] + a02[3]);
+                let mut s03 = b3 + (a03[0] + a03[1]) + (a03[2] + a03[3]);
+                let mut s10 = b0 + (a10[0] + a10[1]) + (a10[2] + a10[3]);
+                let mut s11 = b1 + (a11[0] + a11[1]) + (a11[2] + a11[3]);
+                let mut s12 = b2 + (a12[0] + a12[1]) + (a12[2] + a12[3]);
+                let mut s13 = b3 + (a13[0] + a13[1]) + (a13[2] + a13[3]);
+
+                for j in 0..xr0.len() {
+                    let v0 = xr0[j];
+                    let v1 = xr1[j];
+                    s00 += rw0[j] * v0;
+                    s01 += rw1[j] * v0;
+                    s02 += rw2[j] * v0;
+                    s03 += rw3[j] * v0;
+                    s10 += rw0[j] * v1;
+                    s11 += rw1[j] * v1;
+                    s12 += rw2[j] * v1;
+                    s13 += rw3[j] * v1;
+                }
+
+                let base0 = r * out_dim + o;
+                outputs[base0] = s00;
+                outputs[base0 + 1] = s01;
+                outputs[base0 + 2] = s02;
+                outputs[base0 + 3] = s03;
+                let base1 = (r + 1) * out_dim + o;
+                outputs[base1] = s10;
+                outputs[base1 + 1] = s11;
+                outputs[base1 + 2] = s12;
+                outputs[base1 + 3] = s13;
+                r += 2;
+            }
+
+            if r < rows {
+                let xr = &inputs[r * in_dim..(r + 1) * in_dim];
+                let xc = xr.chunks_exact(4);
+                let xrem = xc.remainder();
+                let mut a0 = [0.0f32; 4];
+                let mut a1 = [0.0f32; 4];
+                let mut a2 = [0.0f32; 4];
+                let mut a3 = [0.0f32; 4];
+                for ((((k0, k1), k2), k3), xv) in c0
+                    .clone()
+                    .zip(c1.clone())
+                    .zip(c2.clone())
+                    .zip(c3.clone())
+                    .zip(xc)
+                {
+                    for j in 0..4 {
+                        let v = xv[j];
+                        a0[j] += k0[j] * v;
+                        a1[j] += k1[j] * v;
+                        a2[j] += k2[j] * v;
+                        a3[j] += k3[j] * v;
+                    }
+                }
+                let mut s0 = b0 + (a0[0] + a0[1]) + (a0[2] + a0[3]);
+                let mut s1 = b1 + (a1[0] + a1[1]) + (a1[2] + a1[3]);
+                let mut s2 = b2 + (a2[0] + a2[1]) + (a2[2] + a2[3]);
+                let mut s3 = b3 + (a3[0] + a3[1]) + (a3[2] + a3[3]);
+                for j in 0..xrem.len() {
+                    let v = xrem[j];
+                    s0 += rw0[j] * v;
+                    s1 += rw1[j] * v;
+                    s2 += rw2[j] * v;
+                    s3 += rw3[j] * v;
+                }
+                let base = r * out_dim + o;
+                outputs[base] = s0;
+                outputs[base + 1] = s1;
+                outputs[base + 2] = s2;
+                outputs[base + 3] = s3;
+            }
+            o += 4;
+        }
+
+        while o < out_dim {
+            let row = &self.weight[o * in_dim..(o + 1) * in_dim];
+            let bias = self.bias[o];
+            let wc = row.chunks_exact(4);
+            let wr = wc.remainder();
+            for r in 0..rows {
+                let xr = &inputs[r * in_dim..(r + 1) * in_dim];
+                let xc = xr.chunks_exact(4);
+                let xrem = xc.remainder();
+                let mut a = [0.0f32; 4];
+                for (wv, xv) in wc.clone().zip(xc) {
+                    for j in 0..4 {
+                        a[j] += wv[j] * xv[j];
+                    }
+                }
+                let mut acc = bias + (a[0] + a[1]) + (a[2] + a[3]);
+                for j in 0..xrem.len() {
+                    acc += wr[j] * xrem[j];
+                }
+                outputs[r * out_dim + o] = acc;
+            }
+            o += 1;
+        }
+    }
+
+    #[inline]
+    fn forward_scalar(&self, input: &[f32]) -> f32 {
+        debug_assert_eq!(self.out_dim, 1);
+        debug_assert_eq!(input.len(), self.in_dim);
+        let in_dim = self.in_dim;
+        let n4 = in_dim & !3;
+        let (mut s0, mut s1, mut s2, mut s3) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+        let mut i = 0;
+        while i < n4 {
+            s0 += self.weight[i] * input[i];
+            s1 += self.weight[i + 1] * input[i + 1];
+            s2 += self.weight[i + 2] * input[i + 2];
+            s3 += self.weight[i + 3] * input[i + 3];
+            i += 4;
+        }
+        let mut acc = self.bias[0] + (s0 + s1) + (s2 + s3);
+        while i < in_dim {
+            acc += self.weight[i] * input[i];
+            i += 1;
+        }
+        acc
+    }
+
+    /// Dot product of a 1-output Linear against concatenated `[a, b]` without copying.
+    #[inline]
+    fn forward_scalar_concat(&self, a: &[f32], b: &[f32]) -> f32 {
+        debug_assert_eq!(self.out_dim, 1);
+        debug_assert_eq!(a.len() + b.len(), self.in_dim);
+        let mut acc = self.bias[0];
+        let wa = &self.weight[..a.len()];
+        let wb = &self.weight[a.len()..];
+        let (mut s0, mut s1, mut s2, mut s3) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+        let na4 = a.len() & !3;
+        let mut i = 0;
+        while i < na4 {
+            s0 += wa[i] * a[i];
+            s1 += wa[i + 1] * a[i + 1];
+            s2 += wa[i + 2] * a[i + 2];
+            s3 += wa[i + 3] * a[i + 3];
+            i += 4;
+        }
+        while i < a.len() {
+            acc += wa[i] * a[i];
+            i += 1;
+        }
+        let nb4 = b.len() & !3;
+        let mut j = 0;
+        while j < nb4 {
+            s0 += wb[j] * b[j];
+            s1 += wb[j + 1] * b[j + 1];
+            s2 += wb[j + 2] * b[j + 2];
+            s3 += wb[j + 3] * b[j + 3];
+            j += 4;
+        }
+        while j < b.len() {
+            acc += wb[j] * b[j];
+            j += 1;
+        }
+        acc + (s0 + s1) + (s2 + s3)
+    }
+}
+
+#[derive(Clone, Debug)]
+struct LayerNorm {
+    dim: usize,
+    weight: Vec<f32>,
+    bias: Vec<f32>,
+}
+
+impl LayerNorm {
+    fn init_ones(dim: usize) -> Self {
+        Self {
+            dim,
+            weight: vec![1.0f32; dim],
+            bias: vec![0.0f32; dim],
+        }
+    }
+
+    fn read_from(reader: &mut F16Reader<'_>, dim: usize) -> Result<Self, String> {
+        let weight = reader.read_vec(dim)?;
+        let bias = reader.read_vec(dim)?;
+        Ok(Self { dim, weight, bias })
+    }
+
+    fn write_to(&self, out: &mut Vec<u8>) {
+        write_f16_slice(&self.weight, out);
+        write_f16_slice(&self.bias, out);
+    }
+
+    #[inline]
+    fn forward_one(&self, input: &[f32], output: &mut [f32]) {
+        debug_assert_eq!(input.len(), self.dim);
+        debug_assert_eq!(output.len(), self.dim);
+        let inv_n = 1.0f32 / (self.dim as f32);
+        let mut sum = 0.0f32;
+        for &v in input {
+            sum += v;
+        }
+        let mean = sum * inv_n;
+        let mut var_sum = 0.0f32;
+        for &v in input {
+            let d = v - mean;
+            var_sum += d * d;
+        }
+        let inv_std = 1.0f32 / (var_sum * inv_n + LN_EPS).sqrt();
+        for i in 0..self.dim {
+            output[i] = (input[i] - mean) * inv_std * self.weight[i] + self.bias[i];
+        }
+    }
+
+    #[inline]
+    fn forward_inplace(&self, buf: &mut [f32]) {
+        debug_assert_eq!(buf.len(), self.dim);
+        let inv_n = 1.0f32 / (self.dim as f32);
+        let mut sum = 0.0f32;
+        for &v in buf.iter() {
+            sum += v;
+        }
+        let mean = sum * inv_n;
+        let mut var_sum = 0.0f32;
+        for &v in buf.iter() {
+            let d = v - mean;
+            var_sum += d * d;
+        }
+        let inv_std = 1.0f32 / (var_sum * inv_n + LN_EPS).sqrt();
+        for i in 0..self.dim {
+            buf[i] = (buf[i] - mean) * inv_std * self.weight[i] + self.bias[i];
+        }
+    }
+}
+
+struct F16Reader<'a> {
+    bytes: &'a [u8],
+    offset: usize,
+}
+
+impl<'a> F16Reader<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes, offset: 0 }
+    }
+
+    fn read_vec(&mut self, len: usize) -> Result<Vec<f32>, String> {
+        let need = len * 2;
+        if self.offset + need > self.bytes.len() {
+            return Err(format!(
+                "HRM1 payload truncated at byte {} (need {} bytes, have {})",
+                self.offset,
+                need,
+                self.bytes.len() - self.offset
+            ));
+        }
+        let mut v = Vec::with_capacity(len);
+        let slice = &self.bytes[self.offset..self.offset + need];
+        for chunk in slice.chunks_exact(2) {
+            let bits = u16::from_le_bytes([chunk[0], chunk[1]]);
+            v.push(f16_bits_to_f32(bits));
+        }
+        self.offset += need;
+        Ok(v)
+    }
+
+    fn remaining(&self) -> usize {
+        self.bytes.len() - self.offset
+    }
+}
+
+fn write_f16_slice(src: &[f32], out: &mut Vec<u8>) {
+    for &v in src {
+        out.extend_from_slice(&f32_to_f16_bits(v).to_le_bytes());
+    }
+}
+
+// ============================================================================
+// Network Blocks
+// ============================================================================
+
+#[derive(Clone, Debug)]
+struct HexResBlock {
+    ln: LayerNorm,
+    /// `[7, d_hex]` directional depthwise weights: `0` = center, `1..=6` = neighbors `0..6`.
+    dw_w: Vec<f32>,
+    gp_proj: Linear,
+    pw1: Linear,
+    pw2: Linear,
+}
+
+#[derive(Clone, Debug)]
+struct CrossAttnBlock {
+    q_ln: LayerNorm,
+    kv_ln: LayerNorm,
+    q_proj: Linear,
+    kv_proj: Linear,
+    out_proj: Linear,
+    ffn_ln: LayerNorm,
+    ffn1: Linear,
+    ffn2: Linear,
+}
+
+#[derive(Clone, Debug)]
+struct SelfAttnLayer {
+    ln1: LayerNorm,
+    qkv_proj: Linear,
+    out_proj: Linear,
+    ln2: LayerNorm,
+    ffn1: Linear,
+    ffn2: Linear,
+}
+
+#[derive(Clone, Debug)]
+struct TrunkResBlock {
+    ln: LayerNorm,
+    fc1: Linear,
+    fc2: Linear,
+}
+
+#[derive(Clone, Debug)]
+struct ValueHead {
+    seat_proj: Linear,
+    glob_proj: Linear,
+    win_out: Linear,
+    pmf_out: Linear,
+}
+
+// ============================================================================
+// Caller-Owned Zero-Allocation Scratch & Output
+// ============================================================================
+
+#[derive(Clone, Debug)]
+pub struct NnOutput {
+    pub policy_logits: [f32; NUM_ACTIONS],
+    pub v_dec_win: [f32; MAX_PLAYERS],
+    pub pmf_dec: [[f32; SCORE_PMF_BINS]; MAX_PLAYERS],
+    pub v_after_win: [f32; MAX_PLAYERS],
+    pub pmf_after: [[f32; SCORE_PMF_BINS]; MAX_PLAYERS],
+}
+
+impl Default for NnOutput {
+    fn default() -> Self {
+        Self::zeroed()
+    }
+}
+
+impl NnOutput {
+    pub const fn zeroed() -> Self {
+        Self {
+            policy_logits: [0.0; NUM_ACTIONS],
+            v_dec_win: [0.0; MAX_PLAYERS],
+            pmf_dec: [[0.0; SCORE_PMF_BINS]; MAX_PLAYERS],
+            v_after_win: [0.0; MAX_PLAYERS],
+            pmf_after: [[0.0; SCORE_PMF_BINS]; MAX_PLAYERS],
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct NnScratch {
+    cfg: Hrm1Config,
+    film_hid: [f32; FILM_HID],
+    film_hex: Vec<f32>,   // 2 * d_hex
+    film_trunk: Vec<f32>, // 2 * d_trunk
+
+    hex: Vec<f32>,      // 26 * d_hex
+    hex_y: Vec<f32>,    // 26 * d_hex
+    hex_cat: Vec<f32>,  // 26 * (3 * d_hex)
+    hex_u: Vec<f32>,    // 26 * d_hex
+    hex_out: Vec<f32>,  // 26 * d_hex
+    hex_pool: Vec<f32>, // 2 * d_hex
+    gp_vec: Vec<f32>,   // d_hex
+
+    // Entity tokens: [22, d_card] (0..14 cards, 14..19 holes, 19..22 opps)
+    ent: Vec<f32>,
+    ent_norm: Vec<f32>,
+    ent_qkv: Vec<f32>,  // 22 * 3 * d_card
+    ent_attn: Vec<f32>, // 22 * d_card
+    ent_proj: Vec<f32>, // 22 * d_card
+    ent_ffn: Vec<f32>,  // 22 * 2 * d_card
+
+    // Cross-attention buffers
+    cross_q_in: Vec<f32>,  // 14 * d_card
+    cross_q: Vec<f32>,     // 14 * d_card
+    cross_kv_in: Vec<f32>, // 26 * d_hex
+    cross_kv: Vec<f32>,    // 26 * 2 * d_card
+    cross_attn: Vec<f32>,  // 14 * d_card
+    cross_proj: Vec<f32>,  // 14 * d_card
+    cross_ffn: Vec<f32>,   // 14 * 2 * d_card
+
+    // Tokenizer input staging
+    tok_tmp_in: Vec<f32>,  // max(d_card + 48, 14 * (d_card + 16))
+    tok_tmp_mid: Vec<f32>, // 14 * d_card
+
+    // Trunk
+    trunk_in: Vec<f32>,   // trunk_in_dim
+    trunk_g: Vec<f32>,    // d_trunk
+    trunk_norm: Vec<f32>, // d_trunk
+    trunk_h1: Vec<f32>,   // d_trunk
+    trunk_h2: Vec<f32>,   // d_trunk
+
+    // Policy & Value staging
+    place_hex: Vec<f32>,  // 26 * d_hex
+    place_glob: Vec<f32>, // d_hex
+    place_out: Vec<f32>,  // 26 * 6
+    settle_q: Vec<f32>,   // 4 * d_v
+    settle_k: Vec<f32>,   // 26 * d_v
+    seat_tok: Vec<f32>,   // 4 * d_card
+    val_seat: Vec<f32>,   // 4 * d_v
+    val_glob: Vec<f32>,   // d_v
+}
+
+impl NnScratch {
+    pub fn new(cfg: Hrm1Config) -> Self {
+        let dh = cfg.d_hex;
+        let dc = cfg.d_card;
+        let dt = cfg.d_trunk;
+        let dv = cfg.d_v;
+        let tok_in_cap = (OBS_CARD_SLOTS * (dc + OBS_CARD_DIM))
+            .max(OBS_OPP_COUNT * (dc + OBS_OPP_DIM))
+            .max(OBS_HOLE_COUNT * OBS_HOLE_DIM);
+        Self {
+            cfg,
+            film_hid: [0.0; FILM_HID],
+            film_hex: vec![0.0; 2 * dh],
+            film_trunk: vec![0.0; 2 * dt],
+            hex: vec![0.0; OBS_HEX_COUNT * dh],
+            hex_y: vec![0.0; OBS_HEX_COUNT * dh],
+            hex_cat: vec![0.0; OBS_HEX_COUNT * 3 * dh],
+            hex_u: vec![0.0; OBS_HEX_COUNT * dh],
+            hex_out: vec![0.0; OBS_HEX_COUNT * dh],
+            hex_pool: vec![0.0; 2 * dh],
+            gp_vec: vec![0.0; dh],
+            ent: vec![0.0; ENTITY_TOKENS * dc],
+            ent_norm: vec![0.0; ENTITY_TOKENS * dc],
+            ent_qkv: vec![0.0; ENTITY_TOKENS * 3 * dc],
+            ent_attn: vec![0.0; ENTITY_TOKENS * dc],
+            ent_proj: vec![0.0; ENTITY_TOKENS * dc],
+            ent_ffn: vec![0.0; ENTITY_TOKENS * 2 * dc],
+            cross_q_in: vec![0.0; OBS_CARD_SLOTS * dc],
+            cross_q: vec![0.0; OBS_CARD_SLOTS * dc],
+            cross_kv_in: vec![0.0; OBS_HEX_COUNT * dh],
+            cross_kv: vec![0.0; OBS_HEX_COUNT * 2 * dc],
+            cross_attn: vec![0.0; OBS_CARD_SLOTS * dc],
+            cross_proj: vec![0.0; OBS_CARD_SLOTS * dc],
+            cross_ffn: vec![0.0; OBS_CARD_SLOTS * 2 * dc],
+            tok_tmp_in: vec![0.0; tok_in_cap],
+            tok_tmp_mid: vec![0.0; OBS_CARD_SLOTS * dc],
+            trunk_in: vec![0.0; cfg.trunk_in_dim()],
+            trunk_g: vec![0.0; dt],
+            trunk_norm: vec![0.0; dt],
+            trunk_h1: vec![0.0; dt],
+            trunk_h2: vec![0.0; dt],
+            place_hex: vec![0.0; OBS_HEX_COUNT * dh],
+            place_glob: vec![0.0; dh],
+            place_out: vec![0.0; OBS_HEX_COUNT * 6],
+            settle_q: vec![0.0; 4 * dv],
+            settle_k: vec![0.0; OBS_HEX_COUNT * dv],
+            seat_tok: vec![0.0; MAX_PLAYERS * dc],
+            val_seat: vec![0.0; MAX_PLAYERS * dv],
+            val_glob: vec![0.0; dv],
+        }
+    }
+}
+
+// ============================================================================
+// HarmoniesNet (HRM1)
+// ============================================================================
+
+#[derive(Clone, Debug)]
+pub struct HarmoniesNet {
+    cfg: Hrm1Config,
+    film_fc1: Linear,
+    film_hex: Linear,
+    film_trunk: Linear,
+
+    hex_stem: Linear,
+    hex_blocks: Vec<HexResBlock>,
+    hex_final_ln: LayerNorm,
+
+    card_embed: Vec<f32>, // [73 * d_card]
+
+    card_fc1: Linear,
+    card_ln1: LayerNorm,
+    card_fc2: Linear,
+    card_ln2: LayerNorm,
+    card_pos: Vec<f32>, // [14 * d_card]
+
+    hole_fc1: Linear,
+    hole_ln1: LayerNorm,
+    hole_fc2: Linear,
+    hole_ln2: LayerNorm,
+    hole_pos: Vec<f32>, // [5 * d_card]
+
+    opp_fc1: Linear,
+    opp_ln1: LayerNorm,
+    opp_fc2: Linear,
+    opp_ln2: LayerNorm,
+
+    cross_attn: CrossAttnBlock,
+    self_attn: Vec<SelfAttnLayer>,
+
+    trunk_in: Linear,
+    trunk_in_ln: LayerNorm,
+    trunk_blocks: Vec<TrunkResBlock>,
+    trunk_final_ln: LayerNorm,
+
+    pol_choose_spirit: Linear,
+    pol_pick_group: Linear,
+    pol_draft_river: Linear,
+    pol_draft_sanctuary: Linear,
+    pol_place_hex: Linear,
+    pol_place_glob: Linear,
+    pol_place_out: Linear,
+    pol_settle_q: Linear,
+    pol_settle_k: Linear,
+    pol_settle_bias: f32,
+    pol_store_sanc: Linear,
+    pol_end_turn: Linear,
+    pol_solo_discard: Linear,
+
+    val_hero_proj: Linear,
+    v_dec: ValueHead,
+    v_after: ValueHead,
+}
+
+impl HarmoniesNet {
+    pub fn config(&self) -> Hrm1Config {
+        self.cfg
+    }
+
+    pub fn make_scratch(&self) -> NnScratch {
+        NnScratch::new(self.cfg)
+    }
+
+    pub fn init_random(cfg: Hrm1Config, seed: u64) -> Self {
+        cfg.validate().expect("invalid Hrm1Config");
+        let mut rng = Rng::new(seed);
+        let dh = cfg.d_hex;
+        let dc = cfg.d_card;
+        let dt = cfg.d_trunk;
+        let dv = cfg.d_v;
+
+        fn rand_vec(rng: &mut Rng, len: usize, scale: f32) -> Vec<f32> {
+            let mut v = Vec::with_capacity(len);
+            for _ in 0..len {
+                v.push(next_uniform_sym(rng) * scale);
+            }
+            v
+        }
+
+        let mut hex_blocks = Vec::with_capacity(cfg.hex_blocks);
+        for _ in 0..cfg.hex_blocks {
+            hex_blocks.push(HexResBlock {
+                ln: LayerNorm::init_ones(dh),
+                dw_w: rand_vec(&mut rng, 7 * dh, 0.2),
+                gp_proj: Linear::init_xavier(&mut rng, 2 * dh, dh),
+                pw1: Linear::init_xavier(&mut rng, 3 * dh, dh),
+                pw2: Linear::init_xavier(&mut rng, dh, dh),
+            });
+        }
+
+        let mut card_embed = rand_vec(&mut rng, OBS_CARD_VOCAB * dc, 0.1);
+        for v in &mut card_embed[..dc] {
+            *v = 0.0;
+        }
+
+        let cross_attn = CrossAttnBlock {
+            q_ln: LayerNorm::init_ones(dc),
+            kv_ln: LayerNorm::init_ones(dh),
+            q_proj: Linear::init_xavier(&mut rng, dc, dc),
+            kv_proj: Linear::init_xavier(&mut rng, dh, 2 * dc),
+            out_proj: Linear::init_xavier(&mut rng, dc, dc),
+            ffn_ln: LayerNorm::init_ones(dc),
+            ffn1: Linear::init_xavier(&mut rng, dc, 2 * dc),
+            ffn2: Linear::init_xavier(&mut rng, 2 * dc, dc),
+        };
+
+        let mut self_attn = Vec::with_capacity(cfg.attn_layers);
+        for _ in 0..cfg.attn_layers {
+            self_attn.push(SelfAttnLayer {
+                ln1: LayerNorm::init_ones(dc),
+                qkv_proj: Linear::init_xavier(&mut rng, dc, 3 * dc),
+                out_proj: Linear::init_xavier(&mut rng, dc, dc),
+                ln2: LayerNorm::init_ones(dc),
+                ffn1: Linear::init_xavier(&mut rng, dc, 2 * dc),
+                ffn2: Linear::init_xavier(&mut rng, 2 * dc, dc),
+            });
+        }
+
+        let mut trunk_blocks = Vec::with_capacity(TRUNK_RES_BLOCKS);
+        for _ in 0..TRUNK_RES_BLOCKS {
+            trunk_blocks.push(TrunkResBlock {
+                ln: LayerNorm::init_ones(dt),
+                fc1: Linear::init_xavier(&mut rng, dt, dt),
+                fc2: Linear::init_xavier(&mut rng, dt, dt),
+            });
+        }
+
+        let make_val_head = |rng: &mut Rng| ValueHead {
+            seat_proj: Linear::init_xavier(rng, dc, dv),
+            glob_proj: Linear::init_xavier(rng, dt, dv),
+            win_out: Linear::init_xavier(rng, dv, 1),
+            pmf_out: Linear::init_xavier(rng, dv, SCORE_PMF_BINS),
+        };
+
+        let v_dec = make_val_head(&mut rng);
+        let v_after = make_val_head(&mut rng);
+
+        Self {
+            cfg,
+            film_fc1: Linear::init_xavier(&mut rng, OBS_MODE_DIM, FILM_HID),
+            film_hex: Linear::init_xavier(&mut rng, FILM_HID, 2 * dh),
+            film_trunk: Linear::init_xavier(&mut rng, FILM_HID, 2 * dt),
+            hex_stem: Linear::init_xavier(&mut rng, OBS_HEX_DIM, dh),
+            hex_blocks,
+            hex_final_ln: LayerNorm::init_ones(dh),
+            card_embed,
+            card_fc1: Linear::init_xavier(&mut rng, dc + OBS_CARD_DIM, dc),
+            card_ln1: LayerNorm::init_ones(dc),
+            card_fc2: Linear::init_xavier(&mut rng, dc, dc),
+            card_ln2: LayerNorm::init_ones(dc),
+            card_pos: rand_vec(&mut rng, OBS_CARD_SLOTS * dc, 0.05),
+            hole_fc1: Linear::init_xavier(&mut rng, OBS_HOLE_DIM, dc),
+            hole_ln1: LayerNorm::init_ones(dc),
+            hole_fc2: Linear::init_xavier(&mut rng, dc, dc),
+            hole_ln2: LayerNorm::init_ones(dc),
+            hole_pos: rand_vec(&mut rng, OBS_HOLE_COUNT * dc, 0.05),
+            opp_fc1: Linear::init_xavier(&mut rng, dc + OBS_OPP_DIM, dc),
+            opp_ln1: LayerNorm::init_ones(dc),
+            opp_fc2: Linear::init_xavier(&mut rng, dc, dc),
+            opp_ln2: LayerNorm::init_ones(dc),
+            cross_attn,
+            self_attn,
+            trunk_in: Linear::init_xavier(&mut rng, cfg.trunk_in_dim(), dt),
+            trunk_in_ln: LayerNorm::init_ones(dt),
+            trunk_blocks,
+            trunk_final_ln: LayerNorm::init_ones(dt),
+            pol_choose_spirit: Linear::init_xavier(&mut rng, dc + dt, 1),
+            pol_pick_group: Linear::init_xavier(&mut rng, dc + dt, 1),
+            pol_draft_river: Linear::init_xavier(&mut rng, dc + dt, 1),
+            pol_draft_sanctuary: Linear::init_xavier(&mut rng, dc + dt, 1),
+            pol_place_hex: Linear::init_xavier(&mut rng, dh, dh),
+            pol_place_glob: Linear::init_xavier(&mut rng, dt, dh),
+            pol_place_out: Linear::init_xavier(&mut rng, dh, 6),
+            pol_settle_q: Linear::init_xavier(&mut rng, dc, dv),
+            pol_settle_k: Linear::init_xavier(&mut rng, dh, dv),
+            pol_settle_bias: 0.0,
+            pol_store_sanc: Linear::init_xavier(&mut rng, dc + dt, 1),
+            pol_end_turn: Linear::init_xavier(&mut rng, dt, 1),
+            pol_solo_discard: Linear::init_xavier(&mut rng, dc + dt, 1),
+            val_hero_proj: Linear::init_xavier(&mut rng, dt, dc),
+            v_dec,
+            v_after,
+        }
+    }
+
+    pub fn to_hrm1_bytes(&self) -> Vec<u8> {
+        let expected = self.cfg.expected_param_count().expect("valid config");
+        let mut payload = Vec::with_capacity(expected * 2);
+
+        self.film_fc1.write_to(&mut payload);
+        self.film_hex.write_to(&mut payload);
+        self.film_trunk.write_to(&mut payload);
+
+        self.hex_stem.write_to(&mut payload);
+        for blk in &self.hex_blocks {
+            blk.ln.write_to(&mut payload);
+            write_f16_slice(&blk.dw_w, &mut payload);
+            blk.gp_proj.write_to(&mut payload);
+            blk.pw1.write_to(&mut payload);
+            blk.pw2.write_to(&mut payload);
+        }
+        self.hex_final_ln.write_to(&mut payload);
+
+        write_f16_slice(&self.card_embed, &mut payload);
+
+        self.card_fc1.write_to(&mut payload);
+        self.card_ln1.write_to(&mut payload);
+        self.card_fc2.write_to(&mut payload);
+        self.card_ln2.write_to(&mut payload);
+        write_f16_slice(&self.card_pos, &mut payload);
+
+        self.hole_fc1.write_to(&mut payload);
+        self.hole_ln1.write_to(&mut payload);
+        self.hole_fc2.write_to(&mut payload);
+        self.hole_ln2.write_to(&mut payload);
+        write_f16_slice(&self.hole_pos, &mut payload);
+
+        self.opp_fc1.write_to(&mut payload);
+        self.opp_ln1.write_to(&mut payload);
+        self.opp_fc2.write_to(&mut payload);
+        self.opp_ln2.write_to(&mut payload);
+
+        self.cross_attn.q_ln.write_to(&mut payload);
+        self.cross_attn.kv_ln.write_to(&mut payload);
+        self.cross_attn.q_proj.write_to(&mut payload);
+        self.cross_attn.kv_proj.write_to(&mut payload);
+        self.cross_attn.out_proj.write_to(&mut payload);
+        self.cross_attn.ffn_ln.write_to(&mut payload);
+        self.cross_attn.ffn1.write_to(&mut payload);
+        self.cross_attn.ffn2.write_to(&mut payload);
+
+        for layer in &self.self_attn {
+            layer.ln1.write_to(&mut payload);
+            layer.qkv_proj.write_to(&mut payload);
+            layer.out_proj.write_to(&mut payload);
+            layer.ln2.write_to(&mut payload);
+            layer.ffn1.write_to(&mut payload);
+            layer.ffn2.write_to(&mut payload);
+        }
+
+        self.trunk_in.write_to(&mut payload);
+        self.trunk_in_ln.write_to(&mut payload);
+        for blk in &self.trunk_blocks {
+            blk.ln.write_to(&mut payload);
+            blk.fc1.write_to(&mut payload);
+            blk.fc2.write_to(&mut payload);
+        }
+        self.trunk_final_ln.write_to(&mut payload);
+
+        self.pol_choose_spirit.write_to(&mut payload);
+        self.pol_pick_group.write_to(&mut payload);
+        self.pol_draft_river.write_to(&mut payload);
+        self.pol_draft_sanctuary.write_to(&mut payload);
+        self.pol_place_hex.write_to(&mut payload);
+        self.pol_place_glob.write_to(&mut payload);
+        self.pol_place_out.write_to(&mut payload);
+        self.pol_settle_q.write_to(&mut payload);
+        self.pol_settle_k.write_to(&mut payload);
+        payload.extend_from_slice(&f32_to_f16_bits(self.pol_settle_bias).to_le_bytes());
+        self.pol_store_sanc.write_to(&mut payload);
+        self.pol_end_turn.write_to(&mut payload);
+        self.pol_solo_discard.write_to(&mut payload);
+
+        self.val_hero_proj.write_to(&mut payload);
+        for vh in [&self.v_dec, &self.v_after] {
+            vh.seat_proj.write_to(&mut payload);
+            vh.glob_proj.write_to(&mut payload);
+            vh.win_out.write_to(&mut payload);
+            vh.pmf_out.write_to(&mut payload);
+        }
+
+        debug_assert_eq!(payload.len(), expected * 2);
+        let crc = crc32_ieee(&payload);
+
+        let mut blob = Vec::with_capacity(HRM1_HEADER_BYTES + payload.len());
+        blob.extend_from_slice(&HRM1_MAGIC);
+        let header_u32s: [u32; 15] = [
+            HRM1_VERSION,
+            HRM1_QUANT_F16,
+            self.cfg.d_hex as u32,
+            self.cfg.hex_blocks as u32,
+            self.cfg.d_card as u32,
+            self.cfg.attn_layers as u32,
+            self.cfg.attn_heads as u32,
+            self.cfg.d_trunk as u32,
+            self.cfg.d_v as u32,
+            OBS_HEX_DIM as u32,
+            OBS_CARD_DIM as u32,
+            OBS_OPP_DIM as u32,
+            OBS_GLOBAL_DIM as u32,
+            expected as u32,
+            crc,
+        ];
+        for w in header_u32s {
+            blob.extend_from_slice(&w.to_le_bytes());
+        }
+        debug_assert_eq!(blob.len(), HRM1_HEADER_BYTES);
+        blob.extend_from_slice(&payload);
+        blob
+    }
+
+    pub fn from_hrm1_bytes(bytes: &[u8]) -> Result<Self, String> {
+        if bytes.len() < HRM1_HEADER_BYTES {
+            return Err(format!(
+                "HRM1 buffer too short: {} bytes (need at least {})",
+                bytes.len(),
+                HRM1_HEADER_BYTES
+            ));
+        }
+        if bytes[0..4] != HRM1_MAGIC {
+            return Err(format!("invalid HRM1 magic: {:?}", &bytes[0..4]));
+        }
+        let read_u32 = |idx: usize| -> u32 {
+            let off = 4 + idx * 4;
+            u32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]])
+        };
+        let version = read_u32(0);
+        let quant = read_u32(1);
+        if version != HRM1_VERSION {
+            return Err(format!("unsupported HRM1 version {version}"));
+        }
+        if quant != HRM1_QUANT_F16 {
+            return Err(format!("unsupported HRM1 quant_dtype {quant}"));
+        }
+        let cfg = Hrm1Config {
+            d_hex: read_u32(2) as usize,
+            hex_blocks: read_u32(3) as usize,
+            d_card: read_u32(4) as usize,
+            attn_layers: read_u32(5) as usize,
+            attn_heads: read_u32(6) as usize,
+            d_trunk: read_u32(7) as usize,
+            d_v: read_u32(8) as usize,
+        };
+        let obs_hex_dim = read_u32(9) as usize;
+        let obs_card_dim = read_u32(10) as usize;
+        let obs_opp_dim = read_u32(11) as usize;
+        let obs_global_dim = read_u32(12) as usize;
+        if obs_hex_dim != OBS_HEX_DIM
+            || obs_card_dim != OBS_CARD_DIM
+            || obs_opp_dim != OBS_OPP_DIM
+            || obs_global_dim != OBS_GLOBAL_DIM
+        {
+            return Err(format!(
+                "HRM1 obs dims mismatch: header=({obs_hex_dim},{obs_card_dim},{obs_opp_dim},{obs_global_dim}) expected=({OBS_HEX_DIM},{OBS_CARD_DIM},{OBS_OPP_DIM},{OBS_GLOBAL_DIM})"
+            ));
+        }
+        let num_params = read_u32(13) as usize;
+        let expected_crc = read_u32(14);
+        let expected_params = cfg.expected_param_count()?;
+        if num_params != expected_params {
+            return Err(format!(
+                "HRM1 param count mismatch: header={num_params}, expected={expected_params}"
+            ));
+        }
+
+        let payload = &bytes[HRM1_HEADER_BYTES..];
+        if payload.len() != expected_params * 2 {
+            return Err(format!(
+                "HRM1 payload byte length {} != expected {}",
+                payload.len(),
+                expected_params * 2
+            ));
+        }
+        let got_crc = crc32_ieee(payload);
+        if got_crc != expected_crc {
+            return Err(format!(
+                "HRM1 CRC-32 mismatch: got {got_crc:#010x}, expected {expected_crc:#010x}"
+            ));
+        }
+
+        let dh = cfg.d_hex;
+        let dc = cfg.d_card;
+        let dt = cfg.d_trunk;
+        let dv = cfg.d_v;
+        let mut r = F16Reader::new(payload);
+
+        let film_fc1 = Linear::read_from(&mut r, OBS_MODE_DIM, FILM_HID)?;
+        let film_hex = Linear::read_from(&mut r, FILM_HID, 2 * dh)?;
+        let film_trunk = Linear::read_from(&mut r, FILM_HID, 2 * dt)?;
+
+        let hex_stem = Linear::read_from(&mut r, OBS_HEX_DIM, dh)?;
+        let mut hex_blocks = Vec::with_capacity(cfg.hex_blocks);
+        for _ in 0..cfg.hex_blocks {
+            hex_blocks.push(HexResBlock {
+                ln: LayerNorm::read_from(&mut r, dh)?,
+                dw_w: r.read_vec(7 * dh)?,
+                gp_proj: Linear::read_from(&mut r, 2 * dh, dh)?,
+                pw1: Linear::read_from(&mut r, 3 * dh, dh)?,
+                pw2: Linear::read_from(&mut r, dh, dh)?,
+            });
+        }
+        let hex_final_ln = LayerNorm::read_from(&mut r, dh)?;
+
+        let card_embed = r.read_vec(OBS_CARD_VOCAB * dc)?;
+
+        let card_fc1 = Linear::read_from(&mut r, dc + OBS_CARD_DIM, dc)?;
+        let card_ln1 = LayerNorm::read_from(&mut r, dc)?;
+        let card_fc2 = Linear::read_from(&mut r, dc, dc)?;
+        let card_ln2 = LayerNorm::read_from(&mut r, dc)?;
+        let card_pos = r.read_vec(OBS_CARD_SLOTS * dc)?;
+
+        let hole_fc1 = Linear::read_from(&mut r, OBS_HOLE_DIM, dc)?;
+        let hole_ln1 = LayerNorm::read_from(&mut r, dc)?;
+        let hole_fc2 = Linear::read_from(&mut r, dc, dc)?;
+        let hole_ln2 = LayerNorm::read_from(&mut r, dc)?;
+        let hole_pos = r.read_vec(OBS_HOLE_COUNT * dc)?;
+
+        let opp_fc1 = Linear::read_from(&mut r, dc + OBS_OPP_DIM, dc)?;
+        let opp_ln1 = LayerNorm::read_from(&mut r, dc)?;
+        let opp_fc2 = Linear::read_from(&mut r, dc, dc)?;
+        let opp_ln2 = LayerNorm::read_from(&mut r, dc)?;
+
+        let cross_attn = CrossAttnBlock {
+            q_ln: LayerNorm::read_from(&mut r, dc)?,
+            kv_ln: LayerNorm::read_from(&mut r, dh)?,
+            q_proj: Linear::read_from(&mut r, dc, dc)?,
+            kv_proj: Linear::read_from(&mut r, dh, 2 * dc)?,
+            out_proj: Linear::read_from(&mut r, dc, dc)?,
+            ffn_ln: LayerNorm::read_from(&mut r, dc)?,
+            ffn1: Linear::read_from(&mut r, dc, 2 * dc)?,
+            ffn2: Linear::read_from(&mut r, 2 * dc, dc)?,
+        };
+
+        let mut self_attn = Vec::with_capacity(cfg.attn_layers);
+        for _ in 0..cfg.attn_layers {
+            self_attn.push(SelfAttnLayer {
+                ln1: LayerNorm::read_from(&mut r, dc)?,
+                qkv_proj: Linear::read_from(&mut r, dc, 3 * dc)?,
+                out_proj: Linear::read_from(&mut r, dc, dc)?,
+                ln2: LayerNorm::read_from(&mut r, dc)?,
+                ffn1: Linear::read_from(&mut r, dc, 2 * dc)?,
+                ffn2: Linear::read_from(&mut r, 2 * dc, dc)?,
+            });
+        }
+
+        let trunk_in = Linear::read_from(&mut r, cfg.trunk_in_dim(), dt)?;
+        let trunk_in_ln = LayerNorm::read_from(&mut r, dt)?;
+        let mut trunk_blocks = Vec::with_capacity(TRUNK_RES_BLOCKS);
+        for _ in 0..TRUNK_RES_BLOCKS {
+            trunk_blocks.push(TrunkResBlock {
+                ln: LayerNorm::read_from(&mut r, dt)?,
+                fc1: Linear::read_from(&mut r, dt, dt)?,
+                fc2: Linear::read_from(&mut r, dt, dt)?,
+            });
+        }
+        let trunk_final_ln = LayerNorm::read_from(&mut r, dt)?;
+
+        let pol_choose_spirit = Linear::read_from(&mut r, dc + dt, 1)?;
+        let pol_pick_group = Linear::read_from(&mut r, dc + dt, 1)?;
+        let pol_draft_river = Linear::read_from(&mut r, dc + dt, 1)?;
+        let pol_draft_sanctuary = Linear::read_from(&mut r, dc + dt, 1)?;
+        let pol_place_hex = Linear::read_from(&mut r, dh, dh)?;
+        let pol_place_glob = Linear::read_from(&mut r, dt, dh)?;
+        let pol_place_out = Linear::read_from(&mut r, dh, 6)?;
+        let pol_settle_q = Linear::read_from(&mut r, dc, dv)?;
+        let pol_settle_k = Linear::read_from(&mut r, dh, dv)?;
+        let pol_settle_bias = r.read_vec(1)?[0];
+        let pol_store_sanc = Linear::read_from(&mut r, dc + dt, 1)?;
+        let pol_end_turn = Linear::read_from(&mut r, dt, 1)?;
+        let pol_solo_discard = Linear::read_from(&mut r, dc + dt, 1)?;
+
+        let val_hero_proj = Linear::read_from(&mut r, dt, dc)?;
+        let read_val_head = |r: &mut F16Reader<'_>| -> Result<ValueHead, String> {
+            Ok(ValueHead {
+                seat_proj: Linear::read_from(r, dc, dv)?,
+                glob_proj: Linear::read_from(r, dt, dv)?,
+                win_out: Linear::read_from(r, dv, 1)?,
+                pmf_out: Linear::read_from(r, dv, SCORE_PMF_BINS)?,
+            })
+        };
+        let v_dec = read_val_head(&mut r)?;
+        let v_after = read_val_head(&mut r)?;
+
+        if r.remaining() != 0 {
+            return Err(format!("HRM1 trailing bytes after parse: {}", r.remaining()));
+        }
+
+        Ok(Self {
+            cfg,
+            film_fc1,
+            film_hex,
+            film_trunk,
+            hex_stem,
+            hex_blocks,
+            hex_final_ln,
+            card_embed,
+            card_fc1,
+            card_ln1,
+            card_fc2,
+            card_ln2,
+            card_pos,
+            hole_fc1,
+            hole_ln1,
+            hole_fc2,
+            hole_ln2,
+            hole_pos,
+            opp_fc1,
+            opp_ln1,
+            opp_fc2,
+            opp_ln2,
+            cross_attn,
+            self_attn,
+            trunk_in,
+            trunk_in_ln,
+            trunk_blocks,
+            trunk_final_ln,
+            pol_choose_spirit,
+            pol_pick_group,
+            pol_draft_river,
+            pol_draft_sanctuary,
+            pol_place_hex,
+            pol_place_glob,
+            pol_place_out,
+            pol_settle_q,
+            pol_settle_k,
+            pol_settle_bias,
+            pol_store_sanc,
+            pol_end_turn,
+            pol_solo_discard,
+            val_hero_proj,
+            v_dec,
+            v_after,
+        })
+    }
+
+    /// Zero-allocation forward pass on a single `ObsV1`.
+    pub fn forward(&self, obs: &ObsV1, mask_illegal: bool, s: &mut NnScratch) -> NnOutput {
+        let mut out = NnOutput::zeroed();
+        self.forward_into(obs, mask_illegal, s, &mut out);
+        out
+    }
+
+    /// Zero-allocation forward pass writing directly into caller-owned `out`.
+    pub fn forward_into(
+        &self,
+        obs: &ObsV1,
+        mask_illegal: bool,
+        s: &mut NnScratch,
+        out: &mut NnOutput,
+    ) {
+        debug_assert_eq!(s.cfg, self.cfg);
+        let dh = self.cfg.d_hex;
+        let dc = self.cfg.d_card;
+        let dt = self.cfg.d_trunk;
+        let dv = self.cfg.d_v;
+        let n_heads = self.cfg.attn_heads;
+        let d_head = self.cfg.d_head();
+        let inv_sqrt_d_head = 1.0f32 / (d_head as f32).sqrt();
+        let side_idx = (obs.side_idx as usize).min(3);
+        let hex_count = HEX_COUNT[side_idx];
+        let neighbors = &NEIGHBORS[side_idx];
+
+        // 1. FiLM mode conditioning
+        self.film_fc1
+            .forward_one(&obs.global_feats[..OBS_MODE_DIM], &mut s.film_hid);
+        for v in &mut s.film_hid {
+            *v = silu(*v);
+        }
+        self.film_hex.forward_one(&s.film_hid, &mut s.film_hex);
+        self.film_trunk.forward_one(&s.film_hid, &mut s.film_trunk);
+
+        // 2. Hex-Spatial stem + FiLM modulation (zero on inactive hexes)
+        for h in 0..hex_count {
+            self.hex_stem
+                .forward_one(&obs.hero_hex[h], &mut s.hex[h * dh..(h + 1) * dh]);
+            let dst = &mut s.hex[h * dh..(h + 1) * dh];
+            for c in 0..dh {
+                dst[c] = (1.0 + s.film_hex[c]) * dst[c] + s.film_hex[dh + c];
+            }
+        }
+        for v in &mut s.hex[hex_count * dh..OBS_HEX_COUNT * dh] {
+            *v = 0.0;
+        }
+
+        // 2b. KataGo-style HexResBlocks
+        let inv_hc = 1.0f32 / (hex_count as f32);
+        for blk in &self.hex_blocks {
+            // LayerNorm on active hexes, zero on inactive hexes
+            for h in 0..hex_count {
+                blk.ln.forward_one(
+                    &s.hex[h * dh..(h + 1) * dh],
+                    &mut s.hex_y[h * dh..(h + 1) * dh],
+                );
+            }
+            for v in &mut s.hex_y[hex_count * dh..OBS_HEX_COUNT * dh] {
+                *v = 0.0;
+            }
+
+            // Global pool over active hexes (mean + max)
+            let (gp_mean, gp_max) = s.hex_pool.split_at_mut(dh);
+            gp_mean.copy_from_slice(&s.hex_y[..dh]);
+            gp_max.copy_from_slice(&s.hex_y[..dh]);
+            for h in 1..hex_count {
+                let row = &s.hex_y[h * dh..(h + 1) * dh];
+                for c in 0..dh {
+                    gp_mean[c] += row[c];
+                    if row[c] > gp_max[c] {
+                        gp_max[c] = row[c];
+                    }
+                }
+            }
+            for c in 0..dh {
+                gp_mean[c] *= inv_hc;
+            }
+            blk.gp_proj.forward_one(&s.hex_pool, &mut s.gp_vec);
+
+            // Build concat(y, nb_sum, dw) for each active hex
+            let cat_stride = 3 * dh;
+            for h in 0..hex_count {
+                let base = h * cat_stride;
+                let y_h = &s.hex_y[h * dh..(h + 1) * dh];
+                let (cat_y, rest) = s.hex_cat[base..base + cat_stride].split_at_mut(dh);
+                let (cat_nbsum, cat_dw) = rest.split_at_mut(dh);
+
+                cat_y.copy_from_slice(y_h);
+                let dw0 = &blk.dw_w[..dh];
+                for c in 0..dh {
+                    cat_nbsum[c] = 0.0;
+                    cat_dw[c] = dw0[c] * y_h[c];
+                }
+                let nbs = &neighbors[h];
+                for d in 0..6usize {
+                    let nb = nbs[d];
+                    if nb != NO_HEX {
+                        let y_nb = &s.hex_y[nb as usize * dh..(nb as usize + 1) * dh];
+                        let dw_d = &blk.dw_w[(d + 1) * dh..(d + 2) * dh];
+                        for c in 0..dh {
+                            cat_nbsum[c] += y_nb[c];
+                            cat_dw[c] += dw_d[c] * y_nb[c];
+                        }
+                    }
+                }
+            }
+
+            // Pointwise mix: pw1 -> +gp -> SiLU -> pw2 -> residual
+            blk.pw1
+                .forward_rows(&s.hex_cat, &mut s.hex_u, hex_count);
+            for h in 0..hex_count {
+                let row = &mut s.hex_u[h * dh..(h + 1) * dh];
+                for c in 0..dh {
+                    row[c] = silu(row[c] + s.gp_vec[c]);
+                }
+            }
+            blk.pw2
+                .forward_rows(&s.hex_u, &mut s.hex_out, hex_count);
+            for i in 0..hex_count * dh {
+                s.hex[i] += s.hex_out[i];
+            }
+        }
+
+        // Final hex LN + hex global summary (mean + max over active hexes)
+        for h in 0..hex_count {
+            self.hex_final_ln
+                .forward_inplace(&mut s.hex[h * dh..(h + 1) * dh]);
+        }
+        {
+            let (hm, hx) = s.hex_pool.split_at_mut(dh);
+            hm.copy_from_slice(&s.hex[..dh]);
+            hx.copy_from_slice(&s.hex[..dh]);
+            for h in 1..hex_count {
+                let row = &s.hex[h * dh..(h + 1) * dh];
+                for c in 0..dh {
+                    hm[c] += row[c];
+                    if row[c] > hx[c] {
+                        hx[c] = row[c];
+                    }
+                }
+            }
+            for c in 0..dh {
+                hm[c] *= inv_hc;
+            }
+        }
+
+        // 3. Entity tokenizers -> s.ent[0..22 * dc]
+        // 3a. Card tokens (0..14)
+        let card_in_dim = dc + OBS_CARD_DIM;
+        for slot in 0..OBS_CARD_SLOTS {
+            let cid = obs.card_ids[slot] as usize;
+            let dst = &mut s.tok_tmp_in[slot * card_in_dim..(slot + 1) * card_in_dim];
+            dst[..dc].copy_from_slice(&self.card_embed[cid * dc..(cid + 1) * dc]);
+            dst[dc..].copy_from_slice(&obs.card_feats[slot]);
+        }
+        self.card_fc1
+            .forward_rows(&s.tok_tmp_in, &mut s.tok_tmp_mid, OBS_CARD_SLOTS);
+        for slot in 0..OBS_CARD_SLOTS {
+            let row = &mut s.tok_tmp_mid[slot * dc..(slot + 1) * dc];
+            self.card_ln1.forward_inplace(row);
+            for v in row.iter_mut() {
+                *v = silu(*v);
+            }
+        }
+        self.card_fc2
+            .forward_rows(&s.tok_tmp_mid, &mut s.ent[..OBS_CARD_SLOTS * dc], OBS_CARD_SLOTS);
+        for slot in 0..OBS_CARD_SLOTS {
+            let row = &mut s.ent[slot * dc..(slot + 1) * dc];
+            self.card_ln2.forward_inplace(row);
+            let pos = &self.card_pos[slot * dc..(slot + 1) * dc];
+            for c in 0..dc {
+                row[c] += pos[c];
+            }
+        }
+
+        // 3b. Hole tokens (14..19)
+        for g in 0..OBS_HOLE_COUNT {
+            s.tok_tmp_in[g * OBS_HOLE_DIM..(g + 1) * OBS_HOLE_DIM].copy_from_slice(&obs.holes[g]);
+        }
+        self.hole_fc1
+            .forward_rows(&s.tok_tmp_in, &mut s.tok_tmp_mid, OBS_HOLE_COUNT);
+        for g in 0..OBS_HOLE_COUNT {
+            let row = &mut s.tok_tmp_mid[g * dc..(g + 1) * dc];
+            self.hole_ln1.forward_inplace(row);
+            for v in row.iter_mut() {
+                *v = silu(*v);
+            }
+        }
+        let hole_off = OBS_CARD_SLOTS * dc;
+        self.hole_fc2.forward_rows(
+            &s.tok_tmp_mid,
+            &mut s.ent[hole_off..hole_off + OBS_HOLE_COUNT * dc],
+            OBS_HOLE_COUNT,
+        );
+        for g in 0..OBS_HOLE_COUNT {
+            let row = &mut s.ent[hole_off + g * dc..hole_off + (g + 1) * dc];
+            self.hole_ln2.forward_inplace(row);
+            let pos = &self.hole_pos[g * dc..(g + 1) * dc];
+            for c in 0..dc {
+                row[c] += pos[c];
+            }
+        }
+
+        // 3c. Opponent tokens (19..22)
+        let opp_in_dim = dc + OBS_OPP_DIM;
+        for k in 0..OBS_OPP_COUNT {
+            let dst = &mut s.tok_tmp_in[k * opp_in_dim..(k + 1) * opp_in_dim];
+            for c in 0..dc {
+                dst[c] = 0.0;
+            }
+            let mut cnt = 0u32;
+            for j in 0..OBS_OPP_ACTIVE_CARDS {
+                let cid = obs.opp_card_ids[k][j] as usize;
+                if cid != 0 {
+                    let emb = &self.card_embed[cid * dc..(cid + 1) * dc];
+                    for c in 0..dc {
+                        dst[c] += emb[c];
+                    }
+                    cnt += 1;
+                }
+            }
+            if cnt > 0 {
+                let inv = 1.0f32 / (cnt as f32);
+                for c in 0..dc {
+                    dst[c] *= inv;
+                }
+            }
+            dst[dc..].copy_from_slice(&obs.opp_feats[k]);
+        }
+        self.opp_fc1
+            .forward_rows(&s.tok_tmp_in, &mut s.tok_tmp_mid, OBS_OPP_COUNT);
+        for k in 0..OBS_OPP_COUNT {
+            let row = &mut s.tok_tmp_mid[k * dc..(k + 1) * dc];
+            self.opp_ln1.forward_inplace(row);
+            for v in row.iter_mut() {
+                *v = silu(*v);
+            }
+        }
+        let opp_off = (OBS_CARD_SLOTS + OBS_HOLE_COUNT) * dc;
+        self.opp_fc2.forward_rows(
+            &s.tok_tmp_mid,
+            &mut s.ent[opp_off..opp_off + OBS_OPP_COUNT * dc],
+            OBS_OPP_COUNT,
+        );
+        for k in 0..OBS_OPP_COUNT {
+            let row = &mut s.ent[opp_off + k * dc..opp_off + (k + 1) * dc];
+            self.opp_ln2.forward_inplace(row);
+        }
+
+        // 4. Hex-to-Card Cross-Attention (Q: 14 cards, K/V: active hexes)
+        for slot in 0..OBS_CARD_SLOTS {
+            self.cross_attn.q_ln.forward_one(
+                &s.ent[slot * dc..(slot + 1) * dc],
+                &mut s.cross_q_in[slot * dc..(slot + 1) * dc],
+            );
+        }
+        for h in 0..hex_count {
+            self.cross_attn.kv_ln.forward_one(
+                &s.hex[h * dh..(h + 1) * dh],
+                &mut s.cross_kv_in[h * dh..(h + 1) * dh],
+            );
+        }
+        self.cross_attn
+            .q_proj
+            .forward_rows(&s.cross_q_in, &mut s.cross_q, OBS_CARD_SLOTS);
+        self.cross_attn
+            .kv_proj
+            .forward_rows(&s.cross_kv_in, &mut s.cross_kv, hex_count);
+
+        for q_idx in 0..OBS_CARD_SLOTS {
+            for head in 0..n_heads {
+                let h_off = head * d_head;
+                let q_vec = &s.cross_q[q_idx * dc + h_off..q_idx * dc + h_off + d_head];
+                let mut scores = [0.0f32; MAX_HEXES];
+                let mut max_s = f32::NEG_INFINITY;
+                for k_idx in 0..hex_count {
+                    let k_base = k_idx * 2 * dc + h_off;
+                    let k_vec = &s.cross_kv[k_base..k_base + d_head];
+                    let mut dot = 0.0f32;
+                    for d in 0..d_head {
+                        dot += q_vec[d] * k_vec[d];
+                    }
+                    let sc = dot * inv_sqrt_d_head;
+                    scores[k_idx] = sc;
+                    if sc > max_s {
+                        max_s = sc;
+                    }
+                }
+                let mut sum_exp = 0.0f32;
+                for k_idx in 0..hex_count {
+                    let e = (scores[k_idx] - max_s).exp();
+                    scores[k_idx] = e;
+                    sum_exp += e;
+                }
+                let inv_sum = 1.0f32 / sum_exp;
+                let out_head =
+                    &mut s.cross_attn[q_idx * dc + h_off..q_idx * dc + h_off + d_head];
+                for v in out_head.iter_mut() {
+                    *v = 0.0;
+                }
+                for k_idx in 0..hex_count {
+                    let w = scores[k_idx] * inv_sum;
+                    let v_base = k_idx * 2 * dc + dc + h_off;
+                    let v_vec = &s.cross_kv[v_base..v_base + d_head];
+                    for d in 0..d_head {
+                        out_head[d] += w * v_vec[d];
+                    }
+                }
+            }
+        }
+        self.cross_attn
+            .out_proj
+            .forward_rows(&s.cross_attn, &mut s.cross_proj, OBS_CARD_SLOTS);
+        for i in 0..OBS_CARD_SLOTS * dc {
+            s.ent[i] += s.cross_proj[i];
+        }
+        for slot in 0..OBS_CARD_SLOTS {
+            self.cross_attn.ffn_ln.forward_one(
+                &s.ent[slot * dc..(slot + 1) * dc],
+                &mut s.cross_q_in[slot * dc..(slot + 1) * dc],
+            );
+        }
+        self.cross_attn
+            .ffn1
+            .forward_rows(&s.cross_q_in, &mut s.cross_ffn, OBS_CARD_SLOTS);
+        for v in &mut s.cross_ffn {
+            *v = silu(*v);
+        }
+        self.cross_attn
+            .ffn2
+            .forward_rows(&s.cross_ffn, &mut s.cross_proj, OBS_CARD_SLOTS);
+        for i in 0..OBS_CARD_SLOTS * dc {
+            s.ent[i] += s.cross_proj[i];
+        }
+
+        // 5. Entity Self-Attention over 22 tokens (masking absent cards & opponents)
+        let mut present = [true; ENTITY_TOKENS];
+        for slot in 0..OBS_CARD_SLOTS {
+            present[slot] = obs.card_ids[slot] != 0;
+        }
+        for k in 0..OBS_OPP_COUNT {
+            present[OBS_CARD_SLOTS + OBS_HOLE_COUNT + k] = (k + 1) < (obs.active_seats as usize);
+        }
+
+        for layer in &self.self_attn {
+            for t in 0..ENTITY_TOKENS {
+                layer.ln1.forward_one(
+                    &s.ent[t * dc..(t + 1) * dc],
+                    &mut s.ent_norm[t * dc..(t + 1) * dc],
+                );
+            }
+            layer
+                .qkv_proj
+                .forward_rows(&s.ent_norm, &mut s.ent_qkv, ENTITY_TOKENS);
+
+            for q_idx in 0..ENTITY_TOKENS {
+                for head in 0..n_heads {
+                    let h_off = head * d_head;
+                    let q_base = q_idx * 3 * dc + h_off;
+                    let q_vec = &s.ent_qkv[q_base..q_base + d_head];
+                    let mut scores = [MASKED_LOGIT; ENTITY_TOKENS];
+                    let mut max_s = f32::NEG_INFINITY;
+                    for k_idx in 0..ENTITY_TOKENS {
+                        if !present[k_idx] {
+                            continue;
+                        }
+                        let k_base = k_idx * 3 * dc + dc + h_off;
+                        let k_vec = &s.ent_qkv[k_base..k_base + d_head];
+                        let mut dot = 0.0f32;
+                        for d in 0..d_head {
+                            dot += q_vec[d] * k_vec[d];
+                        }
+                        let sc = dot * inv_sqrt_d_head;
+                        scores[k_idx] = sc;
+                        if sc > max_s {
+                            max_s = sc;
+                        }
+                    }
+                    let mut sum_exp = 0.0f32;
+                    for k_idx in 0..ENTITY_TOKENS {
+                        if present[k_idx] {
+                            let e = (scores[k_idx] - max_s).exp();
+                            scores[k_idx] = e;
+                            sum_exp += e;
+                        } else {
+                            scores[k_idx] = 0.0;
+                        }
+                    }
+                    let inv_sum = 1.0f32 / sum_exp;
+                    let out_head =
+                        &mut s.ent_attn[q_idx * dc + h_off..q_idx * dc + h_off + d_head];
+                    for v in out_head.iter_mut() {
+                        *v = 0.0;
+                    }
+                    for k_idx in 0..ENTITY_TOKENS {
+                        if !present[k_idx] {
+                            continue;
+                        }
+                        let w = scores[k_idx] * inv_sum;
+                        let v_base = k_idx * 3 * dc + 2 * dc + h_off;
+                        let v_vec = &s.ent_qkv[v_base..v_base + d_head];
+                        for d in 0..d_head {
+                            out_head[d] += w * v_vec[d];
+                        }
+                    }
+                }
+            }
+
+            layer
+                .out_proj
+                .forward_rows(&s.ent_attn, &mut s.ent_proj, ENTITY_TOKENS);
+            for i in 0..ENTITY_TOKENS * dc {
+                s.ent[i] += s.ent_proj[i];
+            }
+            for t in 0..ENTITY_TOKENS {
+                layer.ln2.forward_one(
+                    &s.ent[t * dc..(t + 1) * dc],
+                    &mut s.ent_norm[t * dc..(t + 1) * dc],
+                );
+            }
+            layer
+                .ffn1
+                .forward_rows(&s.ent_norm, &mut s.ent_ffn, ENTITY_TOKENS);
+            for v in &mut s.ent_ffn {
+                *v = silu(*v);
+            }
+            layer
+                .ffn2
+                .forward_rows(&s.ent_ffn, &mut s.ent_proj, ENTITY_TOKENS);
+            for i in 0..ENTITY_TOKENS * dc {
+                s.ent[i] += s.ent_proj[i];
+            }
+        }
+
+        // 6. Global Trunk
+        let mut off = 0usize;
+        s.trunk_in[off..off + 2 * dh].copy_from_slice(&s.hex_pool);
+        off += 2 * dh;
+
+        // mean_present(active_cards_0..4)
+        mean_present_range(&s.ent, dc, 0, 4, &present, &mut s.trunk_in[off..off + dc]);
+        off += dc;
+        // mean_present(river_4..12)
+        mean_present_range(&s.ent, dc, 4, 12, &present, &mut s.trunk_in[off..off + dc]);
+        off += dc;
+        // mean_present(holes_0..5) using holes[g][6] > 0.5
+        {
+            let dst = &mut s.trunk_in[off..off + dc];
+            for v in dst.iter_mut() {
+                *v = 0.0;
+            }
+            let mut cnt = 0u32;
+            for g in 0..OBS_HOLE_COUNT {
+                if obs.holes[g][6] > 0.5 {
+                    let src = &s.ent[(OBS_CARD_SLOTS + g) * dc..(OBS_CARD_SLOTS + g + 1) * dc];
+                    for c in 0..dc {
+                        dst[c] += src[c];
+                    }
+                    cnt += 1;
+                }
+            }
+            if cnt > 0 {
+                let inv = 1.0f32 / (cnt as f32);
+                for v in dst.iter_mut() {
+                    *v *= inv;
+                }
+            }
+        }
+        off += dc;
+        // mean_present(opps_0..3)
+        mean_present_range(
+            &s.ent,
+            dc,
+            OBS_CARD_SLOTS + OBS_HOLE_COUNT,
+            ENTITY_TOKENS,
+            &present,
+            &mut s.trunk_in[off..off + dc],
+        );
+        off += dc;
+        s.trunk_in[off..off + OBS_GLOBAL_DIM].copy_from_slice(&obs.global_feats);
+
+        self.trunk_in.forward_one(&s.trunk_in, &mut s.trunk_g);
+        self.trunk_in_ln.forward_inplace(&mut s.trunk_g);
+        for c in 0..dt {
+            s.trunk_g[c] = silu((1.0 + s.film_trunk[c]) * s.trunk_g[c] + s.film_trunk[dt + c]);
+        }
+
+        for blk in &self.trunk_blocks {
+            blk.ln.forward_one(&s.trunk_g, &mut s.trunk_norm);
+            blk.fc1.forward_one(&s.trunk_norm, &mut s.trunk_h1);
+            for v in &mut s.trunk_h1 {
+                *v = silu(*v);
+            }
+            blk.fc2.forward_one(&s.trunk_h1, &mut s.trunk_h2);
+            for c in 0..dt {
+                s.trunk_g[c] += s.trunk_h2[c];
+            }
+        }
+        self.trunk_final_ln.forward_inplace(&mut s.trunk_g);
+        let g_emb = &s.trunk_g;
+
+        // 7. Spatial-Factored 283-Action Policy Head
+        // ChooseSpirit (0..2): card_tok[12..14]
+        for i in 0..2usize {
+            let tok = &s.ent[(12 + i) * dc..(13 + i) * dc];
+            out.policy_logits[i] = self.pol_choose_spirit.forward_scalar_concat(tok, g_emb);
+        }
+        // PickGroup (2..7): hole_tok[0..5]
+        for g in 0..5usize {
+            let tok = &s.ent[(OBS_CARD_SLOTS + g) * dc..(OBS_CARD_SLOTS + g + 1) * dc];
+            out.policy_logits[2 + g] = self.pol_pick_group.forward_scalar_concat(tok, g_emb);
+        }
+        // DraftRiver (7..12): card_tok[4..9]
+        for r in 0..5usize {
+            let tok = &s.ent[(4 + r) * dc..(5 + r) * dc];
+            out.policy_logits[7 + r] = self.pol_draft_river.forward_scalar_concat(tok, g_emb);
+        }
+        // DraftSanctuary (12..15): card_tok[9..12]
+        for i in 0..3usize {
+            let tok = &s.ent[(9 + i) * dc..(10 + i) * dc];
+            out.policy_logits[12 + i] = self.pol_draft_sanctuary.forward_scalar_concat(tok, g_emb);
+        }
+        // PlaceToken (15..171, 6 x 26)
+        self.pol_place_hex
+            .forward_rows(&s.hex, &mut s.place_hex, OBS_HEX_COUNT);
+        self.pol_place_glob.forward_one(g_emb, &mut s.place_glob);
+        for h in 0..OBS_HEX_COUNT {
+            let row = &mut s.place_hex[h * dh..(h + 1) * dh];
+            for c in 0..dh {
+                row[c] = silu(row[c] + s.place_glob[c]);
+            }
+        }
+        self.pol_place_out
+            .forward_rows(&s.place_hex, &mut s.place_out, OBS_HEX_COUNT);
+        for h in 0..OBS_HEX_COUNT {
+            for col in 0..6usize {
+                out.policy_logits[15 + col * MAX_HEXES + h] = s.place_out[h * 6 + col];
+            }
+        }
+        // SettleCube (171..275, 4 x 26)
+        self.pol_settle_q
+            .forward_rows(&s.ent[..4 * dc], &mut s.settle_q, 4);
+        self.pol_settle_k
+            .forward_rows(&s.hex, &mut s.settle_k, OBS_HEX_COUNT);
+        let inv_sqrt_dv = 1.0f32 / (dv as f32).sqrt();
+        for slot in 0..4usize {
+            let q = &s.settle_q[slot * dv..(slot + 1) * dv];
+            for h in 0..OBS_HEX_COUNT {
+                let k = &s.settle_k[h * dv..(h + 1) * dv];
+                let mut dot = 0.0f32;
+                for d in 0..dv {
+                    dot += q[d] * k[d];
+                }
+                out.policy_logits[171 + slot * MAX_HEXES + h] =
+                    dot * inv_sqrt_dv + self.pol_settle_bias;
+            }
+        }
+        // StoreSanctuaryCube (275..279): card_tok[0..4]
+        for slot in 0..4usize {
+            let tok = &s.ent[slot * dc..(slot + 1) * dc];
+            out.policy_logits[275 + slot] = self.pol_store_sanc.forward_scalar_concat(tok, g_emb);
+        }
+        // EndTurn (279)
+        out.policy_logits[279] = self.pol_end_turn.forward_scalar(g_emb);
+        // SoloDiscardRiver (280..283): card_tok[4..7]
+        for r in 0..3usize {
+            let tok = &s.ent[(4 + r) * dc..(5 + r) * dc];
+            out.policy_logits[280 + r] = self.pol_solo_discard.forward_scalar_concat(tok, g_emb);
+        }
+
+        if mask_illegal {
+            for a in 0..NUM_ACTIONS {
+                if obs.action_mask[a] == 0 {
+                    out.policy_logits[a] = MASKED_LOGIT;
+                }
+            }
+        }
+
+        // 8. Dual Decision / Afterstate Value & Score-PMF Heads (4 seats)
+        self.val_hero_proj
+            .forward_one(g_emb, &mut s.seat_tok[..dc]);
+        s.seat_tok[dc..MAX_PLAYERS * dc]
+            .copy_from_slice(&s.ent[opp_off..opp_off + OBS_OPP_COUNT * dc]);
+
+        eval_value_head(
+            &self.v_dec,
+            &s.seat_tok,
+            g_emb,
+            dv,
+            &mut s.val_seat,
+            &mut s.val_glob,
+            &mut out.v_dec_win,
+            &mut out.pmf_dec,
+        );
+        eval_value_head(
+            &self.v_after,
+            &s.seat_tok,
+            g_emb,
+            dv,
+            &mut s.val_seat,
+            &mut s.val_glob,
+            &mut out.v_after_win,
+            &mut out.pmf_after,
+        );
+    }
+}
+
+#[inline]
+fn mean_present_range(
+    ent: &[f32],
+    dc: usize,
+    start: usize,
+    end: usize,
+    present: &[bool; ENTITY_TOKENS],
+    dst: &mut [f32],
+) {
+    for v in dst.iter_mut() {
+        *v = 0.0;
+    }
+    let mut cnt = 0u32;
+    for t in start..end {
+        if present[t] {
+            let src = &ent[t * dc..(t + 1) * dc];
+            for c in 0..dc {
+                dst[c] += src[c];
+            }
+            cnt += 1;
+        }
+    }
+    if cnt > 0 {
+        let inv = 1.0f32 / (cnt as f32);
+        for v in dst.iter_mut() {
+            *v *= inv;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn eval_value_head(
+    head: &ValueHead,
+    seat_tok: &[f32],
+    g_emb: &[f32],
+    dv: usize,
+    val_seat: &mut [f32],
+    val_glob: &mut [f32],
+    out_win: &mut [f32; MAX_PLAYERS],
+    out_pmf: &mut [[f32; SCORE_PMF_BINS]; MAX_PLAYERS],
+) {
+    head.seat_proj.forward_rows(seat_tok, val_seat, MAX_PLAYERS);
+    head.glob_proj.forward_one(g_emb, val_glob);
+    for p in 0..MAX_PLAYERS {
+        let row = &mut val_seat[p * dv..(p + 1) * dv];
+        for c in 0..dv {
+            row[c] = silu(row[c] + val_glob[c]);
+        }
+        out_win[p] = head.win_out.forward_scalar(row);
+        head.pmf_out.forward_one(row, &mut out_pmf[p]);
+    }
+}

@@ -5,6 +5,7 @@ pub mod board;
 mod card_tables;
 pub mod cards;
 pub mod geometry;
+pub mod nn;
 pub mod obs;
 pub mod scoring;
 pub mod state;
@@ -34,6 +35,11 @@ pub use geometry::{
     NO_HEX, NUM_SIDES, SIDE_A_ACTIVE_MASK, SIDE_A_HEX_COUNT, SIDE_B_ACTIVE_MASK, SIDE_B_HEX_COUNT,
     SIDE_C_ACTIVE_MASK, SIDE_C_HEX_COUNT, SIDE_D_ACTIVE_MASK, SIDE_D_HEX_COUNT,
     SIDE_D_NON_ARID_MASK,
+};
+pub use nn::{
+    crc32_ieee, f16_bits_to_f32, f32_to_f16_bits, HarmoniesNet, Hrm1Config, NnOutput, NnScratch,
+    HRM1_HEADER_BYTES, HRM1_MAGIC, HRM1_QUANT_F16, HRM1_VERSION, SCORE_PMF_BINS, SCORE_PMF_MIN,
+    SCORE_PMF_STEP,
 };
 pub use obs::{
     encode_obs_v1, encode_obs_v1_into, static_card_props_v1, ObsV1, OBS_CARD_DIM, OBS_CARD_SLOTS,

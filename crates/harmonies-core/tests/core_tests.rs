@@ -1022,3 +1022,59 @@ fn obs_v1_static_card_props_and_channel_invariants() {
         }
     }
 }
+
+#[test]
+fn hrm1_codec_crc32_and_forward_all_presets() {
+    use harmonies_core::{
+        crc32_ieee, encode_obs_v1, f16_bits_to_f32, f32_to_f16_bits, HarmoniesNet, Hrm1Config,
+        HRM1_HEADER_BYTES, NUM_ACTIONS,
+    };
+
+    // Standard CRC-32 check vector ("123456789" -> 0xCBF43926).
+    assert_eq!(crc32_ieee(b"123456789"), 0xCBF4_3926);
+
+    // f16 roundtrip on key values including subnormals and negatives.
+    for &v in &[0.0f32, -0.0, 1.0, -1.0, 0.5, 1.5, 65504.0, -0.000061035156] {
+        let rt = f16_bits_to_f32(f32_to_f16_bits(v));
+        assert!((rt - v).abs() <= 1e-3, "f16 roundtrip failed for {v}: got {rt}");
+    }
+
+    let mut rng = Rng::new(0xABCD_EF01);
+    let st = GameState::new_game(GameConfig::crescendo(3, BoardSide::SideD, true), &mut rng);
+    let obs = encode_obs_v1(&st, true, false);
+
+    for cfg in [Hrm1Config::base(), Hrm1Config::medium(), Hrm1Config::large()] {
+        let expected_params = cfg.expected_param_count().unwrap();
+        let net = HarmoniesNet::init_random(cfg, 12345);
+        let blob = net.to_hrm1_bytes();
+        assert_eq!(blob.len(), HRM1_HEADER_BYTES + expected_params * 2);
+
+        // Corrupt 1 payload byte -> CRC-32 must reject.
+        let mut bad = blob.clone();
+        bad[HRM1_HEADER_BYTES + 7] ^= 0x01;
+        assert!(HarmoniesNet::from_hrm1_bytes(&bad).is_err());
+
+        // Reload and verify deterministic finite outputs & legal-masking.
+        let loaded = HarmoniesNet::from_hrm1_bytes(&blob).unwrap();
+        let mut scratch = loaded.make_scratch();
+        let out_masked = loaded.forward(&obs, true, &mut scratch);
+        let out_unmasked = loaded.forward(&obs, false, &mut scratch);
+
+        for a in 0..NUM_ACTIONS {
+            assert!(out_unmasked.policy_logits[a].is_finite());
+            if obs.action_mask[a] == 0 {
+                assert_eq!(out_masked.policy_logits[a], -1.0e9);
+            } else {
+                assert_eq!(out_masked.policy_logits[a], out_unmasked.policy_logits[a]);
+            }
+        }
+        for p in 0..4 {
+            assert!(out_masked.v_dec_win[p].is_finite());
+            assert!(out_masked.v_after_win[p].is_finite());
+            for b in 0..40 {
+                assert!(out_masked.pmf_dec[p][b].is_finite());
+                assert!(out_masked.pmf_after[p][b].is_finite());
+            }
+        }
+    }
+}
