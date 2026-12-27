@@ -151,3 +151,46 @@ def test_illegal_action_raises_value_error() -> None:
 
     with pytest.raises(ValueError):
         env.step_into(bad_actions, **obs, **step)
+
+
+def test_episode_ids_env_num_players_and_greedy_actions() -> None:
+    n = 16
+    env = hp.HarmoniesVecEnv(num_envs=n, seed=42)
+    ep0 = env.episode_ids()
+    np_arr = env.env_num_players()
+    assert ep0.shape == (n,) and ep0.dtype == np.int64
+    assert np.all(ep0 == 0)
+    assert np_arr.shape == (n,) and np_arr.dtype == np.uint8
+    assert np.all((np_arr >= 1) & (np_arr <= 4))
+
+    obs = alloc_obs_buffers(n)
+    step = alloc_step_buffers(n)
+    env.encode_into(**obs)
+    idxs = np.arange(n, dtype=np.int64)
+    g_acts = env.select_greedy_actions(idxs)
+    assert g_acts.shape == (n,) and g_acts.dtype == np.uint16
+    for i in range(n):
+        assert obs["action_mask"][i, int(g_acts[i])] == 1
+
+
+def test_rust_arena_eval_greedy_vs_random() -> None:
+    res = hp.rust_arena_eval(
+        hero_spec="greedy",
+        opp_spec="random",
+        config_name="2p-arena",
+        num_seeds=10,
+        base_seed=42,
+    )
+    assert res["games_played"] == 20
+    assert res["hero_win_rate"] > 0.90
+    assert res["hero_mean_score"] > 65.0
+    assert res["elo_delta"] > 100.0
+    res2 = hp.rust_arena_eval(
+        hero_spec="greedy",
+        opp_spec="random",
+        config_name="2p-arena",
+        num_seeds=10,
+        base_seed=42,
+    )
+    assert res["hero_win_rate"] == res2["hero_win_rate"]
+    assert res["hero_mean_score"] == res2["hero_mean_score"]

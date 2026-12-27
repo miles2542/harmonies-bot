@@ -1,0 +1,1433 @@
+use std::collections::HashMap;
+use std::fs;
+use std::path::Path;
+
+use harmonies_core::{
+    coord_to_idx, encode_obs_v1_into, finalize_arena_result, get_card, run_crn_seed, Action,
+    ActiveCard, BoardSide, Bot, Color, GameConfig, GameState, GreedyTurnBot, HarmoniesNet,
+    Hrm1Config, NnOutput, NnPolicyBot, ObsV1, Phase, RandomBot, Rng, SearchBot, SearchConfig,
+    SearchSession, DRAFT_RIVER_BASE, DRAFT_SANCTUARY_BASE, END_TURN_ACTION, NO_COLOR, NUM_ACTIONS,
+    OBS_CARD_DIM, OBS_CARD_SLOTS, OBS_GLOBAL_DIM, OBS_HEX_COUNT, OBS_HEX_DIM, OBS_HOLE_COUNT,
+    OBS_HOLE_DIM, OBS_OPP_ACTIVE_CARDS, OBS_OPP_COUNT, OBS_OPP_DIM, PICK_GROUP_BASE,
+    PLACE_TOKEN_BASE, SCORE_PMF_BINS, SCORE_PMF_MIN, SCORE_PMF_STEP, SETTLE_CUBE_BASE,
+    STORE_SANCTUARY_CUBE_BASE,
+};
+use numpy::{PyArray1, PyArrayMethods};
+use pyo3::exceptions::PyValueError;
+use pyo3::prelude::*;
+use pyo3::types::PyDict;
+use rayon::prelude::*;
+use serde_json::Value;
+
+fn parse_config_preset(name: &str) -> PyResult<GameConfig> {
+    match name {
+        "2p-arena" => Ok(GameConfig::with_expansions(2, BoardSide::SideB, false, true, false, false)),
+        "2p-base-a" => Ok(GameConfig::with_expansions(2, BoardSide::SideA, false, false, false, false)),
+        "2p-spirit-a" => Ok(GameConfig::with_expansions(2, BoardSide::SideA, true, false, false, false)),
+        "2p-crescendo-c" => Ok(GameConfig::with_expansions(2, BoardSide::SideC, false, true, true, true)),
+        "2p-crescendo-d" => Ok(GameConfig::with_expansions(2, BoardSide::SideD, false, true, true, true)),
+        "3p-crescendo" => Ok(GameConfig::with_expansions(3, BoardSide::SideC, false, true, true, true)),
+        "4p-crescendo" => Ok(GameConfig::with_expansions(4, BoardSide::SideC, false, true, true, true)),
+        "4p-base-a" => Ok(GameConfig::with_expansions(4, BoardSide::SideA, false, false, false, false)),
+        "1p-solo" => Ok(GameConfig::with_expansions(1, BoardSide::SideA, false, false, false, false)),
+        other => Err(PyValueError::new_err(format!("unknown config preset '{other}'"))),
+    }
+}
+
+fn load_net_from_spec(spec: &str, inline_bytes: Option<&[u8]>) -> PyResult<HarmoniesNet> {
+    match spec {
+        "bytes" => {
+            let b = inline_bytes
+                .ok_or_else(|| PyValueError::new_err("spec 'bytes' requires weights bytes argument"))?;
+            HarmoniesNet::from_hrm1_bytes(b)
+                .map_err(|e| PyValueError::new_err(format!("invalid HRM1 weights bytes: {e:?}")))
+        }
+        "random-base" => Ok(HarmoniesNet::init_random(Hrm1Config::base(), 0xCAFE_BABE)),
+        "random-medium" => Ok(HarmoniesNet::init_random(Hrm1Config::medium(), 0xCAFE_BABE)),
+        "random-large" => Ok(HarmoniesNet::init_random(Hrm1Config::large(), 0xCAFE_BABE)),
+        path => {
+            let bytes = fs::read(path)
+                .map_err(|e| PyValueError::new_err(format!("failed to read '{path}': {e}")))?;
+            HarmoniesNet::from_hrm1_bytes(&bytes)
+                .map_err(|e| PyValueError::new_err(format!("invalid HRM1 weights '{path}': {e:?}")))
+        }
+    }
+}
+
+enum ArenaBotKind {
+    Random,
+    Greedy,
+    Nn(HarmoniesNet),
+    Search(HarmoniesNet, SearchConfig),
+}
+
+fn parse_bot_spec(spec: &str, inline_bytes: Option<&[u8]>) -> PyResult<ArenaBotKind> {
+    if spec == "random" {
+        return Ok(ArenaBotKind::Random);
+    }
+    if spec == "greedy" {
+        return Ok(ArenaBotKind::Greedy);
+    }
+    if let Some(rest) = spec.strip_prefix("nn:") {
+        return Ok(ArenaBotKind::Nn(load_net_from_spec(rest, inline_bytes)?));
+    }
+    if let Some(rest) = spec.strip_prefix("search:") {
+        let mut cfg = SearchConfig::default();
+        let mut path_parts: Vec<&str> = Vec::new();
+        for part in rest.split(':') {
+            if let Some(v) = part.strip_prefix("sims=") {
+                cfg.sims = v
+                    .parse::<u32>()
+                    .map_err(|_| PyValueError::new_err(format!("invalid sims='{v}'")))?;
+            } else if let Some(v) = part.strip_prefix("worlds=") {
+                cfg.num_worlds = v
+                    .parse::<u32>()
+                    .map_err(|_| PyValueError::new_err(format!("invalid worlds='{v}'")))?;
+            } else if let Some(v) = part.strip_prefix("c_puct=") {
+                cfg.c_puct = v
+                    .parse::<f32>()
+                    .map_err(|_| PyValueError::new_err(format!("invalid c_puct='{v}'")))?;
+            } else {
+                path_parts.push(part);
+            }
+        }
+        let model_spec = path_parts.join(":");
+        return Ok(ArenaBotKind::Search(
+            load_net_from_spec(&model_spec, inline_bytes)?,
+            cfg,
+        ));
+    }
+    Err(PyValueError::new_err(format!(
+        "unknown bot spec '{spec}' (expected random | greedy | nn:<path|bytes> | search:<path|bytes>[:sims=N][:worlds=W])"
+    )))
+}
+
+struct DynBot<'a> {
+    inner: Box<dyn Bot + 'a>,
+}
+
+impl<'a> Bot for DynBot<'a> {
+    fn select_action(&mut self, state: &GameState, rng: &mut Rng) -> u16 {
+        self.inner.select_action(state, rng)
+    }
+}
+
+fn make_bot<'a>(kind: &'a ArenaBotKind) -> DynBot<'a> {
+    match kind {
+        ArenaBotKind::Random => DynBot {
+            inner: Box::new(RandomBot),
+        },
+        ArenaBotKind::Greedy => DynBot {
+            inner: Box::new(GreedyTurnBot),
+        },
+        ArenaBotKind::Nn(net) => DynBot {
+            inner: Box::new(NnPolicyBot::new(net, 0.0)),
+        },
+        ArenaBotKind::Search(net, cfg) => DynBot {
+            inner: Box::new(SearchBot::new(net, *cfg)),
+        },
+    }
+}
+
+/// Runs `num_seeds` CRN seat-rotated games in parallel across Rayon threads (releasing the GIL).
+#[pyfunction]
+#[pyo3(signature = (
+    hero_spec,
+    opp_spec,
+    config_name = "2p-arena",
+    num_seeds = 20,
+    base_seed = 42,
+    hero_weights_bytes = None,
+    opp_weights_bytes = None
+))]
+pub fn rust_arena_eval<'py>(
+    py: Python<'py>,
+    hero_spec: &str,
+    opp_spec: &str,
+    config_name: &str,
+    num_seeds: u32,
+    base_seed: u64,
+    hero_weights_bytes: Option<&[u8]>,
+    opp_weights_bytes: Option<&[u8]>,
+) -> PyResult<Py<PyDict>> {
+    let game_config = parse_config_preset(config_name)?;
+    let hero_kind = parse_bot_spec(hero_spec, hero_weights_bytes)?;
+    let opp_kind = parse_bot_spec(opp_spec, opp_weights_bytes)?;
+
+    let res = py.allow_threads(move || {
+        let partials: Vec<(u32, f64, f64, f64, u64)> = (0..num_seeds)
+            .into_par_iter()
+            .map(|s| {
+                let mut hb = make_bot(&hero_kind);
+                let mut ob = make_bot(&opp_kind);
+                run_crn_seed(game_config, s, base_seed, &mut hb, &mut ob)
+            })
+            .collect();
+        let mut games = 0u32;
+        let mut wins = 0.0f64;
+        let mut h_sum = 0.0f64;
+        let mut o_sum = 0.0f64;
+        let mut t_sum = 0u64;
+        for (g, w, hs, os, ts) in partials {
+            games += g;
+            wins += w;
+            h_sum += hs;
+            o_sum += os;
+            t_sum += ts;
+        }
+        finalize_arena_result(game_config.num_players, games, wins, h_sum, o_sum, t_sum)
+    });
+
+    let d = PyDict::new(py);
+    d.set_item("games_played", res.games_played)?;
+    d.set_item("hero_wins", res.hero_wins)?;
+    d.set_item("hero_win_rate", res.hero_win_rate)?;
+    d.set_item("elo_delta", res.elo_delta)?;
+    d.set_item("elo_ci95_low", res.elo_ci95_low)?;
+    d.set_item("elo_ci95_high", res.elo_ci95_high)?;
+    d.set_item("hero_mean_score", res.hero_mean_score)?;
+    d.set_item("opp_mean_score", res.opp_mean_score)?;
+    d.set_item("mean_score_margin", res.mean_score_margin)?;
+    d.set_item("mean_turns", res.mean_turns)?;
+    Ok(d.unbind())
+}
+
+/// Runs `SearchSession` on a deterministic mid-game position seeded from `seed` and `rollout_steps`.
+#[pyfunction]
+#[pyo3(signature = (
+    weights_bytes,
+    config_name = "2p-arena",
+    seed = 42,
+    rollout_steps = 16,
+    sims = 64,
+    num_worlds = 1,
+    c_puct = 1.5,
+    c_scale = 50.0,
+    add_gumbel_noise = false
+))]
+#[allow(clippy::too_many_arguments)]
+pub fn rust_search_advise_from_seed<'py>(
+    py: Python<'py>,
+    weights_bytes: &[u8],
+    config_name: &str,
+    seed: u64,
+    rollout_steps: u32,
+    sims: u32,
+    num_worlds: u32,
+    c_puct: f32,
+    c_scale: f32,
+    add_gumbel_noise: bool,
+) -> PyResult<Py<PyDict>> {
+    let game_config = parse_config_preset(config_name)?;
+    let net = HarmoniesNet::from_hrm1_bytes(weights_bytes)
+        .map_err(|e| PyValueError::new_err(format!("invalid HRM1 weights: {e:?}")))?;
+
+    let scfg = SearchConfig {
+        sims,
+        num_worlds,
+        c_puct,
+        c_scale,
+        add_gumbel_noise,
+        ..SearchConfig::default()
+    };
+
+    let (advice, mask_vec) = py.allow_threads(move || {
+        let mut rng = Rng::new(seed);
+        let mut st = GameState::new_game(game_config, &mut rng);
+        let mut greedy = GreedyTurnBot;
+        for _ in 0..rollout_steps {
+            if st.phase == Phase::GameOver {
+                break;
+            }
+            if st.phase == Phase::AwaitingRefill {
+                st.apply_refill(&mut rng);
+                continue;
+            }
+            let a = greedy.select_action(&st, &mut rng);
+            st.apply_action(a);
+        }
+        while st.phase == Phase::AwaitingRefill {
+            st.apply_refill(&mut rng);
+        }
+        let legal = if scfg.use_canonical_mask {
+            st.canonical_actions()
+        } else {
+            st.legal_actions()
+        };
+        let mut mask = vec![0u8; NUM_ACTIONS];
+        for a in 0..NUM_ACTIONS {
+            if legal.contains(a as u16) {
+                mask[a] = 1;
+            }
+        }
+        let mut sess = SearchSession::new(st, &net, scfg, seed ^ 0xA5A5_5A5A);
+        let adv = sess.finish(&net);
+        (adv, mask)
+    });
+
+    let d = PyDict::new(py);
+    d.set_item("best_action", advice.best_action)?;
+    d.set_item("root_v", advice.root_v.to_vec())?;
+    d.set_item(
+        "completed_q_policy",
+        PyArray1::from_vec(py, advice.completed_q_policy.to_vec()),
+    )?;
+    d.set_item("action_mask", PyArray1::from_vec(py, mask_vec))?;
+    d.set_item("sims_done", advice.sims_done)?;
+    d.set_item("nn_evals", advice.nn_evals)?;
+    Ok(d.unbind())
+}
+
+// ============================================================================
+// BGA Replay Parser & Evaluator (shared logic matching harmonies-cli)
+// ============================================================================
+
+#[derive(Clone)]
+struct CardInst {
+    type_arg: u8,
+    is_spirit: bool,
+    is_sanctuary: bool,
+}
+
+struct ParsedReplay {
+    num_players: usize,
+    decisions: Vec<(GameState, u16)>,
+    afterstates: Vec<GameState>,
+    final_scores: [f32; 4],
+    final_win_targets: [f32; 4],
+    unmapped: usize,
+}
+
+fn val_to_u64(v: &Value) -> Option<u64> {
+    if let Some(n) = v.as_u64() {
+        Some(n)
+    } else if let Some(s) = v.as_str() {
+        s.parse::<u64>().ok()
+    } else {
+        None
+    }
+}
+
+fn val_to_bool(v: &Value) -> bool {
+    match v {
+        Value::Bool(b) => *b,
+        Value::Number(n) => n.as_i64().unwrap_or(0) != 0,
+        Value::String(s) => s == "1" || s.eq_ignore_ascii_case("true"),
+        _ => false,
+    }
+}
+
+fn val_to_string(v: &Value) -> Option<String> {
+    if let Some(s) = v.as_str() {
+        Some(s.to_string())
+    } else if let Some(n) = v.as_u64() {
+        Some(n.to_string())
+    } else {
+        v.as_i64().map(|n| n.to_string())
+    }
+}
+
+fn parse_cell_id(s: &str) -> Option<(String, u8, u8)> {
+    let rest = s.strip_prefix("cell_")?;
+    let mut parts = rest.split('_');
+    let pid = parts.next()?.to_string();
+    let col: u8 = parts.next()?.parse().ok()?;
+    let row: u8 = parts.next()?.parse().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((pid, col, row))
+}
+
+fn register_card_inst(c: &Value, map: &mut HashMap<u64, CardInst>) {
+    let Some(obj) = c.as_object() else { return };
+    let Some(id) = obj.get("id").and_then(val_to_u64) else {
+        return;
+    };
+    let Some(ta) = obj.get("type_arg").and_then(val_to_u64) else {
+        return;
+    };
+    if ta == 0 || ta > 72 {
+        return;
+    }
+    let ta_u8 = ta as u8;
+    let def = get_card(ta_u8);
+    map.insert(
+        id,
+        CardInst {
+            type_arg: ta_u8,
+            is_spirit: obj.get("isSpirit").map(val_to_bool).unwrap_or(def.is_spirit),
+            is_sanctuary: obj
+                .get("isSanctuary")
+                .map(val_to_bool)
+                .unwrap_or(def.is_sanctuary),
+        },
+    );
+}
+
+fn populate_holes(v: &Value, st: &mut GameState, dec_bag: bool) {
+    let Some(map) = v.as_object() else { return };
+    for (k, arr_val) in map {
+        let Ok(hole_1) = k.parse::<usize>() else {
+            continue;
+        };
+        if hole_1 == 0 || hole_1 > 5 {
+            continue;
+        }
+        let Some(arr) = arr_val.as_array() else {
+            continue;
+        };
+        let mut slot_cols = [NO_COLOR; 3];
+        for (i, tok) in arr.iter().take(3).enumerate() {
+            if let Some(ta) = tok.get("type_arg").and_then(val_to_u64) {
+                if let Some(c) = Color::from_bga_type_arg(ta as u8) {
+                    slot_cols[i] = c as u8;
+                    if dec_bag {
+                        st.bag[c as usize] = st.bag[c as usize].saturating_sub(1);
+                    }
+                }
+            }
+        }
+        st.central_holes[hole_1 - 1] = slot_cols;
+    }
+}
+
+fn parse_replay_file(path: &Path) -> Result<ParsedReplay, String> {
+    let raw = fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    let root: Value =
+        serde_json::from_str(&raw).map_err(|e| format!("json {}: {e}", path.display()))?;
+    let meta = root.get("meta").unwrap_or(&Value::Null);
+    let gd = root.get("gamedatas").unwrap_or(&Value::Null);
+    let logs = root
+        .get("g_gamelogs")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| format!("missing g_gamelogs in {}", path.display()))?;
+
+    let side_raw = meta
+        .get("boardSide")
+        .and_then(|v| v.as_str())
+        .or_else(|| {
+            gd.get("tableOptionsData")
+                .and_then(|o| o.get("boardSide"))
+                .and_then(|v| v.as_str())
+        })
+        .unwrap_or("A");
+    let side = match side_raw.chars().last().unwrap_or('A').to_ascii_uppercase() {
+        'A' => BoardSide::SideA,
+        'B' => BoardSide::SideB,
+        'C' => BoardSide::SideC,
+        'D' => BoardSide::SideD,
+        _ => return Err(format!("unknown boardSide '{side_raw}'")),
+    };
+
+    let players_obj = gd
+        .get("players")
+        .and_then(|v| v.as_object())
+        .ok_or_else(|| "missing gamedatas.players".to_string())?;
+    let mut player_ids: Vec<String> = players_obj.keys().cloned().collect();
+    player_ids.sort();
+    let mut pid_to_idx: HashMap<String, usize> = HashMap::new();
+    for (i, pid) in player_ids.iter().enumerate() {
+        pid_to_idx.insert(pid.clone(), i);
+    }
+    let pc = player_ids.len() as u8;
+    if pc == 0 || pc > 4 {
+        return Err(format!("invalid player count {pc}"));
+    }
+
+    let opts = gd.get("tableOptionsData").unwrap_or(&Value::Null);
+    let sp = meta.get("spirit").map(val_to_bool).unwrap_or(false)
+        || opts.get("isSpiritCardsOn").map(val_to_bool).unwrap_or(false);
+    let pu = meta.get("pulse").map(val_to_bool).unwrap_or(false)
+        || opts
+            .get("expansion")
+            .and_then(val_to_u64)
+            .map(|e| e == 1)
+            .unwrap_or(false);
+    let wh = meta.get("whispers").map(val_to_bool).unwrap_or(false)
+        || opts.get("isWhispersOn").map(val_to_bool).unwrap_or(false);
+    let sa = meta.get("sanctuaries").map(val_to_bool).unwrap_or(false)
+        || opts
+            .get("isSanctuariesOn")
+            .map(val_to_bool)
+            .unwrap_or(false);
+
+    let cfg = GameConfig::with_expansions(pc, side, sp, pu, wh, sa);
+    let mut st = GameState::new_empty(cfg);
+    st.phase = Phase::TurnPlay;
+    st.round = 1;
+
+    let mut has_setup_holes = false;
+    let mut has_setup_river = false;
+    let mut has_setup_sriver = false;
+    let mut has_setup_spirits = false;
+    if let Some(first_data) = logs.first().and_then(|e| e.get("data")).and_then(|v| v.as_array()) {
+        for item in first_data {
+            if item.get("type").and_then(|v| v.as_str()) == Some("materialMove") {
+                let a = item.get("args").unwrap_or(&Value::Null);
+                let mt = a.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                let mf = a.get("from").and_then(|v| v.as_str()).unwrap_or("");
+                let mto = a.get("to").and_then(|v| v.as_str()).unwrap_or("");
+                if mt == "TOKEN" && mf == "DECK" && mto == "HOLE" {
+                    has_setup_holes = true;
+                } else if mt == "CARD" && mf == "DECK" && mto == "RIVER" {
+                    has_setup_river = true;
+                } else if mt == "CARD" && mf == "DECK" && mto == "SANCTUARY_RIVER" {
+                    has_setup_sriver = true;
+                } else if mt == "CARD" && mf == "DECK" && mto == "SPIRITS" {
+                    has_setup_spirits = true;
+                }
+            }
+        }
+    }
+
+    if !has_setup_holes {
+        if let Some(tocb) = gd.get("tokensOnCentralBoard") {
+            populate_holes(tocb, &mut st, true);
+        }
+    }
+    let mut card_instances: HashMap<u64, CardInst> = HashMap::new();
+    if let Some(river) = gd.get("river").and_then(|v| v.as_array()) {
+        for (i, c) in river.iter().enumerate() {
+            register_card_inst(c, &mut card_instances);
+            if !has_setup_river && i < 5 {
+                if let Some(ta) = c.get("type_arg").and_then(val_to_u64) {
+                    st.river[i] = ta as u8;
+                }
+            }
+        }
+    }
+    if let Some(sriver) = gd.get("sanctuaryRiver").and_then(|v| v.as_array()) {
+        for (i, c) in sriver.iter().enumerate() {
+            register_card_inst(c, &mut card_instances);
+            if !has_setup_sriver && i < 3 {
+                if let Some(ta) = c.get("type_arg").and_then(val_to_u64) {
+                    st.sanctuary_river[i] = ta as u8;
+                }
+            }
+        }
+    }
+    if let Some(spirits) = gd.get("spiritsCards").and_then(|v| v.as_array()) {
+        let mut spirit_opts: [Vec<u8>; 4] = Default::default();
+        for c in spirits {
+            register_card_inst(c, &mut card_instances);
+            if !has_setup_spirits {
+                if let (Some(ta), Some(loc_arg)) = (
+                    c.get("type_arg").and_then(val_to_u64),
+                    c.get("location_arg").and_then(val_to_string),
+                ) {
+                    if let Some(&p_idx) = pid_to_idx.get(&loc_arg) {
+                        if spirit_opts[p_idx].len() < 2 {
+                            spirit_opts[p_idx].push(ta as u8);
+                        }
+                    }
+                }
+            }
+        }
+        if !has_setup_spirits {
+            for p_idx in 0..(pc as usize) {
+                if spirit_opts[p_idx].len() == 2 {
+                    st.players[p_idx].spirit_options = [spirit_opts[p_idx][0], spirit_opts[p_idx][1]];
+                }
+            }
+        }
+    }
+
+    let mut slot_inst_ids = [[0u64; 4]; 4];
+    let mut cur_turn_pid: Option<String> = None;
+    let mut turns_completed = 0u32;
+    let mut decisions = Vec::new();
+    let mut afterstates = Vec::new();
+    let mut unmapped = 0usize;
+
+    fn push_dec(decisions: &mut Vec<(GameState, u16)>, unmapped: &mut usize, s: &GameState, a: Action) {
+        let code = a.encode();
+        if s.legal_actions().contains(code) {
+            decisions.push((*s, code));
+        } else {
+            *unmapped += 1;
+        }
+    }
+
+    for entry in logs {
+        let Some(data_list) = entry.get("data").and_then(|v| v.as_array()) else {
+            continue;
+        };
+        for item in data_list {
+            let Some(obj) = item.as_object() else { continue };
+            let ntype = obj.get("type").and_then(|v| v.as_str()).unwrap_or("");
+            let args = obj.get("args").unwrap_or(&Value::Null);
+            match ntype {
+                "holeEmptied" => {
+                    if let Some(arr) = args.get("tokens").and_then(|v| v.as_array()) {
+                        if let Some(hole_1) = args.get("hole").and_then(val_to_u64) {
+                            if (1..=5).contains(&hole_1) {
+                                let h_idx = (hole_1 - 1) as usize;
+                                if st.central_holes[h_idx][0] == NO_COLOR {
+                                    let mut cols = [NO_COLOR; 3];
+                                    for (i, t) in arr.iter().take(3).enumerate() {
+                                        if let Some(ta) = t.get("type_arg").and_then(val_to_u64) {
+                                            if let Some(c) = Color::from_bga_type_arg(ta as u8) {
+                                                cols[i] = c as u8;
+                                            }
+                                        }
+                                    }
+                                    st.central_holes[h_idx] = cols;
+                                }
+                                st.phase = Phase::TurnPlay;
+                                push_dec(&mut decisions, &mut unmapped, &st, Action::PickGroup(h_idx as u8));
+                                st.central_holes[h_idx] = [NO_COLOR; 3];
+                                st.emptied_hole = h_idx as u8;
+                            } else {
+                                unmapped += 1;
+                            }
+                        }
+                        st.picked_group = true;
+                        st.hand_tokens = [0; 6];
+                        for t in arr {
+                            if let Some(ta) = t.get("type_arg").and_then(val_to_u64) {
+                                if let Some(c) = Color::from_bga_type_arg(ta as u8) {
+                                    st.hand_tokens[c as usize] += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+                "sanctuaryColors" => {
+                    if let Some(pid) = args.get("playerId").and_then(val_to_string) {
+                        if let Some(&p_idx) = pid_to_idx.get(&pid) {
+                            if let Some(cols) = args.get("colors").and_then(|v| v.as_array()) {
+                                for c in cols {
+                                    if let Some(ta) = val_to_u64(c) {
+                                        if let Some(col) = Color::from_bga_type_arg(ta as u8) {
+                                            st.players[p_idx].completed_sanctuary_colors_mask |=
+                                                1u8 << (col as u8);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                "sanctuaryCubeMove" => {
+                    let pid = args.get("player_id").and_then(val_to_string).unwrap_or_default();
+                    let from_inst = args.get("fromArg").and_then(val_to_u64).unwrap_or(0);
+                    if let Some(&p_idx) = pid_to_idx.get(&pid) {
+                        if let Some(slot) = slot_inst_ids[p_idx].iter().position(|&id| id == from_inst)
+                        {
+                            st.active_player = p_idx as u8;
+                            st.phase = Phase::TurnPlay;
+                            push_dec(&mut decisions, &mut unmapped, &st, Action::StoreSanctuaryCube { slot: slot as u8 });
+                            let ac = &mut st.players[p_idx].active_cards[slot];
+                            if ac.remaining_cubes > 0 {
+                                ac.remaining_cubes -= 1;
+                            }
+                            st.players[p_idx].sanctuary_cubes_stored += 1;
+                            if ac.remaining_cubes == 0 {
+                                let def = get_card(ac.card_id);
+                                if !def.is_whisper && !def.is_sanctuary && def.point_len > 0 {
+                                    st.players[p_idx].completed_animal_points +=
+                                        def.point_locations[(def.point_len - 1) as usize] as u16;
+                                    st.players[p_idx].completed_animal_count += 1;
+                                }
+                                *ac = ActiveCard::default();
+                                slot_inst_ids[p_idx][slot] = 0;
+                            }
+                        } else {
+                            unmapped += 1;
+                        }
+                    }
+                }
+                "materialMove" => {
+                    let mtype = args.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                    let mfrom = args.get("from").and_then(|v| v.as_str()).unwrap_or("");
+                    let mto = args.get("to").and_then(|v| v.as_str()).unwrap_or("");
+                    let mats = args
+                        .get("material")
+                        .and_then(|v| v.as_array())
+                        .map(|a| a.as_slice())
+                        .unwrap_or(&[]);
+
+                    if mtype == "TOKEN" && mfrom == "DECK" && mto == "HOLE" {
+                        if let Some(hole_1) = args.get("toArg").and_then(val_to_u64) {
+                            if (1..=5).contains(&hole_1) {
+                                let mut cols = [NO_COLOR; 3];
+                                for (i, tok) in mats.iter().take(3).enumerate() {
+                                    if let Some(ta) = tok.get("type_arg").and_then(val_to_u64) {
+                                        if let Some(c) = Color::from_bga_type_arg(ta as u8) {
+                                            cols[i] = c as u8;
+                                            st.bag[c as usize] =
+                                                st.bag[c as usize].saturating_sub(1);
+                                        }
+                                    }
+                                }
+                                st.central_holes[(hole_1 - 1) as usize] = cols;
+                            }
+                        }
+                    } else if mtype == "CARD" && mfrom == "DECK" && mto == "RIVER" {
+                        for c in mats {
+                            register_card_inst(c, &mut card_instances);
+                            if let Some(ta) = c.get("type_arg").and_then(val_to_u64) {
+                                let is_sanc = c.get("isSanctuary").map(val_to_bool).unwrap_or(false)
+                                    || ta >= 63;
+                                if is_sanc {
+                                    if let Some(slot) =
+                                        st.sanctuary_river.iter().position(|&x| x == 0)
+                                    {
+                                        st.sanctuary_river[slot] = ta as u8;
+                                    }
+                                } else if let Some(slot) = st.river.iter().position(|&x| x == 0) {
+                                    st.river[slot] = ta as u8;
+                                }
+                            }
+                        }
+                    } else if mtype == "CARD" && mfrom == "DECK" && mto == "SANCTUARY_RIVER" {
+                        for c in mats {
+                            register_card_inst(c, &mut card_instances);
+                            if let Some(ta) = c.get("type_arg").and_then(val_to_u64) {
+                                if let Some(slot) = st.sanctuary_river.iter().position(|&x| x == 0) {
+                                    st.sanctuary_river[slot] = ta as u8;
+                                }
+                            }
+                        }
+                    } else if mtype == "CARD" && mfrom == "DECK" && mto == "SPIRITS" {
+                        for c in mats {
+                            register_card_inst(c, &mut card_instances);
+                            if let (Some(ta), Some(pid)) = (
+                                c.get("type_arg").and_then(val_to_u64),
+                                args.get("toArg")
+                                    .and_then(val_to_string)
+                                    .or_else(|| c.get("location_arg").and_then(val_to_string)),
+                            ) {
+                                if let Some(&p_idx) = pid_to_idx.get(&pid) {
+                                    let opts_p = &mut st.players[p_idx].spirit_options;
+                                    if opts_p[0] == 0 {
+                                        opts_p[0] = ta as u8;
+                                    } else if opts_p[1] == 0 && opts_p[0] != ta as u8 {
+                                        opts_p[1] = ta as u8;
+                                    }
+                                }
+                            }
+                        }
+                    } else if mtype == "CARD" && mto == "HAND" {
+                        let pid = args
+                            .get("toArg")
+                            .and_then(val_to_string)
+                            .or_else(|| args.get("playerId").and_then(val_to_string))
+                            .unwrap_or_default();
+                        if let Some(&p_idx) = pid_to_idx.get(&pid) {
+                            for c in mats {
+                                register_card_inst(c, &mut card_instances);
+                                let Some(cid_inst) = c.get("id").and_then(val_to_u64) else {
+                                    continue;
+                                };
+                                let Some(inst) = card_instances.get(&cid_inst).cloned() else {
+                                    continue;
+                                };
+                                let def = get_card(inst.type_arg);
+                                if inst.is_spirit {
+                                    let opts_p = st.players[p_idx].spirit_options;
+                                    if let Some(opt_idx) =
+                                        opts_p.iter().position(|&x| x == inst.type_arg)
+                                    {
+                                        let mut sp_st = st;
+                                        sp_st.active_player = p_idx as u8;
+                                        sp_st.phase = Phase::ChooseSpirit;
+                                        push_dec(&mut decisions, &mut unmapped, &sp_st, Action::ChooseSpirit(opt_idx as u8));
+                                    } else if opts_p != [0, 0] {
+                                        unmapped += 1;
+                                    }
+                                    st.players[p_idx].spirit_card = inst.type_arg;
+                                    st.players[p_idx].spirit_settled = false;
+                                } else if inst.is_sanctuary {
+                                    if let Some(sslot) = st
+                                        .sanctuary_river
+                                        .iter()
+                                        .position(|&x| x == inst.type_arg)
+                                    {
+                                        st.active_player = p_idx as u8;
+                                        st.phase = Phase::TurnPlay;
+                                        push_dec(&mut decisions, &mut unmapped, &st, Action::DraftSanctuary(sslot as u8));
+                                        st.sanctuary_river[sslot] = 0;
+                                    } else {
+                                        unmapped += 1;
+                                    }
+                                    st.drafted_sanctuary_this_turn = true;
+                                } else {
+                                    if let Some(rslot) =
+                                        st.river.iter().position(|&x| x == inst.type_arg)
+                                    {
+                                        st.active_player = p_idx as u8;
+                                        st.phase = Phase::TurnPlay;
+                                        push_dec(&mut decisions, &mut unmapped, &st, Action::DraftRiver(rslot as u8));
+                                        st.river[rslot] = 0;
+                                    } else {
+                                        unmapped += 1;
+                                    }
+                                    st.drafted_this_turn = true;
+                                }
+                                let rem = if inst.is_sanctuary {
+                                    0
+                                } else if inst.is_spirit {
+                                    1
+                                } else {
+                                    def.point_len
+                                };
+                                if let Some(slot) = st.players[p_idx]
+                                    .active_cards
+                                    .iter()
+                                    .position(|ac| ac.card_id == 0)
+                                {
+                                    st.players[p_idx].active_cards[slot] = ActiveCard {
+                                        card_id: inst.type_arg,
+                                        remaining_cubes: rem,
+                                    };
+                                    slot_inst_ids[p_idx][slot] = cid_inst;
+                                }
+                            }
+                        }
+                    } else if mtype == "CARD" && mfrom == "HAND" && mto == "DONE" {
+                        let pid = args
+                            .get("toArg")
+                            .and_then(val_to_string)
+                            .or_else(|| args.get("playerId").and_then(val_to_string))
+                            .unwrap_or_default();
+                        if let Some(&p_idx) = pid_to_idx.get(&pid) {
+                            for c in mats {
+                                register_card_inst(c, &mut card_instances);
+                                let Some(cid_inst) = c.get("id").and_then(val_to_u64) else {
+                                    continue;
+                                };
+                                let Some(inst) = card_instances.get(&cid_inst).cloned() else {
+                                    continue;
+                                };
+                                if let Some(slot) =
+                                    slot_inst_ids[p_idx].iter().position(|&id| id == cid_inst)
+                                {
+                                    let ac = st.players[p_idx].active_cards[slot];
+                                    let def = get_card(ac.card_id);
+                                    if inst.is_spirit {
+                                        st.players[p_idx].spirit_settled = true;
+                                    } else if inst.is_sanctuary {
+                                        st.players[p_idx].completed_sanctuary_colors_mask |=
+                                            def.colors_mask;
+                                    } else if !def.is_whisper && def.point_len > 0 {
+                                        st.players[p_idx].completed_animal_points +=
+                                            def.point_locations[(def.point_len - 1) as usize] as u16;
+                                        st.players[p_idx].completed_animal_count += 1;
+                                    }
+                                    st.players[p_idx].active_cards[slot] = ActiveCard::default();
+                                    slot_inst_ids[p_idx][slot] = 0;
+                                } else if inst.is_spirit {
+                                    st.players[p_idx].spirit_settled = true;
+                                }
+                            }
+                        }
+                    } else if mtype == "TOKEN" && mto == "HEX" {
+                        let pid = args
+                            .get("toArg")
+                            .and_then(val_to_string)
+                            .or_else(|| args.get("player_id").and_then(val_to_string))
+                            .unwrap_or_default();
+                        if let Some(&p_idx) = pid_to_idx.get(&pid) {
+                            for tok in mats {
+                                let loc = tok.get("location").and_then(|v| v.as_str()).unwrap_or("");
+                                let Some((_, col, row)) = parse_cell_id(loc) else {
+                                    continue;
+                                };
+                                let Some(hex) = coord_to_idx(side, col, row) else {
+                                    continue;
+                                };
+                                let Some(ta) = tok.get("type_arg").and_then(val_to_u64) else {
+                                    continue;
+                                };
+                                let Some(color) = Color::from_bga_type_arg(ta as u8) else {
+                                    continue;
+                                };
+                                st.active_player = p_idx as u8;
+                                st.phase = Phase::TurnPlay;
+                                push_dec(&mut decisions, &mut unmapped, &st, Action::PlaceToken { color, hex });
+                                let held_sanc = st.players[p_idx].held_sanctuary_mask();
+                                let _ = st.players[p_idx]
+                                    .board
+                                    .place_token_with_sanctuaries(hex, color, held_sanc);
+                                st.hand_tokens[color as usize] =
+                                    st.hand_tokens[color as usize].saturating_sub(1);
+                            }
+                        }
+                    } else if mtype == "CUBE" && mfrom == "CARD" && mto == "HEX" {
+                        let pid = args
+                            .get("toArg")
+                            .and_then(val_to_string)
+                            .or_else(|| args.get("player_id").and_then(val_to_string))
+                            .unwrap_or_default();
+                        let from_inst = args.get("fromArg").and_then(val_to_u64).unwrap_or(0);
+                        if let Some(&p_idx) = pid_to_idx.get(&pid) {
+                            for cb in mats {
+                                let loc = cb.get("location").and_then(|v| v.as_str()).unwrap_or("");
+                                let ctype = cb.get("type_arg").and_then(val_to_u64).unwrap_or(1);
+                                let Some((_, col, row)) = parse_cell_id(loc) else {
+                                    continue;
+                                };
+                                let Some(hex) = coord_to_idx(side, col, row) else {
+                                    continue;
+                                };
+                                if let Some(slot) =
+                                    slot_inst_ids[p_idx].iter().position(|&id| id == from_inst)
+                                {
+                                    st.active_player = p_idx as u8;
+                                    st.phase = Phase::TurnPlay;
+                                    push_dec(&mut decisions, &mut unmapped, 
+                                        &st,
+                                        Action::SettleCube {
+                                            slot: slot as u8,
+                                            hex,
+                                        },
+                                    );
+                                } else {
+                                    unmapped += 1;
+                                }
+                                if ctype == 3 {
+                                    st.players[p_idx].board.place_whisper_cube(hex);
+                                } else {
+                                    st.players[p_idx].board.place_cube(hex);
+                                }
+                                st.players[p_idx].animal_cubes_placed += 1;
+                                if let Some(slot) =
+                                    slot_inst_ids[p_idx].iter().position(|&id| id == from_inst)
+                                {
+                                    let ac = &mut st.players[p_idx].active_cards[slot];
+                                    let def = get_card(ac.card_id);
+                                    if ac.remaining_cubes > 0 {
+                                        ac.remaining_cubes -= 1;
+                                    }
+                                    if ac.remaining_cubes == 0 {
+                                        if def.is_spirit {
+                                            st.players[p_idx].spirit_settled = true;
+                                        } else if !def.is_whisper
+                                            && !def.is_sanctuary
+                                            && def.point_len > 0
+                                        {
+                                            st.players[p_idx].completed_animal_points +=
+                                                def.point_locations[(def.point_len - 1) as usize]
+                                                    as u16;
+                                            st.players[p_idx].completed_animal_count += 1;
+                                        }
+                                        *ac = ActiveCard::default();
+                                        slot_inst_ids[p_idx][slot] = 0;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                "gameStateChange" => {
+                    let gs_id = args.get("id").and_then(val_to_u64).unwrap_or(0);
+                    if gs_id == 80 {
+                        if st.picked_group && st.hand_remaining() == 0 {
+                            st.phase = Phase::TurnPlay;
+                            push_dec(&mut decisions, &mut unmapped, &st, Action::EndTurn);
+                            let mut after_st = st;
+                            after_st.phase = Phase::AwaitingRefill;
+                            afterstates.push(after_st);
+                        }
+                        if st.picked_group {
+                            turns_completed += 1;
+                            st.round = (turns_completed / (pc as u32) + 1).min(255) as u8;
+                            let ap = st.active_player as usize;
+                            if st.players[ap].board.empty_count() <= 2
+                                || st.bag.iter().map(|&x| x as u16).sum::<u16>() < 3
+                            {
+                                st.last_round_triggered = true;
+                            }
+                        }
+                        st.picked_group = false;
+                        st.hand_tokens = [0; 6];
+                        st.drafted_this_turn = false;
+                        st.drafted_sanctuary_this_turn = false;
+                        cur_turn_pid = None;
+                        continue;
+                    }
+                    if gs_id != 30 {
+                        continue;
+                    }
+                    let Some(active_pid) = args.get("active_player").and_then(val_to_string) else {
+                        continue;
+                    };
+                    if cur_turn_pid.as_deref() != Some(active_pid.as_str()) {
+                        st.picked_group = false;
+                        st.hand_tokens = [0; 6];
+                        st.drafted_this_turn = false;
+                        st.drafted_sanctuary_this_turn = false;
+                        cur_turn_pid = Some(active_pid.clone());
+                    }
+                    if let Some(&p_idx) = pid_to_idx.get(&active_pid) {
+                        st.active_player = p_idx as u8;
+                        st.phase = Phase::TurnPlay;
+                        if let Some(gargs) = args.get("args").and_then(|v| v.as_object()) {
+                            if let Some(tocb) = gargs.get("tokensOnCentralBoard") {
+                                if !st.picked_group {
+                                    populate_holes(tocb, &mut st, false);
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let mut totals = [0u16; 4];
+    let mut cubes = [0u16; 4];
+    let mut final_scores = [0.0f32; 4];
+    for p_idx in 0..(pc as usize) {
+        let sb = st.score_player(p_idx);
+        totals[p_idx] = sb.total;
+        cubes[p_idx] = sb.cubes_placed as u16;
+        final_scores[p_idx] = sb.total as f32;
+    }
+    let mut best_key = (0u16, 0u16);
+    for p_idx in 0..(pc as usize) {
+        let k = (totals[p_idx], cubes[p_idx]);
+        if k > best_key {
+            best_key = k;
+        }
+    }
+    let n_winners = (0..(pc as usize))
+        .filter(|&p| (totals[p], cubes[p]) == best_key)
+        .count();
+    let share = if n_winners > 0 {
+        1.0 / (n_winners as f32)
+    } else {
+        0.0
+    };
+    let mut final_win_targets = [0.0f32; 4];
+    for p_idx in 0..(pc as usize) {
+        if (totals[p_idx], cubes[p_idx]) == best_key {
+            final_win_targets[p_idx] = share;
+        }
+    }
+
+    Ok(ParsedReplay {
+        num_players: pc as usize,
+        decisions,
+        afterstates,
+        final_scores,
+        final_win_targets,
+        unmapped,
+    })
+}
+
+const FAMILY_NAMES: [&str; 8] = [
+    "ChooseSpirit",
+    "PickGroup",
+    "DraftRiver",
+    "DraftSanctuary",
+    "PlaceToken",
+    "SettleCube",
+    "StoreSanctuaryCube",
+    "EndTurn",
+];
+
+#[inline]
+fn action_family_idx(a: u16) -> usize {
+    let idx = a as usize;
+    if idx < PICK_GROUP_BASE {
+        0
+    } else if idx < DRAFT_RIVER_BASE {
+        1
+    } else if idx < DRAFT_SANCTUARY_BASE {
+        2
+    } else if idx < PLACE_TOKEN_BASE {
+        3
+    } else if idx < SETTLE_CUBE_BASE {
+        4
+    } else if idx < STORE_SANCTUARY_CUBE_BASE {
+        5
+    } else if idx < END_TURN_ACTION {
+        6
+    } else {
+        7
+    }
+}
+
+/// Evaluates `HRM1` weights against human BGA replays in parallel across Rayon threads.
+#[pyfunction]
+pub fn rust_eval_human_replays<'py>(
+    py: Python<'py>,
+    replay_paths: Vec<String>,
+    weights_bytes: &[u8],
+) -> PyResult<Py<PyDict>> {
+    let net = HarmoniesNet::from_hrm1_bytes(weights_bytes)
+        .map_err(|e| PyValueError::new_err(format!("invalid HRM1 weights: {e:?}")))?;
+
+    let parsed: Result<Vec<ParsedReplay>, String> = py.allow_threads(|| {
+        replay_paths
+            .par_iter()
+            .map(|p| parse_replay_file(Path::new(p)))
+            .collect()
+    });
+    let replays = parsed.map_err(PyValueError::new_err)?;
+
+    let (
+        n_dec,
+        n_aft,
+        n_unmapped,
+        top1,
+        top3,
+        nll_sum,
+        fam_cnt,
+        fam_top1,
+        fam_nll,
+        vd_brier,
+        vd_ll,
+        vd_cnt,
+        vd_mae,
+        vd_pmf_cnt,
+        va_brier,
+        va_ll,
+        va_cnt,
+        va_mae,
+        va_pmf_cnt,
+    ) = py.allow_threads(|| {
+        let mut scratch = net.make_scratch();
+        let mut obs = ObsV1::zeroed();
+        let mut out = NnOutput::zeroed();
+
+        let mut n_dec = 0usize;
+        let mut n_aft = 0usize;
+        let mut n_unmapped = 0usize;
+        let mut top1 = 0usize;
+        let mut top3 = 0usize;
+        let mut nll_sum = 0.0f64;
+        let mut fam_cnt = [0usize; 8];
+        let mut fam_top1 = [0usize; 8];
+        let mut fam_nll = [0.0f64; 8];
+
+        let mut vd_brier = 0.0f64;
+        let mut vd_ll = 0.0f64;
+        let mut vd_cnt = 0usize;
+        let mut vd_mae = 0.0f64;
+        let mut vd_pmf_cnt = 0usize;
+
+        let mut va_brier = 0.0f64;
+        let mut va_ll = 0.0f64;
+        let mut va_cnt = 0usize;
+        let mut va_mae = 0.0f64;
+        let mut va_pmf_cnt = 0usize;
+
+        for rep in &replays {
+            n_unmapped += rep.unmapped;
+            let np = rep.num_players;
+            for &(st, act) in &rep.decisions {
+                encode_obs_v1_into(&st, false, false, &mut obs);
+                net.forward_into(&obs, false, &mut scratch, &mut out);
+                let a_idx = act as usize;
+                let mut max_l = f32::NEG_INFINITY;
+                for a in 0..NUM_ACTIONS {
+                    if obs.action_mask[a] != 0 && out.policy_logits[a] > max_l {
+                        max_l = out.policy_logits[a];
+                    }
+                }
+                let mut sum_e = 0.0f64;
+                for a in 0..NUM_ACTIONS {
+                    if obs.action_mask[a] != 0 {
+                        sum_e += ((out.policy_logits[a] - max_l) as f64).exp();
+                    }
+                }
+                let t_l = out.policy_logits[a_idx];
+                let nll = -(((t_l - max_l) as f64) - sum_e.max(1e-12).ln());
+                let mut better = 0usize;
+                for a in 0..NUM_ACTIONS {
+                    if a != a_idx && obs.action_mask[a] != 0 && out.policy_logits[a] > t_l {
+                        better += 1;
+                    }
+                }
+                n_dec += 1;
+                nll_sum += nll;
+                if better == 0 {
+                    top1 += 1;
+                }
+                if better < 3 {
+                    top3 += 1;
+                }
+                let fi = action_family_idx(act);
+                fam_cnt[fi] += 1;
+                fam_nll[fi] += nll;
+                if better == 0 {
+                    fam_top1[fi] += 1;
+                }
+
+                let ap = st.active_player as usize;
+                if np >= 2 {
+                    let mut ml = f32::NEG_INFINITY;
+                    for r in 0..np {
+                        ml = ml.max(out.v_dec_win[r]);
+                    }
+                    let mut se = 0.0f64;
+                    let mut pr = [0.0f64; 4];
+                    for r in 0..np {
+                        pr[r] = ((out.v_dec_win[r] - ml) as f64).exp();
+                        se += pr[r];
+                    }
+                    let mut b = 0.0f64;
+                    let mut ll = 0.0f64;
+                    for r in 0..np {
+                        let p = (pr[r] / se.max(1e-12)).clamp(1e-7, 1.0 - 1e-7);
+                        let y = rep.final_win_targets[(ap + r) % np] as f64;
+                        b += (p - y) * (p - y);
+                        ll -= y * p.ln();
+                    }
+                    vd_brier += b / (np as f64);
+                    vd_ll += ll;
+                    vd_cnt += 1;
+                }
+                for r in 0..np {
+                    let lg = &out.pmf_dec[r];
+                    let mut ml = f32::NEG_INFINITY;
+                    for &l in lg {
+                        ml = ml.max(l);
+                    }
+                    let mut se = 0.0f64;
+                    let mut es = 0.0f64;
+                    for b in 0..SCORE_PMF_BINS {
+                        let e = ((lg[b] - ml) as f64).exp();
+                        se += e;
+                        es += e * ((SCORE_PMF_MIN + SCORE_PMF_STEP * b as f32) as f64);
+                    }
+                    vd_mae += (es / se.max(1e-12) - rep.final_scores[(ap + r) % np] as f64).abs();
+                    vd_pmf_cnt += 1;
+                }
+            }
+
+            for &st in &rep.afterstates {
+                encode_obs_v1_into(&st, false, true, &mut obs);
+                net.forward_into(&obs, true, &mut scratch, &mut out);
+                n_aft += 1;
+                let ap = st.active_player as usize;
+                if np >= 2 {
+                    let mut ml = f32::NEG_INFINITY;
+                    for r in 0..np {
+                        ml = ml.max(out.v_after_win[r]);
+                    }
+                    let mut se = 0.0f64;
+                    let mut pr = [0.0f64; 4];
+                    for r in 0..np {
+                        pr[r] = ((out.v_after_win[r] - ml) as f64).exp();
+                        se += pr[r];
+                    }
+                    let mut b = 0.0f64;
+                    let mut ll = 0.0f64;
+                    for r in 0..np {
+                        let p = (pr[r] / se.max(1e-12)).clamp(1e-7, 1.0 - 1e-7);
+                        let y = rep.final_win_targets[(ap + r) % np] as f64;
+                        b += (p - y) * (p - y);
+                        ll -= y * p.ln();
+                    }
+                    va_brier += b / (np as f64);
+                    va_ll += ll;
+                    va_cnt += 1;
+                }
+                for r in 0..np {
+                    let lg = &out.pmf_after[r];
+                    let mut ml = f32::NEG_INFINITY;
+                    for &l in lg {
+                        ml = ml.max(l);
+                    }
+                    let mut se = 0.0f64;
+                    let mut es = 0.0f64;
+                    for b in 0..SCORE_PMF_BINS {
+                        let e = ((lg[b] - ml) as f64).exp();
+                        se += e;
+                        es += e * ((SCORE_PMF_MIN + SCORE_PMF_STEP * b as f32) as f64);
+                    }
+                    va_mae += (es / se.max(1e-12) - rep.final_scores[(ap + r) % np] as f64).abs();
+                    va_pmf_cnt += 1;
+                }
+            }
+        }
+        (
+            n_dec, n_aft, n_unmapped, top1, top3, nll_sum, fam_cnt, fam_top1, fam_nll, vd_brier,
+            vd_ll, vd_cnt, vd_mae, vd_pmf_cnt, va_brier, va_ll, va_cnt, va_mae, va_pmf_cnt,
+        )
+    });
+
+    let d = PyDict::new(py);
+    let denom = n_dec.max(1) as f64;
+    d.set_item("replays", replays.len())?;
+    d.set_item("decisions", n_dec)?;
+    d.set_item("afterstates", n_aft)?;
+    d.set_item("unmapped_actions", n_unmapped)?;
+    d.set_item("top1", top1 as f64 / denom)?;
+    d.set_item("top3", top3 as f64 / denom)?;
+    d.set_item("mean_nll", nll_sum / denom)?;
+    d.set_item("v_dec_brier", vd_brier / vd_cnt.max(1) as f64)?;
+    d.set_item("v_dec_logloss", vd_ll / vd_cnt.max(1) as f64)?;
+    d.set_item("v_dec_pmf_mae", vd_mae / vd_pmf_cnt.max(1) as f64)?;
+    d.set_item("v_after_brier", va_brier / va_cnt.max(1) as f64)?;
+    d.set_item("v_after_logloss", va_ll / va_cnt.max(1) as f64)?;
+    d.set_item("v_after_pmf_mae", va_mae / va_pmf_cnt.max(1) as f64)?;
+
+    let fam_dict = PyDict::new(py);
+    for (i, name) in FAMILY_NAMES.iter().enumerate() {
+        if fam_cnt[i] > 0 {
+            let fd = PyDict::new(py);
+            fd.set_item("count", fam_cnt[i])?;
+            fd.set_item("top1", fam_top1[i] as f64 / fam_cnt[i] as f64)?;
+            fd.set_item("nll", fam_nll[i] / fam_cnt[i] as f64)?;
+            fam_dict.set_item(*name, fd)?;
+        }
+    }
+    d.set_item("per_family", fam_dict)?;
+    Ok(d.unbind())
+}
+
+/// Extracts supervised training tensors (`ObsV1` with `use_canonical_mask = false`) from BGA replays.
+#[pyfunction]
+pub fn extract_replay_dataset<'py>(
+    py: Python<'py>,
+    replay_paths: Vec<String>,
+) -> PyResult<Py<PyDict>> {
+    let parsed: Result<Vec<ParsedReplay>, String> = py.allow_threads(|| {
+        replay_paths
+            .par_iter()
+            .map(|p| parse_replay_file(Path::new(p)))
+            .collect()
+    });
+    let replays = parsed.map_err(PyValueError::new_err)?;
+
+    let n_dec: usize = replays.iter().map(|r| r.decisions.len()).sum();
+    let n_unmapped: usize = replays.iter().map(|r| r.unmapped).sum();
+
+    let (
+        hero_hex,
+        card_ids,
+        card_feats,
+        opp_card_ids,
+        opp_feats,
+        holes,
+        global_feats,
+        side_idx,
+        active_seats,
+        action_mask,
+        actions,
+        win_targets,
+        final_scores,
+    ) = py.allow_threads(|| {
+        let mut hero_hex = Vec::with_capacity(n_dec * OBS_HEX_COUNT * OBS_HEX_DIM);
+        let mut card_ids = Vec::with_capacity(n_dec * OBS_CARD_SLOTS);
+        let mut card_feats = Vec::with_capacity(n_dec * OBS_CARD_SLOTS * OBS_CARD_DIM);
+        let mut opp_card_ids = Vec::with_capacity(n_dec * OBS_OPP_COUNT * OBS_OPP_ACTIVE_CARDS);
+        let mut opp_feats = Vec::with_capacity(n_dec * OBS_OPP_COUNT * OBS_OPP_DIM);
+        let mut holes = Vec::with_capacity(n_dec * OBS_HOLE_COUNT * OBS_HOLE_DIM);
+        let mut global_feats = Vec::with_capacity(n_dec * OBS_GLOBAL_DIM);
+        let mut side_idx = Vec::with_capacity(n_dec);
+        let mut active_seats = Vec::with_capacity(n_dec);
+        let mut action_mask = Vec::with_capacity(n_dec * NUM_ACTIONS);
+        let mut actions = Vec::with_capacity(n_dec);
+        let mut win_targets = Vec::with_capacity(n_dec * 4);
+        let mut final_scores = Vec::with_capacity(n_dec * 4);
+
+        let mut obs = ObsV1::zeroed();
+        for rep in &replays {
+            let np = rep.num_players;
+            for &(st, act) in &rep.decisions {
+                encode_obs_v1_into(&st, false, false, &mut obs);
+                for h in 0..OBS_HEX_COUNT {
+                    hero_hex.extend_from_slice(&obs.hero_hex[h]);
+                }
+                card_ids.extend_from_slice(&obs.card_ids);
+                for c in 0..OBS_CARD_SLOTS {
+                    card_feats.extend_from_slice(&obs.card_feats[c]);
+                }
+                for o in 0..OBS_OPP_COUNT {
+                    opp_card_ids.extend_from_slice(&obs.opp_card_ids[o]);
+                    opp_feats.extend_from_slice(&obs.opp_feats[o]);
+                }
+                for h in 0..OBS_HOLE_COUNT {
+                    holes.extend_from_slice(&obs.holes[h]);
+                }
+                global_feats.extend_from_slice(&obs.global_feats);
+                side_idx.push(obs.side_idx);
+                active_seats.push(obs.active_seats);
+                action_mask.extend_from_slice(&obs.action_mask);
+                actions.push(act);
+
+                let ap = st.active_player as usize;
+                let mut rel_w = [0.0f32; 4];
+                let mut rel_s = [0.0f32; 4];
+                for r in 0..np {
+                    let abs_p = (ap + r) % np;
+                    rel_w[r] = rep.final_win_targets[abs_p];
+                    rel_s[r] = rep.final_scores[abs_p];
+                }
+                win_targets.extend_from_slice(&rel_w);
+                final_scores.extend_from_slice(&rel_s);
+            }
+        }
+        (
+            hero_hex,
+            card_ids,
+            card_feats,
+            opp_card_ids,
+            opp_feats,
+            holes,
+            global_feats,
+            side_idx,
+            active_seats,
+            action_mask,
+            actions,
+            win_targets,
+            final_scores,
+        )
+    });
+
+    let d = PyDict::new(py);
+    d.set_item("num_decisions", n_dec)?;
+    d.set_item("unmapped_actions", n_unmapped)?;
+    d.set_item(
+        "hero_hex",
+        PyArray1::from_vec(py, hero_hex).reshape([n_dec, OBS_HEX_COUNT, OBS_HEX_DIM])?,
+    )?;
+    d.set_item(
+        "card_ids",
+        PyArray1::from_vec(py, card_ids).reshape([n_dec, OBS_CARD_SLOTS])?,
+    )?;
+    d.set_item(
+        "card_feats",
+        PyArray1::from_vec(py, card_feats).reshape([n_dec, OBS_CARD_SLOTS, OBS_CARD_DIM])?,
+    )?;
+    d.set_item(
+        "opp_card_ids",
+        PyArray1::from_vec(py, opp_card_ids).reshape([n_dec, OBS_OPP_COUNT, OBS_OPP_ACTIVE_CARDS])?,
+    )?;
+    d.set_item(
+        "opp_feats",
+        PyArray1::from_vec(py, opp_feats).reshape([n_dec, OBS_OPP_COUNT, OBS_OPP_DIM])?,
+    )?;
+    d.set_item(
+        "holes",
+        PyArray1::from_vec(py, holes).reshape([n_dec, OBS_HOLE_COUNT, OBS_HOLE_DIM])?,
+    )?;
+    d.set_item(
+        "global_feats",
+        PyArray1::from_vec(py, global_feats).reshape([n_dec, OBS_GLOBAL_DIM])?,
+    )?;
+    d.set_item("side_idx", PyArray1::from_vec(py, side_idx))?;
+    d.set_item("active_seats", PyArray1::from_vec(py, active_seats))?;
+    d.set_item(
+        "action_mask",
+        PyArray1::from_vec(py, action_mask).reshape([n_dec, NUM_ACTIONS])?,
+    )?;
+    d.set_item("actions", PyArray1::from_vec(py, actions))?;
+    d.set_item(
+        "win_targets",
+        PyArray1::from_vec(py, win_targets).reshape([n_dec, 4])?,
+    )?;
+    d.set_item(
+        "final_scores",
+        PyArray1::from_vec(py, final_scores).reshape([n_dec, 4])?,
+    )?;
+    Ok(d.unbind())
+}

@@ -3,10 +3,10 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use harmonies_core::{
-    encode_obs_v1_into, BoardSide, GameConfig, GameState, HarmoniesNet, NnOutput, ObsV1, Phase,
-    Rng, MAX_PLAYERS, NUM_ACTIONS, OBS_CARD_DIM, OBS_CARD_SLOTS, OBS_GLOBAL_DIM, OBS_HEX_COUNT,
-    OBS_HEX_DIM, OBS_HOLE_COUNT, OBS_HOLE_DIM, OBS_OPP_ACTIVE_CARDS, OBS_OPP_COUNT, OBS_OPP_DIM,
-    SCORE_PMF_BINS,
+    encode_obs_v1_into, BoardSide, Bot, GameConfig, GameState, GreedyTurnBot, HarmoniesNet,
+    NnOutput, ObsV1, Phase, Rng, MAX_PLAYERS, NUM_ACTIONS, OBS_CARD_DIM, OBS_CARD_SLOTS,
+    OBS_GLOBAL_DIM, OBS_HEX_COUNT, OBS_HEX_DIM, OBS_HOLE_COUNT, OBS_HOLE_DIM,
+    OBS_OPP_ACTIVE_CARDS, OBS_OPP_COUNT, OBS_OPP_DIM, SCORE_PMF_BINS,
 };
 use numpy::{
     PyArray1, PyArray2, PyArray3, PyArrayMethods, PyReadonlyArray1, PyReadonlyArray2,
@@ -212,6 +212,7 @@ struct EnvSlot {
     state: GameState,
     rng: Rng,
     episode_turns: i32,
+    episode_id: i64,
 }
 
 #[derive(Copy, Clone)]
@@ -439,6 +440,7 @@ impl HarmoniesVecEnv {
                 state,
                 rng,
                 episode_turns: 0,
+                episode_id: 0,
             });
         }
 
@@ -730,6 +732,7 @@ impl HarmoniesVecEnv {
                                 let next_cfg = mix.sample(&mut slot.rng);
                                 slot.state = GameState::new_game(next_cfg, &mut slot.rng);
                                 slot.episode_turns = 0;
+                                slot.episode_id += 1;
                                 break;
                             }
                             Phase::ChooseSpirit | Phase::TurnPlay => {
@@ -773,6 +776,59 @@ impl HarmoniesVecEnv {
             .map(|e| e.state.active_player as i32)
             .collect();
         Ok(PyArray1::from_vec(py, vals).unbind())
+    }
+
+    fn episode_ids<'py>(&self, py: Python<'py>) -> PyResult<Py<PyArray1<i64>>> {
+        let vals: Vec<i64> = self.envs.iter().map(|e| e.episode_id).collect();
+        Ok(PyArray1::from_vec(py, vals).unbind())
+    }
+
+    fn env_num_players<'py>(&self, py: Python<'py>) -> PyResult<Py<PyArray1<u8>>> {
+        let vals: Vec<u8> = self
+            .envs
+            .iter()
+            .map(|e| e.state.config.num_players)
+            .collect();
+        Ok(PyArray1::from_vec(py, vals).unbind())
+    }
+
+    /// Runs `GreedyTurnBot` in parallel on the specified environment indices (for PFSP external anchor).
+    fn select_greedy_actions<'py>(
+        &self,
+        py: Python<'py>,
+        env_indices: PyReadonlyArray1<'py, i64>,
+    ) -> PyResult<Py<PyArray1<u16>>> {
+        let idxs = env_indices.as_slice()?.to_vec();
+        let n_envs = self.envs.len();
+        for &idx in &idxs {
+            if idx < 0 || (idx as usize) >= n_envs {
+                return Err(PyValueError::new_err(format!("env index {idx} out of range")));
+            }
+        }
+        let states: Vec<(GameState, u64)> = idxs
+            .iter()
+            .map(|&idx| {
+                let e = &self.envs[idx as usize];
+                (
+                    e.state,
+                    (idx as u64 + 1)
+                        .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+                        ^ (e.episode_id as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9)
+                        ^ (e.episode_turns as u64),
+                )
+            })
+            .collect();
+        let actions: Vec<u16> = py.allow_threads(move || {
+            states
+                .into_par_iter()
+                .map(|(st, seed)| {
+                    let mut bot = GreedyTurnBot;
+                    let mut rng = Rng::new(seed);
+                    bot.select_action(&st, &mut rng)
+                })
+                .collect()
+        });
+        Ok(PyArray1::from_vec(py, actions).unbind())
     }
 
     fn config_summary<'py>(&self, py: Python<'py>) -> PyResult<Vec<Py<PyDict>>> {

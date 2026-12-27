@@ -1,3 +1,4 @@
+mod eval_bridge;
 mod vec_env;
 
 use harmonies_core::{
@@ -7,6 +8,9 @@ use harmonies_core::{
 use numpy::{PyArray1, PyArray2, PyArray3, PyArrayMethods};
 use pyo3::prelude::*;
 
+use eval_bridge::{
+    extract_replay_dataset, rust_arena_eval, rust_eval_human_replays, rust_search_advise_from_seed,
+};
 use vec_env::{rust_hrm1_forward_batch, HarmoniesVecEnv};
 
 #[pyfunction]
@@ -56,6 +60,10 @@ fn harmonies_py(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(neighbors_table, m)?)?;
     m.add_function(wrap_pyfunction!(hex_counts, m)?)?;
     m.add_function(wrap_pyfunction!(rust_hrm1_forward_batch, m)?)?;
+    m.add_function(wrap_pyfunction!(rust_arena_eval, m)?)?;
+    m.add_function(wrap_pyfunction!(rust_search_advise_from_seed, m)?)?;
+    m.add_function(wrap_pyfunction!(rust_eval_human_replays, m)?)?;
+    m.add_function(wrap_pyfunction!(extract_replay_dataset, m)?)?;
     m.add_class::<HarmoniesVecEnv>()?;
     Ok(())
 }
