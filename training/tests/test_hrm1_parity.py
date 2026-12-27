@@ -202,3 +202,53 @@ def test_hrm1_all_trainable_params_receive_finite_nonzero_gradients() -> None:
 
     assert not non_finite_params, f"Non-finite gradients in: {non_finite_params}"
     assert not zero_grad_params, f"Zero/missing gradients in: {zero_grad_params}"
+
+
+def test_hrm1_fp16_legal_mask_no_overflow_and_strict_legacy_checkpoint_load() -> None:
+    torch.manual_seed(2026)
+    batch = _sample_diverse_batch(n=16, seed=88)
+    model = HarmoniesNet("base").eval()
+
+    # Non-persistent optimization buffers must stay absent from state_dict so legacy
+    # checkpoints load cleanly with strict=True.
+    sd = model.state_dict()
+    for forbidden_buf in (
+        "nb_table_flat_pad",
+        "hex_inactive_mask_table",
+        "hex_active_inv_count_table",
+        "opp_idx_plus1",
+        "hole_present_one",
+    ):
+        assert forbidden_buf not in sd, f"non-persistent buffer leaked into state_dict: {forbidden_buf}"
+
+    reloaded = HarmoniesNet("base").eval()
+    reloaded.load_state_dict(sd, strict=True)
+
+    # Simulate FP16 compute path: masking with MASKED_LOGIT (-1e9) must upcast to float32
+    # rather than overflowing float16 (max finite 65,504).
+    t_f16 = {
+        "hero_hex": torch.from_numpy(batch["hero_hex"]).half(),
+        "card_ids": torch.from_numpy(batch["card_ids"]),
+        "card_feats": torch.from_numpy(batch["card_feats"]).half(),
+        "opp_card_ids": torch.from_numpy(batch["opp_card_ids"]),
+        "opp_feats": torch.from_numpy(batch["opp_feats"]).half(),
+        "holes": torch.from_numpy(batch["holes"]).half(),
+        "global_feats": torch.from_numpy(batch["global_feats"]).half(),
+        "side_idx": torch.from_numpy(batch["side_idx"]),
+        "active_seats": torch.from_numpy(batch["active_seats"]),
+        "action_mask": torch.from_numpy(batch["action_mask"]),
+    }
+    model_f16 = HarmoniesNet("base").eval()
+    model_f16.load_state_dict(sd, strict=True)
+    model_f16 = model_f16.half()
+    with torch.no_grad():
+        out_f16 = model_f16(**t_f16, mask_illegal=True)
+
+    logits = out_f16["policy_logits"]
+    assert logits.dtype == torch.float32
+    assert torch.all(torch.isfinite(logits))
+    illegal = t_f16["action_mask"] == 0
+    assert illegal.any()
+    assert torch.all(logits[illegal] == -1e9)
+    assert torch.all(torch.isfinite(out_f16["v_dec_win"]))
+    assert torch.all(torch.isfinite(out_f16["v_after_win"]))

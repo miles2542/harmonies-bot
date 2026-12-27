@@ -17,6 +17,8 @@ from training.reanalyze import ReanalyzeConfig, train_reanalyze
 from training.train_ppo import (
     TrainConfig,
     _atomic_export_hrm1,
+    _load_optimizer_state,
+    _load_scaler_state,
     compute_wsd_lr,
     train_ppo,
 )
@@ -475,3 +477,50 @@ def test_reanalyze_e2e_and_shard_resume(tmp_path: Path) -> None:
     )
     assert math.isfinite(float(arena["hero_win_rate"]))
     assert math.isfinite(float(arena["mean_score_margin"]))
+
+
+def test_empty_scaler_resume_and_perf_profile_logging(tmp_path: Path) -> None:
+    # Resuming a checkpoint saved without GradScaler (scaler={}) into use_scaler=True
+    # must leave GradScaler cleanly initialized rather than raising.
+    scaler = torch.amp.GradScaler("cuda", enabled=True)
+    _load_scaler_state(scaler, {}, use_scaler=True)
+    _load_scaler_state(scaler, None, use_scaler=True)
+    assert math.isfinite(float(scaler.get_scale()))
+
+    # Verify optimizer state resume helper preserves moments cleanly on CPU.
+    m = HarmoniesNet("base")
+    opt1 = torch.optim.AdamW(m.parameters(), lr=1e-3)
+    opt2 = torch.optim.AdamW(m.parameters(), lr=1e-3)
+    for p in m.parameters():
+        p.grad = torch.ones_like(p) * 1e-3
+    opt1.step()
+    _load_optimizer_state(opt2, opt1.state_dict(), torch.device("cpu"))
+    assert len(opt2.state) == len(opt1.state)
+
+    # Verify --profile-perf emits valid perf_profile.jsonl rows.
+    prof_dir = tmp_path / "ppo_prof"
+    summary = train_ppo(
+        TrainConfig(
+            preset="base",
+            device="cpu",
+            amp=False,
+            profile_perf=True,
+            seed=17,
+            num_envs=4,
+            num_steps=8,
+            total_steps=64,
+            update_epochs=1,
+            minibatch_size=16,
+            pfsp=True,
+            eval_interval=0,
+            out_dir=str(prof_dir),
+        )
+    )
+    assert summary["update_idx"] == 2
+    prof_file = prof_dir / "perf_profile.jsonl"
+    assert prof_file.is_file()
+    rows = [json.loads(line) for line in prof_file.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert len(rows) == 2
+    for row in rows:
+        assert row["sps_pure_train"] > 0.0
+        assert "t_ppo_update_ms" in row and "t_rollout_total_ms" in row
