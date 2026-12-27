@@ -686,6 +686,7 @@ def train_ppo(cfg: TrainConfig) -> dict[str, Any]:
         global_step = 0
         update_idx = 0
 
+    start_global_step = global_step
     seed_offset = int(update_idx) * 10007
     env_seed = int(cfg.seed) + seed_offset
     py_rng = random.Random(env_seed)
@@ -1402,11 +1403,12 @@ def train_ppo(cfg: TrainConfig) -> dict[str, Any]:
                 pool_dirty = True
 
             elapsed = max(1e-6, time.monotonic() - t_start)
+            session_steps = max(0, global_step - start_global_step)
             row: dict[str, Any] = {
                 "update": update_idx,
                 "global_step": global_step,
                 "lr": lr_now,
-                "sps": global_step / elapsed,
+                "sps": session_steps / elapsed,
                 "pg_loss": stats[0],
                 "v_dec_loss": stats[1],
                 "v_after_loss": stats[2],
@@ -1487,7 +1489,9 @@ def train_ppo(cfg: TrainConfig) -> dict[str, Any]:
                         eval_parts.append(
                             f"human_top1={row['human_top1']:.3f} human_nll={row['human_nll']:.3f}"
                         )
-                    cand_metric = float(row["arena_vs_greedy_wr"])
+                    cand_metric = float(row["arena_vs_greedy_wr"]) + 1e-4 * float(
+                        row["arena_vs_greedy_score"]
+                    )
                     if best_metric is None or cand_metric > best_metric:
                         best_metric = cand_metric
                         _atomic_export_hrm1(model, best_hrm1)
