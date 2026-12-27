@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 
+use crate::vec_env::{write_cat_row, ModeMix};
 use harmonies_core::{
     coord_to_idx, encode_obs_v1_into, finalize_arena_result, get_card, run_crn_seed, Action,
     ActiveCard, BoardSide, Bot, Color, GameConfig, GameState, GreedyTurnBot, HarmoniesNet,
@@ -1604,5 +1605,636 @@ pub fn extract_replay_dataset<'py>(
         "after_final_scores",
         PyArray1::from_vec(py, ext.after_final_scores).reshape([n_aft, 4])?,
     )?;
+    Ok(d.unbind())
+}
+
+// ============================================================================
+// Parallel Completed-Q Reanalyze Shard Generator
+// ============================================================================
+
+struct ReanalyzeDecRec {
+    obs: ObsV1,
+    pi_search: [f32; NUM_ACTIONS],
+    v_search_rel: [f32; 4],
+    active_player: u8,
+    turn_idx: u32,
+}
+
+struct ReanalyzeAftRec {
+    obs: ObsV1,
+    afterstate_seat: u8,
+}
+
+struct ReanalyzeGameOut {
+    game_id: i32,
+    num_players: usize,
+    total_turns: u32,
+    decisions: Vec<ReanalyzeDecRec>,
+    afterstates: Vec<ReanalyzeAftRec>,
+    win_targets_abs: [f32; 4],
+    final_scores_abs: [f32; 4],
+    final_cat_scores_abs: [[f32; 9]; 4],
+    final_cubes_abs: [f32; 4],
+    pi_entropy_sum: f64,
+    mean_player_score: f64,
+}
+
+fn sample_action_from_pi(
+    pi: &[f32; NUM_ACTIONS],
+    legal_mask: &[u8; NUM_ACTIONS],
+    fallback: u16,
+    temperature: f32,
+    turn_idx: u32,
+    temp_drop_turn: u32,
+    rng: &mut Rng,
+) -> u16 {
+    if turn_idx >= temp_drop_turn || temperature <= 1e-4 {
+        let mut best_a = fallback;
+        let mut best_p = -1.0f32;
+        for a in 0..NUM_ACTIONS {
+            if legal_mask[a] != 0 && pi[a] > best_p {
+                best_p = pi[a];
+                best_a = a as u16;
+            }
+        }
+        return best_a;
+    }
+
+    let inv_t = 1.0f64 / (temperature as f64);
+    let mut max_lp = f64::NEG_INFINITY;
+    for a in 0..NUM_ACTIONS {
+        if legal_mask[a] != 0 && pi[a] > 0.0 {
+            let lp = (pi[a] as f64).ln() * inv_t;
+            if lp > max_lp {
+                max_lp = lp;
+            }
+        }
+    }
+    if !max_lp.is_finite() {
+        return fallback;
+    }
+    let mut weights = [0.0f64; NUM_ACTIONS];
+    let mut sum = 0.0f64;
+    for a in 0..NUM_ACTIONS {
+        if legal_mask[a] != 0 && pi[a] > 0.0 {
+            let w = ((pi[a] as f64).ln() * inv_t - max_lp).exp();
+            weights[a] = w;
+            sum += w;
+        }
+    }
+    if sum <= 0.0 || !sum.is_finite() {
+        return fallback;
+    }
+    let u = ((rng.next_u64() >> 11) as f64) * (1.0 / ((1u64 << 53) as f64)) * sum;
+    let mut acc = 0.0f64;
+    let mut last_legal = fallback;
+    for a in 0..NUM_ACTIONS {
+        if weights[a] > 0.0 {
+            last_legal = a as u16;
+            acc += weights[a];
+            if u <= acc {
+                return a as u16;
+            }
+        }
+    }
+    last_legal
+}
+
+fn run_single_reanalyze_game(
+    game_idx: usize,
+    base_seed: u64,
+    net: &HarmoniesNet,
+    mix: &ModeMix,
+    scfg: SearchConfig,
+    temperature: f32,
+    temp_drop_turn: u32,
+) -> ReanalyzeGameOut {
+    let game_seed = base_seed
+        .wrapping_add((game_idx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15))
+        ^ 0x517C_C1B7_2722_0A95;
+    let mut rng = Rng::new(game_seed);
+    let gcfg = mix.sample(&mut rng);
+    let np = gcfg.num_players as usize;
+    let mut st = GameState::new_game(gcfg, &mut rng);
+
+    let mut turn_idx: u32 = 0;
+    let mut step_counter: u64 = 0;
+    let mut decisions: Vec<ReanalyzeDecRec> = Vec::with_capacity(96);
+    let mut afterstates: Vec<ReanalyzeAftRec> = Vec::with_capacity(32);
+    let mut pi_entropy_sum = 0.0f64;
+
+    while st.phase != Phase::GameOver {
+        if st.phase == Phase::AwaitingRefill {
+            let mut a_obs = ObsV1::zeroed();
+            encode_obs_v1_into(&st, true, true, &mut a_obs);
+            afterstates.push(ReanalyzeAftRec {
+                obs: a_obs,
+                afterstate_seat: st.active_player,
+            });
+            turn_idx += 1;
+            st.apply_refill(&mut rng);
+            continue;
+        }
+
+        let legal = st.canonical_actions();
+        let legal_cnt = legal.count();
+        if legal_cnt == 0 {
+            break;
+        }
+        if legal_cnt == 1 {
+            if let Some(sole) = legal.iter().next() {
+                st.apply_action(sole);
+                continue;
+            }
+            break;
+        }
+
+        let step_seed = game_seed ^ step_counter.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        step_counter += 1;
+        let mut sess = SearchSession::new(st, net, scfg, step_seed);
+        let adv = sess.finish(net);
+
+        let mut d_obs = ObsV1::zeroed();
+        encode_obs_v1_into(&st, true, false, &mut d_obs);
+
+        let ap = st.active_player as usize;
+        let mut v_rel = [0.0f32; 4];
+        for r in 0..np {
+            v_rel[r] = adv.root_v[(ap + r) % np];
+        }
+
+        let mut ent = 0.0f64;
+        for a in 0..NUM_ACTIONS {
+            let p = adv.completed_q_policy[a] as f64;
+            if p > 1e-12 {
+                ent -= p * p.ln();
+            }
+        }
+        pi_entropy_sum += ent;
+
+        let chosen = sample_action_from_pi(
+            &adv.completed_q_policy,
+            &d_obs.action_mask,
+            adv.best_action,
+            temperature,
+            turn_idx,
+            temp_drop_turn,
+            &mut rng,
+        );
+
+        decisions.push(ReanalyzeDecRec {
+            obs: d_obs,
+            pi_search: adv.completed_q_policy,
+            v_search_rel: v_rel,
+            active_player: st.active_player,
+            turn_idx,
+        });
+
+        st.apply_action(chosen);
+    }
+
+    let mut win_targets_abs = [0.0f32; 4];
+    let mut final_scores_abs = [0.0f32; 4];
+    let mut final_cat_scores_abs = [[0.0f32; 9]; 4];
+    let mut final_cubes_abs = [0.0f32; 4];
+
+    if np == 1 {
+        let sb = st.score_player(0);
+        win_targets_abs[0] = sb.total as f32 / 150.0;
+        final_scores_abs[0] = sb.total as f32;
+        final_cubes_abs[0] = sb.cubes_placed as f32;
+        write_cat_row(&mut final_cat_scores_abs[0], &sb);
+    } else {
+        let wmask = st.winners_mask();
+        let wcnt = wmask.count_ones().max(1) as f32;
+        let share = 1.0f32 / wcnt;
+        for p in 0..np {
+            let sb = st.score_player(p);
+            if (wmask & (1u8 << p)) != 0 {
+                win_targets_abs[p] = share;
+            }
+            final_scores_abs[p] = sb.total as f32;
+            final_cubes_abs[p] = sb.cubes_placed as f32;
+            write_cat_row(&mut final_cat_scores_abs[p], &sb);
+        }
+    }
+
+    let mut score_sum = 0.0f64;
+    for p in 0..np {
+        score_sum += final_scores_abs[p] as f64;
+    }
+
+    ReanalyzeGameOut {
+        game_id: game_idx as i32,
+        num_players: np,
+        total_turns: turn_idx,
+        decisions,
+        afterstates,
+        win_targets_abs,
+        final_scores_abs,
+        final_cat_scores_abs,
+        final_cubes_abs,
+        pi_entropy_sum,
+        mean_player_score: score_sum / (np.max(1) as f64),
+    }
+}
+
+/// Runs `num_games` independent Completed-Q Gumbel-PUCT self-play games in parallel across Rayon threads.
+#[pyfunction]
+#[pyo3(signature = (
+    weights_bytes,
+    num_games,
+    base_seed = 42,
+    mode_mix = None,
+    sims = 64,
+    num_worlds = 1,
+    c_puct = 1.5,
+    c_scale = 50.0,
+    max_root_children = 24,
+    max_internal_children = 10,
+    cross_turn_lookahead = true,
+    add_gumbel_noise = true,
+    temperature = 1.0,
+    temp_drop_turn = 12,
+    num_threads = 0,
+))]
+#[allow(clippy::too_many_arguments)]
+pub fn rust_generate_reanalyze_batch<'py>(
+    py: Python<'py>,
+    weights_bytes: &[u8],
+    num_games: usize,
+    base_seed: u64,
+    mode_mix: Option<&Bound<'_, PyDict>>,
+    sims: u32,
+    num_worlds: u32,
+    c_puct: f32,
+    c_scale: f32,
+    max_root_children: usize,
+    max_internal_children: usize,
+    cross_turn_lookahead: bool,
+    add_gumbel_noise: bool,
+    temperature: f32,
+    temp_drop_turn: u32,
+    num_threads: usize,
+) -> PyResult<Py<PyDict>> {
+    let net = HarmoniesNet::from_hrm1_bytes(weights_bytes)
+        .map_err(|e| PyValueError::new_err(format!("invalid HRM1 weights: {e:?}")))?;
+    let mix = match mode_mix {
+        Some(d) => ModeMix::from_py_dict(d)?,
+        None => ModeMix::default(),
+    };
+    let scfg = SearchConfig {
+        sims,
+        num_worlds,
+        c_puct,
+        c_scale,
+        max_root_children,
+        max_internal_children,
+        cross_turn_lookahead,
+        add_gumbel_noise,
+        use_canonical_mask: true,
+        ..SearchConfig::default()
+    };
+
+    struct ReanalyzeFlat {
+        n_dec: usize,
+        n_aft: usize,
+        mean_pi_entropy: f64,
+        mean_score: f64,
+        dec_hero_hex: Vec<f32>,
+        dec_card_ids: Vec<u8>,
+        dec_card_feats: Vec<f32>,
+        dec_opp_card_ids: Vec<u8>,
+        dec_opp_feats: Vec<f32>,
+        dec_holes: Vec<f32>,
+        dec_global_feats: Vec<f32>,
+        dec_side_idx: Vec<u8>,
+        dec_active_seats: Vec<u8>,
+        dec_action_mask: Vec<u8>,
+        dec_pi_search: Vec<f32>,
+        dec_v_search: Vec<f32>,
+        dec_win_targets: Vec<f32>,
+        dec_final_scores: Vec<f32>,
+        dec_final_cat_scores: Vec<f32>,
+        dec_final_cubes: Vec<f32>,
+        dec_turns_left: Vec<f32>,
+        dec_game_id: Vec<i32>,
+        aft_hero_hex: Vec<f32>,
+        aft_card_ids: Vec<u8>,
+        aft_card_feats: Vec<f32>,
+        aft_opp_card_ids: Vec<u8>,
+        aft_opp_feats: Vec<f32>,
+        aft_holes: Vec<f32>,
+        aft_global_feats: Vec<f32>,
+        aft_side_idx: Vec<u8>,
+        aft_active_seats: Vec<u8>,
+        aft_win_targets: Vec<f32>,
+        aft_final_scores: Vec<f32>,
+        aft_game_id: Vec<i32>,
+    }
+
+    let flat_res: Result<ReanalyzeFlat, String> = py.allow_threads(|| {
+        let run_games = || -> Vec<ReanalyzeGameOut> {
+            (0..num_games)
+                .into_par_iter()
+                .map(|g| {
+                    run_single_reanalyze_game(
+                        g,
+                        base_seed,
+                        &net,
+                        &mix,
+                        scfg,
+                        temperature,
+                        temp_drop_turn,
+                    )
+                })
+                .collect()
+        };
+
+        let games: Vec<ReanalyzeGameOut> = if num_threads > 0 {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(num_threads)
+                .build()
+                .map_err(|e| format!("failed to build rayon pool: {e}"))?;
+            pool.install(run_games)
+        } else {
+            run_games()
+        };
+
+        let n_dec: usize = games.iter().map(|g| g.decisions.len()).sum();
+        let n_aft: usize = games.iter().map(|g| g.afterstates.len()).sum();
+        let ent_sum: f64 = games.iter().map(|g| g.pi_entropy_sum).sum();
+        let score_sum: f64 = games.iter().map(|g| g.mean_player_score).sum();
+
+        let mut dec_hero_hex = Vec::with_capacity(n_dec * OBS_HEX_COUNT * OBS_HEX_DIM);
+        let mut dec_card_ids = Vec::with_capacity(n_dec * OBS_CARD_SLOTS);
+        let mut dec_card_feats = Vec::with_capacity(n_dec * OBS_CARD_SLOTS * OBS_CARD_DIM);
+        let mut dec_opp_card_ids =
+            Vec::with_capacity(n_dec * OBS_OPP_COUNT * OBS_OPP_ACTIVE_CARDS);
+        let mut dec_opp_feats = Vec::with_capacity(n_dec * OBS_OPP_COUNT * OBS_OPP_DIM);
+        let mut dec_holes = Vec::with_capacity(n_dec * OBS_HOLE_COUNT * OBS_HOLE_DIM);
+        let mut dec_global_feats = Vec::with_capacity(n_dec * OBS_GLOBAL_DIM);
+        let mut dec_side_idx = Vec::with_capacity(n_dec);
+        let mut dec_active_seats = Vec::with_capacity(n_dec);
+        let mut dec_action_mask = Vec::with_capacity(n_dec * NUM_ACTIONS);
+        let mut dec_pi_search = Vec::with_capacity(n_dec * NUM_ACTIONS);
+        let mut dec_v_search = Vec::with_capacity(n_dec * 4);
+        let mut dec_win_targets = Vec::with_capacity(n_dec * 4);
+        let mut dec_final_scores = Vec::with_capacity(n_dec * 4);
+        let mut dec_final_cat_scores = Vec::with_capacity(n_dec * 4 * 9);
+        let mut dec_final_cubes = Vec::with_capacity(n_dec * 4);
+        let mut dec_turns_left = Vec::with_capacity(n_dec);
+        let mut dec_game_id = Vec::with_capacity(n_dec);
+
+        let mut aft_hero_hex = Vec::with_capacity(n_aft * OBS_HEX_COUNT * OBS_HEX_DIM);
+        let mut aft_card_ids = Vec::with_capacity(n_aft * OBS_CARD_SLOTS);
+        let mut aft_card_feats = Vec::with_capacity(n_aft * OBS_CARD_SLOTS * OBS_CARD_DIM);
+        let mut aft_opp_card_ids =
+            Vec::with_capacity(n_aft * OBS_OPP_COUNT * OBS_OPP_ACTIVE_CARDS);
+        let mut aft_opp_feats = Vec::with_capacity(n_aft * OBS_OPP_COUNT * OBS_OPP_DIM);
+        let mut aft_holes = Vec::with_capacity(n_aft * OBS_HOLE_COUNT * OBS_HOLE_DIM);
+        let mut aft_global_feats = Vec::with_capacity(n_aft * OBS_GLOBAL_DIM);
+        let mut aft_side_idx = Vec::with_capacity(n_aft);
+        let mut aft_active_seats = Vec::with_capacity(n_aft);
+        let mut aft_win_targets = Vec::with_capacity(n_aft * 4);
+        let mut aft_final_scores = Vec::with_capacity(n_aft * 4);
+        let mut aft_game_id = Vec::with_capacity(n_aft);
+
+        for g in &games {
+            let np = g.num_players;
+            for rec in &g.decisions {
+                let obs = &rec.obs;
+                for h in 0..OBS_HEX_COUNT {
+                    dec_hero_hex.extend_from_slice(&obs.hero_hex[h]);
+                }
+                dec_card_ids.extend_from_slice(&obs.card_ids);
+                for c in 0..OBS_CARD_SLOTS {
+                    dec_card_feats.extend_from_slice(&obs.card_feats[c]);
+                }
+                for o in 0..OBS_OPP_COUNT {
+                    dec_opp_card_ids.extend_from_slice(&obs.opp_card_ids[o]);
+                    dec_opp_feats.extend_from_slice(&obs.opp_feats[o]);
+                }
+                for h in 0..OBS_HOLE_COUNT {
+                    dec_holes.extend_from_slice(&obs.holes[h]);
+                }
+                dec_global_feats.extend_from_slice(&obs.global_feats);
+                dec_side_idx.push(obs.side_idx);
+                dec_active_seats.push(obs.active_seats);
+                dec_action_mask.extend_from_slice(&obs.action_mask);
+                dec_pi_search.extend_from_slice(&rec.pi_search);
+                dec_v_search.extend_from_slice(&rec.v_search_rel);
+
+                let ap = rec.active_player as usize;
+                let mut rel_w = [0.0f32; 4];
+                let mut rel_s = [0.0f32; 4];
+                let mut rel_c = [0.0f32; 4 * 9];
+                let mut rel_cb = [0.0f32; 4];
+                for r in 0..np {
+                    let abs_p = (ap + r) % np;
+                    rel_w[r] = g.win_targets_abs[abs_p];
+                    rel_s[r] = g.final_scores_abs[abs_p];
+                    rel_c[r * 9..(r + 1) * 9].copy_from_slice(&g.final_cat_scores_abs[abs_p]);
+                    rel_cb[r] = g.final_cubes_abs[abs_p];
+                }
+                dec_win_targets.extend_from_slice(&rel_w);
+                dec_final_scores.extend_from_slice(&rel_s);
+                dec_final_cat_scores.extend_from_slice(&rel_c);
+                dec_final_cubes.extend_from_slice(&rel_cb);
+                dec_turns_left.push(g.total_turns.saturating_sub(rec.turn_idx) as f32);
+                dec_game_id.push(g.game_id);
+            }
+
+            for rec in &g.afterstates {
+                let obs = &rec.obs;
+                for h in 0..OBS_HEX_COUNT {
+                    aft_hero_hex.extend_from_slice(&obs.hero_hex[h]);
+                }
+                aft_card_ids.extend_from_slice(&obs.card_ids);
+                for c in 0..OBS_CARD_SLOTS {
+                    aft_card_feats.extend_from_slice(&obs.card_feats[c]);
+                }
+                for o in 0..OBS_OPP_COUNT {
+                    aft_opp_card_ids.extend_from_slice(&obs.opp_card_ids[o]);
+                    aft_opp_feats.extend_from_slice(&obs.opp_feats[o]);
+                }
+                for h in 0..OBS_HOLE_COUNT {
+                    aft_holes.extend_from_slice(&obs.holes[h]);
+                }
+                aft_global_feats.extend_from_slice(&obs.global_feats);
+                aft_side_idx.push(obs.side_idx);
+                aft_active_seats.push(obs.active_seats);
+
+                let ap = rec.afterstate_seat as usize;
+                let mut rel_w = [0.0f32; 4];
+                let mut rel_s = [0.0f32; 4];
+                for r in 0..np {
+                    let abs_p = (ap + r) % np;
+                    rel_w[r] = g.win_targets_abs[abs_p];
+                    rel_s[r] = g.final_scores_abs[abs_p];
+                }
+                aft_win_targets.extend_from_slice(&rel_w);
+                aft_final_scores.extend_from_slice(&rel_s);
+                aft_game_id.push(g.game_id);
+            }
+        }
+
+        Ok(ReanalyzeFlat {
+            n_dec,
+            n_aft,
+            mean_pi_entropy: ent_sum / (n_dec.max(1) as f64),
+            mean_score: score_sum / (num_games.max(1) as f64),
+            dec_hero_hex,
+            dec_card_ids,
+            dec_card_feats,
+            dec_opp_card_ids,
+            dec_opp_feats,
+            dec_holes,
+            dec_global_feats,
+            dec_side_idx,
+            dec_active_seats,
+            dec_action_mask,
+            dec_pi_search,
+            dec_v_search,
+            dec_win_targets,
+            dec_final_scores,
+            dec_final_cat_scores,
+            dec_final_cubes,
+            dec_turns_left,
+            dec_game_id,
+            aft_hero_hex,
+            aft_card_ids,
+            aft_card_feats,
+            aft_opp_card_ids,
+            aft_opp_feats,
+            aft_holes,
+            aft_global_feats,
+            aft_side_idx,
+            aft_active_seats,
+            aft_win_targets,
+            aft_final_scores,
+            aft_game_id,
+        })
+    });
+
+    let f = flat_res.map_err(PyValueError::new_err)?;
+    let n_dec = f.n_dec;
+    let n_aft = f.n_aft;
+
+    let d = PyDict::new(py);
+    d.set_item("num_games", num_games)?;
+    d.set_item("num_decisions", n_dec)?;
+    d.set_item("num_afterstates", n_aft)?;
+    d.set_item("mean_pi_entropy", f.mean_pi_entropy)?;
+    d.set_item("mean_score", f.mean_score)?;
+
+    d.set_item(
+        "dec_hero_hex",
+        PyArray1::from_vec(py, f.dec_hero_hex).reshape([n_dec, OBS_HEX_COUNT, OBS_HEX_DIM])?,
+    )?;
+    d.set_item(
+        "dec_card_ids",
+        PyArray1::from_vec(py, f.dec_card_ids).reshape([n_dec, OBS_CARD_SLOTS])?,
+    )?;
+    d.set_item(
+        "dec_card_feats",
+        PyArray1::from_vec(py, f.dec_card_feats).reshape([n_dec, OBS_CARD_SLOTS, OBS_CARD_DIM])?,
+    )?;
+    d.set_item(
+        "dec_opp_card_ids",
+        PyArray1::from_vec(py, f.dec_opp_card_ids)
+            .reshape([n_dec, OBS_OPP_COUNT, OBS_OPP_ACTIVE_CARDS])?,
+    )?;
+    d.set_item(
+        "dec_opp_feats",
+        PyArray1::from_vec(py, f.dec_opp_feats).reshape([n_dec, OBS_OPP_COUNT, OBS_OPP_DIM])?,
+    )?;
+    d.set_item(
+        "dec_holes",
+        PyArray1::from_vec(py, f.dec_holes).reshape([n_dec, OBS_HOLE_COUNT, OBS_HOLE_DIM])?,
+    )?;
+    d.set_item(
+        "dec_global_feats",
+        PyArray1::from_vec(py, f.dec_global_feats).reshape([n_dec, OBS_GLOBAL_DIM])?,
+    )?;
+    d.set_item("dec_side_idx", PyArray1::from_vec(py, f.dec_side_idx))?;
+    d.set_item(
+        "dec_active_seats",
+        PyArray1::from_vec(py, f.dec_active_seats),
+    )?;
+    d.set_item(
+        "dec_action_mask",
+        PyArray1::from_vec(py, f.dec_action_mask).reshape([n_dec, NUM_ACTIONS])?,
+    )?;
+    d.set_item(
+        "dec_pi_search",
+        PyArray1::from_vec(py, f.dec_pi_search).reshape([n_dec, NUM_ACTIONS])?,
+    )?;
+    d.set_item(
+        "dec_v_search",
+        PyArray1::from_vec(py, f.dec_v_search).reshape([n_dec, 4])?,
+    )?;
+    d.set_item(
+        "dec_win_targets",
+        PyArray1::from_vec(py, f.dec_win_targets).reshape([n_dec, 4])?,
+    )?;
+    d.set_item(
+        "dec_final_scores",
+        PyArray1::from_vec(py, f.dec_final_scores).reshape([n_dec, 4])?,
+    )?;
+    d.set_item(
+        "dec_final_cat_scores",
+        PyArray1::from_vec(py, f.dec_final_cat_scores).reshape([n_dec, 4, 9])?,
+    )?;
+    d.set_item(
+        "dec_final_cubes",
+        PyArray1::from_vec(py, f.dec_final_cubes).reshape([n_dec, 4])?,
+    )?;
+    d.set_item("dec_turns_left", PyArray1::from_vec(py, f.dec_turns_left))?;
+    d.set_item("dec_game_id", PyArray1::from_vec(py, f.dec_game_id))?;
+
+    d.set_item(
+        "aft_hero_hex",
+        PyArray1::from_vec(py, f.aft_hero_hex).reshape([n_aft, OBS_HEX_COUNT, OBS_HEX_DIM])?,
+    )?;
+    d.set_item(
+        "aft_card_ids",
+        PyArray1::from_vec(py, f.aft_card_ids).reshape([n_aft, OBS_CARD_SLOTS])?,
+    )?;
+    d.set_item(
+        "aft_card_feats",
+        PyArray1::from_vec(py, f.aft_card_feats).reshape([n_aft, OBS_CARD_SLOTS, OBS_CARD_DIM])?,
+    )?;
+    d.set_item(
+        "aft_opp_card_ids",
+        PyArray1::from_vec(py, f.aft_opp_card_ids)
+            .reshape([n_aft, OBS_OPP_COUNT, OBS_OPP_ACTIVE_CARDS])?,
+    )?;
+    d.set_item(
+        "aft_opp_feats",
+        PyArray1::from_vec(py, f.aft_opp_feats).reshape([n_aft, OBS_OPP_COUNT, OBS_OPP_DIM])?,
+    )?;
+    d.set_item(
+        "aft_holes",
+        PyArray1::from_vec(py, f.aft_holes).reshape([n_aft, OBS_HOLE_COUNT, OBS_HOLE_DIM])?,
+    )?;
+    d.set_item(
+        "aft_global_feats",
+        PyArray1::from_vec(py, f.aft_global_feats).reshape([n_aft, OBS_GLOBAL_DIM])?,
+    )?;
+    d.set_item("aft_side_idx", PyArray1::from_vec(py, f.aft_side_idx))?;
+    d.set_item(
+        "aft_active_seats",
+        PyArray1::from_vec(py, f.aft_active_seats),
+    )?;
+    d.set_item(
+        "aft_win_targets",
+        PyArray1::from_vec(py, f.aft_win_targets).reshape([n_aft, 4])?,
+    )?;
+    d.set_item(
+        "aft_final_scores",
+        PyArray1::from_vec(py, f.aft_final_scores).reshape([n_aft, 4])?,
+    )?;
+    d.set_item("aft_game_id", PyArray1::from_vec(py, f.aft_game_id))?;
     Ok(d.unbind())
 }

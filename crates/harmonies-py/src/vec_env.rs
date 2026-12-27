@@ -36,7 +36,7 @@ impl<T> SyncPtr<T> {
 }
 
 #[derive(Clone, Debug)]
-struct ModeMix {
+pub(crate) struct ModeMix {
     player_cdf: [(u8, f64); 4],
     side_cdf: [(BoardSide, f64); 4],
     profile_cdf: [(u8, f64); 5], // 0=base, 1=spirit, 2=arena_b_pulse, 3=crescendo_full, 4=custom
@@ -82,7 +82,7 @@ fn normalize_cdf<T: Copy, const N: usize>(items: &[(T, f64); N]) -> PyResult<[(T
 }
 
 impl ModeMix {
-    fn from_py_dict(dict: &Bound<'_, PyDict>) -> PyResult<Self> {
+    pub(crate) fn from_py_dict(dict: &Bound<'_, PyDict>) -> PyResult<Self> {
         let mut mix = Self::default();
         if let Some(p_obj) = dict.get_item("players")? {
             let p_dict = p_obj.downcast::<PyDict>()?;
@@ -156,7 +156,7 @@ impl ModeMix {
         Ok(mix)
     }
 
-    fn sample(&self, rng: &mut Rng) -> GameConfig {
+    pub(crate) fn sample(&self, rng: &mut Rng) -> GameConfig {
         let u_p = ((rng.next_u64() >> 11) as f64) * (1.0 / ((1u64 << 53) as f64));
         let mut num_players = self.player_cdf[3].0;
         for &(np, c) in &self.player_cdf {
@@ -857,7 +857,7 @@ impl HarmoniesVecEnv {
 }
 
 #[inline]
-fn write_cat_row(dst: &mut [f32], sb: &harmonies_core::ScoreBreakdown) {
+pub(crate) fn write_cat_row(dst: &mut [f32], sb: &harmonies_core::ScoreBreakdown) {
     dst[0] = sb.trees as f32;
     dst[1] = sb.mountains as f32;
     dst[2] = sb.fields as f32;
