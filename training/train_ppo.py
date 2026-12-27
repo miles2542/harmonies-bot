@@ -145,7 +145,7 @@ def masked_value_loss(
 
     if is_solo.any():
         pred = v_logits[:, 0].to(torch.float32)
-        targ = final_scores[:, 0].to(torch.float32) / 150.0
+        targ = targets[:, 0].to(torch.float32)
         sl1 = F.smooth_l1_loss(pred, targ, reduction="none")
         solo_f = is_solo.to(torch.float32)
         total = total + (sl1 * solo_f).sum()
@@ -283,6 +283,26 @@ class PfspPool:
             return ("mirror", -1)
         return ("greedy", -1)
 
+    def sample_snapshot_entry(self, tier: str, rng: random.Random) -> OpponentEntry | None:
+        if tier == "recent" and self.recent:
+            return self.recent[self._sample_from(self.recent, rng)]
+        if tier == "anchor" and self.anchors:
+            return self.anchors[self._sample_from(self.anchors, rng)]
+        if self.recent:
+            return self.recent[self._sample_from(self.recent, rng)]
+        return None
+
+    def update_wr_by_name(self, tier: str, name: str, hero_win: float, alpha: float = 0.05) -> None:
+        if tier == "greedy":
+            self.greedy_ema_wr = (1.0 - alpha) * self.greedy_ema_wr + alpha * hero_win
+            return
+        pool = self.recent if tier == "recent" else self.anchors
+        for e in pool:
+            if e.name == name:
+                e.ema_wr = (1.0 - alpha) * e.ema_wr + alpha * hero_win
+                e.games += 1
+                return
+
     def update_wr(self, tier: str, idx: int, hero_win: float, alpha: float = 0.05) -> None:
         if tier == "recent" and 0 <= idx < len(self.recent):
             e = self.recent[idx]
@@ -382,8 +402,10 @@ class TrainConfig:
     warmup_frac: float = 0.03
     decay_mode: str = "hold"
     min_lr_frac: float = 0.05
-    gamma: float = 0.998
+    gamma: float = 1.0
     gae_lambda: float = 0.95
+    lambda_refill: float = 0.65
+    lambda_round: float = 0.85
     clip_coef: float = 0.2
     ent_coef: float = 0.005
     ent_floor_coef: float = 0.10
@@ -402,6 +424,7 @@ class TrainConfig:
     max_grad_norm: float = 1.0
     weight_decay: float = 1e-4
     pfsp: bool = True
+    pfsp_active_k: int = 4
     snapshot_interval: int = 10
     eval_interval: int = 25
     eval_seeds: int = 20
@@ -424,17 +447,25 @@ class TrainConfig:
     )
 
 
-def _scalar_value_from_heads(
+def _value_vec_from_heads(
     v_logits: torch.Tensor, active_seats: torch.Tensor
 ) -> torch.Tensor:
-    """Extracts hero scalar value from `v_dec_win` or `v_after_win` (prob for 2P-4P, raw for 1P)."""
+    """Returns player-relative value vectors `[B, 4]` (win probs for 2P-4P, raw scalar in col 0 for 1P)."""
     seats = active_seats.long()
     idx = torch.arange(4, device=v_logits.device).unsqueeze(0)
     seat_ok = idx < seats.unsqueeze(1)
     probs = F.softmax(v_logits.to(torch.float32).masked_fill(~seat_ok, MASKED_LOGIT), dim=-1)
-    mp_val = probs[:, 0]
-    solo_val = v_logits[:, 0].to(torch.float32)
-    return torch.where(seats >= 2, mp_val, solo_val)
+    probs = probs * seat_ok.to(torch.float32)
+    solo_vec = torch.zeros_like(probs)
+    solo_vec[:, 0] = v_logits[:, 0].to(torch.float32)
+    return torch.where((seats >= 2).unsqueeze(1), probs, solo_vec)
+
+
+def _scalar_value_from_heads(
+    v_logits: torch.Tensor, active_seats: torch.Tensor
+) -> torch.Tensor:
+    """Extracts hero scalar value from `v_dec_win` or `v_after_win` (prob for 2P-4P, raw for 1P)."""
+    return _value_vec_from_heads(v_logits, active_seats)[:, 0]
 
 
 def train_ppo(cfg: TrainConfig) -> dict[str, Any]:
@@ -457,10 +488,16 @@ def train_ppo(cfg: TrainConfig) -> dict[str, Any]:
     for p in ema_model.parameters():
         p.requires_grad_(False)
 
-    opp_model = HarmoniesNet(cfg.preset).to(device)
-    opp_model.eval()
-    for p in opp_model.parameters():
-        p.requires_grad_(False)
+    active_k = max(1, int(cfg.pfsp_active_k))
+    opp_models: list[HarmoniesNet] = []
+    if cfg.pfsp:
+        for _ in range(active_k):
+            om = HarmoniesNet(cfg.preset).to(device)
+            om.eval()
+            for p in om.parameters():
+                p.requires_grad_(False)
+            opp_models.append(om)
+    active_opp_meta: list[tuple[str, str]] = []  # slot -> (tier, entry_name)
 
     optimizer = torch.optim.AdamW(
         model.parameters(), lr=cfg.lr, weight_decay=cfg.weight_decay
@@ -497,20 +534,47 @@ def train_ppo(cfg: TrainConfig) -> dict[str, Any]:
     if cfg.pfsp:
         pool.add_snapshot(0, model)
 
+    def _refresh_resident_opponents() -> None:
+        active_opp_meta.clear()
+        if not cfg.pfsp or not opp_models:
+            return
+        for slot_i, om in enumerate(opp_models):
+            tier = "recent" if (slot_i % 2 == 0 or not pool.anchors) else "anchor"
+            entry = pool.sample_snapshot_entry(tier, py_rng)
+            if entry is None:
+                break
+            om.load_state_dict(entry.state_dict)
+            active_opp_meta.append((tier, entry.name))
+
+    def _assign_env_opponent(env_i: int, num_p: int) -> None:
+        if not cfg.pfsp or num_p < 2:
+            env_tiers[env_i] = "mirror"
+            env_opp_slots[env_i] = -1
+            env_hero_seats[env_i] = 0
+            return
+        t_name, _ = pool.sample_tier(py_rng)
+        if t_name in ("recent", "anchor") and active_opp_meta:
+            matching = [s for s, (tr, _) in enumerate(active_opp_meta) if tr == t_name]
+            slot = py_rng.choice(matching) if matching else py_rng.randrange(len(active_opp_meta))
+            env_tiers[env_i] = active_opp_meta[slot][0]
+            env_opp_slots[env_i] = slot
+            env_hero_seats[env_i] = py_rng.randrange(num_p)
+        elif t_name == "greedy":
+            env_tiers[env_i] = "greedy"
+            env_opp_slots[env_i] = -1
+            env_hero_seats[env_i] = py_rng.randrange(num_p)
+        else:
+            env_tiers[env_i] = "mirror"
+            env_opp_slots[env_i] = -1
+            env_hero_seats[env_i] = 0
+
+    _refresh_resident_opponents()
     env_tiers: list[str] = ["mirror"] * n_envs
-    env_opp_idxs: list[int] = [-1] * n_envs
+    env_opp_slots: list[int] = [-1] * n_envs
     env_hero_seats = np.zeros(n_envs, dtype=np.int32)
     env_np = env.env_num_players()
     for i in range(n_envs):
-        if cfg.pfsp and env_np[i] >= 2:
-            t_name, o_idx = pool.sample_tier(py_rng)
-            env_tiers[i] = t_name
-            env_opp_idxs[i] = o_idx
-            env_hero_seats[i] = py_rng.randrange(int(env_np[i]))
-        else:
-            env_tiers[i] = "mirror"
-            env_opp_idxs[i] = -1
-            env_hero_seats[i] = 0
+        _assign_env_opponent(i, int(env_np[i]))
 
     cur_obs = _alloc_obs_np(n_envs)
     step_buf = _alloc_step_np(n_envs)
@@ -523,11 +587,13 @@ def train_ppo(cfg: TrainConfig) -> dict[str, Any]:
     rb_actions = np.zeros((t_steps, n_envs), dtype=np.int64)
     rb_logp = np.zeros((t_steps, n_envs), dtype=np.float32)
     rb_val = np.zeros((t_steps, n_envs), dtype=np.float32)
+    rb_val_vec = np.zeros((t_steps, n_envs, 4), dtype=np.float32)
     rb_hero_mask = np.zeros((t_steps, n_envs), dtype=np.bool_)
     rb_active_player = np.zeros((t_steps, n_envs), dtype=np.int32)
     rb_done = np.zeros((t_steps, n_envs), dtype=np.uint8)
     rb_has_after = np.zeros((t_steps, n_envs), dtype=np.uint8)
     rb_after_val = np.zeros((t_steps, n_envs), dtype=np.float32)
+    rb_after_val_vec = np.zeros((t_steps, n_envs, 4), dtype=np.float32)
     rb_after_seat = np.zeros((t_steps, n_envs), dtype=np.int32)
 
     rb_after_obs = {
@@ -574,6 +640,8 @@ def train_ppo(cfg: TrainConfig) -> dict[str, Any]:
             pg["lr"] = lr_now
 
         model.eval()
+        if cfg.pfsp and update_idx > 1:
+            _refresh_resident_opponents()
         episodes_finished = 0
         ep_scores_sum = 0.0
 
@@ -586,7 +654,7 @@ def train_ppo(cfg: TrainConfig) -> dict[str, Any]:
 
                 hero_mask_t = np.zeros(n_envs, dtype=np.bool_)
                 greedy_idxs: list[int] = []
-                opp_groups: dict[tuple[str, int], list[int]] = {}
+                opp_groups: dict[int, list[int]] = {}
                 for i in range(n_envs):
                     tier = env_tiers[i]
                     if tier == "mirror" or int(ap[i]) == int(env_hero_seats[i]):
@@ -594,7 +662,11 @@ def train_ppo(cfg: TrainConfig) -> dict[str, Any]:
                     elif tier == "greedy":
                         greedy_idxs.append(i)
                     else:
-                        opp_groups.setdefault((tier, env_opp_idxs[i]), []).append(i)
+                        slot = env_opp_slots[i]
+                        if 0 <= slot < len(active_opp_meta):
+                            opp_groups.setdefault(slot, []).append(i)
+                        else:
+                            hero_mask_t[i] = True
 
                 rb_hero_mask[t] = hero_mask_t
 
@@ -608,31 +680,30 @@ def train_ppo(cfg: TrainConfig) -> dict[str, Any]:
                 probs = log_probs.exp()
                 sampled = torch.multinomial(probs, num_samples=1).squeeze(-1)
                 chosen_logp = log_probs.gather(1, sampled.unsqueeze(-1)).squeeze(-1)
-                vals = _scalar_value_from_heads(out["v_dec_win"], obs_t["active_seats"])
+                val_vecs_rel = (
+                    _value_vec_from_heads(out["v_dec_win"], obs_t["active_seats"])
+                    .cpu()
+                    .numpy()
+                    .astype(np.float32)
+                )
 
                 actions_np = sampled.cpu().numpy().astype(np.uint16)
                 logp_np = chosen_logp.cpu().numpy().astype(np.float32)
-                val_np = vals.cpu().numpy().astype(np.float32)
+                val_np = val_vecs_rel[:, 0]
 
-                # Override non-hero opponent actions for greedy / PFSP snapshots.
+                # Override non-hero opponent actions using resident GPU PFSP slots (zero load_state_dict per step).
                 if greedy_idxs:
                     g_arr = np.asarray(greedy_idxs, dtype=np.int64)
                     g_acts = env.select_greedy_actions(g_arr)
                     actions_np[g_arr] = g_acts
 
-                for (tier, o_idx), idxs in opp_groups.items():
-                    entry = (
-                        pool.recent[o_idx]
-                        if tier == "recent"
-                        else pool.anchors[o_idx]
-                    )
-                    opp_model.load_state_dict(entry.state_dict)
+                for slot, idxs in opp_groups.items():
                     idx_arr = np.asarray(idxs, dtype=np.int64)
                     o_obs = _obs_np_to_torch(cur_obs, device, indices=idx_arr)
                     with torch.amp.autocast(
                         device.type, enabled=amp_enabled, dtype=amp_dtype
                     ):
-                        o_out = opp_model(**o_obs, return_aux=False)
+                        o_out = opp_models[slot](**o_obs, return_aux=False)
                     o_probs = F.softmax(o_out["policy_logits"].to(torch.float32), dim=-1)
                     o_acts = torch.multinomial(o_probs, num_samples=1).squeeze(-1)
                     actions_np[idx_arr] = o_acts.cpu().numpy().astype(np.uint16)
@@ -640,6 +711,10 @@ def train_ppo(cfg: TrainConfig) -> dict[str, Any]:
                 rb_actions[t] = actions_np.astype(np.int64)
                 rb_logp[t] = logp_np
                 rb_val[t] = val_np
+                for i in range(n_envs):
+                    rb_val_vec[t, i] = _rotate_rel_to_abs(
+                        val_vecs_rel[i], int(ap[i]), int(cur_obs["active_seats"][i])
+                    )
 
                 env.step_into(actions_np, **cur_obs, **step_buf)
 
@@ -666,10 +741,19 @@ def train_ppo(cfg: TrainConfig) -> dict[str, Any]:
                         device.type, enabled=amp_enabled, dtype=amp_dtype
                     ):
                         a_out = model(**a_obs_t, action_mask=None, mask_illegal=False, return_aux=False)
-                    a_vals = _scalar_value_from_heads(
-                        a_out["v_after_win"], a_obs_t["active_seats"]
+                    a_vecs_rel = (
+                        _value_vec_from_heads(a_out["v_after_win"], a_obs_t["active_seats"])
+                        .cpu()
+                        .numpy()
+                        .astype(np.float32)
                     )
-                    rb_after_val[t, after_idxs] = a_vals.cpu().numpy().astype(np.float32)
+                    rb_after_val[t, after_idxs] = a_vecs_rel[:, 0]
+                    for j, env_idx in enumerate(after_idxs):
+                        rb_after_val_vec[t, env_idx] = _rotate_rel_to_abs(
+                            a_vecs_rel[j],
+                            int(step_buf["afterstate_seat"][env_idx]),
+                            int(step_buf["after_active_seats"][env_idx]),
+                        )
 
                 done_idxs = np.flatnonzero(step_buf["done"])
                 if len(done_idxs) > 0:
@@ -679,35 +763,33 @@ def train_ppo(cfg: TrainConfig) -> dict[str, Any]:
                         np_prev = int(rb_obs["active_seats"][t, idx])
                         hs = int(env_hero_seats[idx])
                         if np_prev >= 2 and env_tiers[idx] != "mirror":
-                            pool.update_wr(
-                                env_tiers[idx],
-                                env_opp_idxs[idx],
-                                float(step_buf["win_targets"][idx, hs]),
-                            )
+                            if env_tiers[idx] == "greedy":
+                                pool.update_wr_by_name(
+                                    "greedy", "", float(step_buf["win_targets"][idx, hs])
+                                )
+                            else:
+                                slot = env_opp_slots[idx]
+                                if 0 <= slot < len(active_opp_meta):
+                                    tr, ename = active_opp_meta[slot]
+                                    pool.update_wr_by_name(
+                                        tr, ename, float(step_buf["win_targets"][idx, hs])
+                                    )
                         ep_scores_sum += float(step_buf["final_scores"][idx, :np_prev].mean())
-                        if cfg.pfsp and env_np_new[idx] >= 2:
-                            t_name, o_idx = pool.sample_tier(py_rng)
-                            env_tiers[idx] = t_name
-                            env_opp_idxs[idx] = o_idx
-                            env_hero_seats[idx] = py_rng.randrange(int(env_np_new[idx]))
-                        else:
-                            env_tiers[idx] = "mirror"
-                            env_opp_idxs[idx] = -1
-                            env_hero_seats[idx] = 0
+                        _assign_env_opponent(int(idx), int(env_np_new[idx]))
 
-            # Bootstrap value for trailing incomplete episodes.
+            # Full 4-seat bootstrap value vectors for trailing incomplete episodes.
             next_obs_t = _obs_np_to_torch(cur_obs, device)
             with torch.amp.autocast(device.type, enabled=amp_enabled, dtype=amp_dtype):
                 next_out = model(**next_obs_t, return_aux=False)
-            next_val_np = (
-                _scalar_value_from_heads(next_out["v_dec_win"], next_obs_t["active_seats"])
+            next_val_vecs_rel = (
+                _value_vec_from_heads(next_out["v_dec_win"], next_obs_t["active_seats"])
                 .cpu()
                 .numpy()
                 .astype(np.float32)
             )
             next_ap = env.active_players()
 
-        # Backward pass: Afterstate-GAE + player-relative terminal target propagation.
+        # Backward pass: Afterstate-GAE + full-vector TD(lambda) value targets + terminal aux targets.
         adv_np = np.zeros((t_steps, n_envs), dtype=np.float32)
         has_term_target = np.zeros((t_steps, n_envs), dtype=np.bool_)
         dec_win_targ = np.zeros((t_steps, n_envs, 4), dtype=np.float32)
@@ -718,12 +800,16 @@ def train_ppo(cfg: TrainConfig) -> dict[str, Any]:
 
         aft_win_targ = np.zeros((t_steps, n_envs, 4), dtype=np.float32)
         aft_score_targ = np.zeros((t_steps, n_envs, 4), dtype=np.float32)
-        aft_has_target = np.zeros((t_steps, n_envs), dtype=np.bool_)
+        aft_has_val = np.zeros((t_steps, n_envs), dtype=np.bool_)
+        aft_has_term = np.zeros((t_steps, n_envs), dtype=np.bool_)
 
         for i in range(n_envs):
             gae_by_seat = np.zeros(4, dtype=np.float32)
-            next_v_by_seat = np.full(4, 0.5, dtype=np.float32)
-            next_v_by_seat[int(next_ap[i])] = float(next_val_np[i])
+            next_v_abs = _rotate_rel_to_abs(
+                next_val_vecs_rel[i], int(next_ap[i]), int(cur_obs["active_seats"][i])
+            )
+            next_v_by_seat = next_v_abs.copy()
+            v_targ_abs = next_v_abs.copy()
 
             cur_has_term = False
             cur_win = np.zeros(4, dtype=np.float32)
@@ -745,14 +831,18 @@ def train_ppo(cfg: TrainConfig) -> dict[str, Any]:
                     cur_cubes = rb_term_cubes[t, i].copy()
                     cur_turns_rem = 0.0
                     gae_by_seat.fill(0.0)
+                    v_targ_abs.fill(0.0)
+                    next_v_by_seat.fill(0.0)
                     for s in range(np_t):
-                        next_v_by_seat[s] = (
-                            cur_win[s] if np_t >= 2 else (cur_scores[0] / 150.0)
-                        )
+                        tv = cur_win[s] if np_t >= 2 else (cur_scores[0] / 150.0)
+                        next_v_by_seat[s] = tv
+                        v_targ_abs[s] = tv
+
+                # 100% of decision rows receive full-vector TD(lambda) value supervision.
+                dec_win_targ[t, i] = _rotate_abs_to_rel(v_targ_abs, ap_t, np_t)
 
                 if cur_has_term:
                     has_term_target[t, i] = True
-                    dec_win_targ[t, i] = _rotate_abs_to_rel(cur_win, ap_t, np_t)
                     dec_score_targ[t, i] = _rotate_abs_to_rel(cur_scores, ap_t, np_t)
                     for r in range(np_t):
                         abs_s = (ap_t + r) % np_t
@@ -760,26 +850,33 @@ def train_ppo(cfg: TrainConfig) -> dict[str, Any]:
                         dec_cube_targ[t, i, r] = cur_cubes[abs_s]
                     dec_turns_left[t, i] = cur_turns_rem
 
-                    if rb_has_after[t, i] != 0:
-                        aft_s = int(rb_after_seat[t, i])
-                        aft_has_target[t, i] = True
-                        aft_win_targ[t, i] = _rotate_abs_to_rel(cur_win, aft_s, np_t)
+                has_aft_t = rb_has_after[t, i] != 0
+                if has_aft_t:
+                    aft_s = int(rb_after_seat[t, i])
+                    aft_has_val[t, i] = True
+                    aft_win_targ[t, i] = _rotate_abs_to_rel(v_targ_abs, aft_s, np_t)
+                    if cur_has_term:
+                        aft_has_term[t, i] = True
                         aft_score_targ[t, i] = _rotate_abs_to_rel(cur_scores, aft_s, np_t)
                         cur_turns_rem += 1.0
+                    if not done_t:
+                        # Blend full-vector value target across turn/refill boundary.
+                        v_targ_abs = (
+                            (1.0 - cfg.lambda_round) * rb_after_val_vec[t, i]
+                            + cfg.lambda_round * v_targ_abs
+                        )
 
                 # Afterstate-GAE backup for active player `ap_t`.
                 if done_t:
                     r_t = cur_win[ap_t] if np_t >= 2 else (cur_scores[0] / 150.0)
                     delta = r_t - rb_val[t, i]
                     gae_by_seat[ap_t] = delta
-                elif rb_has_after[t, i] != 0:
-                    # Bridge turn boundary through pre-refill afterstate V_after.
+                elif has_aft_t and int(rb_after_seat[t, i]) == ap_t:
                     v_after = float(rb_after_val[t, i])
                     delta_dec = cfg.gamma * v_after - rb_val[t, i]
                     delta_aft = cfg.gamma * next_v_by_seat[ap_t] - v_after
-                    gae_by_seat[ap_t] = (
-                        delta_dec
-                        + cfg.gamma * cfg.gae_lambda * (delta_aft + cfg.gamma * cfg.gae_lambda * gae_by_seat[ap_t])
+                    gae_by_seat[ap_t] = delta_dec + cfg.gamma * cfg.lambda_refill * (
+                        delta_aft + cfg.gamma * cfg.gae_lambda * gae_by_seat[ap_t]
                     )
                 else:
                     delta = cfg.gamma * next_v_by_seat[ap_t] - rb_val[t, i]
@@ -809,8 +906,8 @@ def train_ppo(cfg: TrainConfig) -> dict[str, Any]:
             h_adv = flat_adv[flat_hero_mask]
             flat_adv = (flat_adv - h_adv.mean()) / (h_adv.std(unbiased=False) + 1e-8)
 
-        # Compact afterstate batch (only rows with has_afterstate & terminal target).
-        aft_valid_flat = aft_has_target.reshape(batch_size)
+        # Compact afterstate batch (all captured afterstates receive V_after; terminal-labeled ones also get PMF).
+        aft_valid_flat = aft_has_val.reshape(batch_size)
         aft_idxs = np.flatnonzero(aft_valid_flat)
         n_aft = len(aft_idxs)
         if n_aft > 0:
@@ -820,10 +917,12 @@ def train_ppo(cfg: TrainConfig) -> dict[str, Any]:
             }
             aft_win_t = torch.from_numpy(aft_win_targ.reshape(batch_size, 4)[aft_idxs]).to(device)
             aft_score_t = torch.from_numpy(aft_score_targ.reshape(batch_size, 4)[aft_idxs]).to(device)
+            aft_has_term_t = torch.from_numpy(aft_has_term.reshape(batch_size)[aft_idxs]).to(device)
         else:
             aft_obs_t = {}
             aft_win_t = torch.empty((0, 4), device=device)
             aft_score_t = torch.empty((0, 4), device=device)
+            aft_has_term_t = torch.empty((0,), device=device, dtype=torch.bool)
 
         # Precompute EMA policy log_probs once before update epochs (no grad).
         with torch.no_grad():
@@ -905,15 +1004,16 @@ def train_ppo(cfg: TrainConfig) -> dict[str, Any]:
                 hero_f = mb_hero.to(torch.float32)
                 kl_ema = (kl_per_row * hero_f).sum() / hero_f.sum().clamp_min(1.0)
 
-                # Decision value + Score-PMF losses.
+                # Decision value (100% of rows via TD-lambda) + Score-PMF (terminal-labeled rows).
+                all_valid = torch.ones((mb.shape[0],), device=device, dtype=torch.bool)
                 v_dec_loss = masked_value_loss(
-                    out["v_dec_win"], mb_win, mb_obs["active_seats"], mb_score, mb_term
+                    out["v_dec_win"], mb_win, mb_obs["active_seats"], mb_score, all_valid
                 )
                 pmf_dec_loss = masked_pmf_loss(
                     out["pmf_dec"], mb_score, mb_obs["active_seats"], mb_term
                 )
 
-                # Afterstate value + Score-PMF losses.
+                # Afterstate value (all captured afterstates) + Score-PMF (terminal-labeled afterstates).
                 if n_aft > 0 and aft_perm is not None and aft_cursor < n_aft:
                     a_idx = aft_perm[aft_cursor : aft_cursor + aft_mb_size]
                     aft_cursor += aft_mb_size
@@ -934,7 +1034,7 @@ def train_ppo(cfg: TrainConfig) -> dict[str, Any]:
                         a_out["pmf_after"],
                         aft_score_t[a_idx],
                         a_mb_obs["active_seats"],
-                        a_valid,
+                        aft_has_term_t[a_idx],
                     )
                 else:
                     v_aft_loss = torch.zeros((), device=device)

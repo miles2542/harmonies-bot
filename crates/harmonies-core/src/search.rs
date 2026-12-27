@@ -357,17 +357,18 @@ impl SearchSession {
         encode_obs_v1_into(&state, cfg.use_canonical_mask, false, &mut obs);
         net.forward_into(&obs, true, &mut scratch, &mut out);
         let root_v = eval_value_vec(&state, &out, false);
-        let mut root_logits = out.policy_logits;
+        let root_logits = out.policy_logits;
+        let mut select_logits = root_logits;
 
         let mut gumbel_rng = Rng::new(seed ^ 0x517c_c1b7_2722_0a95);
         if cfg.add_gumbel_noise {
             for a in root_mask.iter() {
-                root_logits[a as usize] += sample_gumbel(&mut gumbel_rng);
+                select_logits[a as usize] += sample_gumbel(&mut gumbel_rng);
             }
         }
 
         let root_actions =
-            select_pruned_children(&root_mask, &root_logits, cfg.max_root_children, true);
+            select_pruned_children(&root_mask, &select_logits, cfg.max_root_children, true);
 
         let num_worlds = cfg.num_worlds.max(1);
         let mut worlds = Vec::with_capacity(num_worlds as usize);
@@ -625,31 +626,12 @@ impl SearchSession {
 
         let total_visits: u32 = agg_visits.iter().sum();
         let mut weighted_q_sum = self.root_v[hero];
-        let mut visited_qs: Vec<f32> = Vec::new();
         for i in 0..num_root {
             if agg_visits[i] > 0 {
                 weighted_q_sum += agg_w_hero[i];
-                visited_qs.push(agg_w_hero[i] / (agg_visits[i] as f32));
             }
         }
         let v_mix = weighted_q_sum / (1.0 + total_visits as f32);
-
-        // Compute advantage standardization over visited actions.
-        let std_adv = if visited_qs.len() >= 2 {
-            let mean: f32 =
-                visited_qs.iter().map(|&q| q - v_mix).sum::<f32>() / (visited_qs.len() as f32);
-            let var: f32 = visited_qs
-                .iter()
-                .map(|&q| {
-                    let d = (q - v_mix) - mean;
-                    d * d
-                })
-                .sum::<f32>()
-                / (visited_qs.len() as f32);
-            var.sqrt().max(0.01)
-        } else {
-            1.0
-        };
 
         // Map action -> completed Q for root edges
         let mut q_by_action = [v_mix; NUM_ACTIONS];
@@ -659,12 +641,12 @@ impl SearchSession {
             }
         }
 
-        // Compute legal_softmax(prior_logits + c_scale * (Q_completed - v_mix) / std_adv)
+        // Compute legal_softmax(raw_prior_logits + c_scale * (Q_completed - v_mix))
         let mut completed_q_policy = [0.0f32; NUM_ACTIONS];
         let mut max_l = f32::NEG_INFINITY;
         for a in self.root_mask.iter() {
             let adv = q_by_action[a as usize] - v_mix;
-            let l = self.root_logits[a as usize] + self.cfg.c_scale * adv / std_adv;
+            let l = self.root_logits[a as usize] + self.cfg.c_scale * adv;
             if l > max_l {
                 max_l = l;
             }
@@ -672,7 +654,7 @@ impl SearchSession {
         let mut sum_exp = 0.0f32;
         for a in self.root_mask.iter() {
             let adv = q_by_action[a as usize] - v_mix;
-            let l = self.root_logits[a as usize] + self.cfg.c_scale * adv / std_adv;
+            let l = self.root_logits[a as usize] + self.cfg.c_scale * adv;
             let p = (l - max_l).exp();
             completed_q_policy[a as usize] = p;
             sum_exp += p;

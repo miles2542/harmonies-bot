@@ -14,6 +14,7 @@ from training.export_weights import export_hrm1_bytes
 from training.model import HarmoniesNet
 from training.train_ppo import (
     TrainConfig,
+    _value_vec_from_heads,
     compute_masked_ppo_policy_loss,
     compute_wsd_lr,
     hl_gauss_targets,
@@ -125,6 +126,42 @@ def test_rust_search_and_arena_determinism_and_completed_q_policy() -> None:
         base_seed=42,
     )
     assert arena["hero_win_rate"] > 0.90
+
+
+def test_value_vec_bootstrap_and_incomplete_rollout_value_supervision(tmp_path: Path) -> None:
+    logits = torch.tensor(
+        [[1.2, -0.4, 0.3, 9.0], [0.85, 5.0, -2.0, 3.0], [0.2, 0.5, -0.1, 0.9]],
+        dtype=torch.float32,
+    )
+    seats = torch.tensor([2, 1, 4], dtype=torch.uint8)
+    vecs = _value_vec_from_heads(logits, seats)
+    assert vecs.shape == (3, 4)
+    assert math.isclose(vecs[0, :2].sum().item(), 1.0, abs_tol=1e-5)
+    assert vecs[0, 2:].abs().max().item() == 0.0
+    assert math.isclose(vecs[1, 0].item(), 0.85, abs_tol=1e-5)
+    assert vecs[1, 1:].abs().max().item() == 0.0
+    assert math.isclose(vecs[2].sum().item(), 1.0, abs_tol=1e-5)
+
+    # Very short rollout (8 steps) where 0 episodes finish must still train v_dec & v_after via TD(lambda).
+    cfg = TrainConfig(
+        preset="base",
+        device="cpu",
+        amp=False,
+        seed=13,
+        num_envs=8,
+        num_steps=8,
+        total_steps=64,
+        update_epochs=1,
+        minibatch_size=32,
+        pfsp=True,
+        eval_interval=0,
+        out_dir=str(tmp_path / "short_td"),
+    )
+    summary = train_ppo(cfg)
+    row = summary["last_metrics"]
+    assert row["episodes_finished"] == 0
+    assert row["v_dec_loss"] > 0.0 and math.isfinite(row["v_dec_loss"])
+    assert math.isfinite(row["v_after_loss"])
 
 
 def test_end_to_end_cpu_ppo_smoke_run(tmp_path: Path) -> None:
