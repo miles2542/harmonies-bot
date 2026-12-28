@@ -9,7 +9,7 @@ use crate::board::{
 };
 use crate::cards::{
     get_card, legal_cube_hexes_mask, ActiveCard, CardKind, NUM_ANIMAL_CARDS, NUM_PULSE_CARDS,
-    NUM_SPIRIT_CARDS, NUM_WHISPER_CARDS, TRANSIENT_STATE_CARDS_MASK,
+    NUM_SPIRIT_CARDS, NUM_WHISPER_CARDS,
 };
 use crate::geometry::{BoardSide, MAX_HEXES};
 use crate::scoring::{score_player, ScoreBreakdown};
@@ -508,22 +508,26 @@ impl GameState {
     /// True when placing a token from hand could cover a transient stack state
     /// (`Mountain1`, `Mountain2`, `Trunk1`, `Trunk2`, or `Red1`) required by an active or
     /// potentially draftable pattern card.
+    ///
+    /// Checked per transient state against the actual covering colors in `hand_tokens` and
+    /// unlocked stacks on the active player's board, so non-conflicting colors keep full
+    /// canonical token-ordering reduction without blocking any legal move sequence.
     #[inline]
     pub fn has_cube_interleave_risk(&self) -> bool {
-        if self.hand_tokens[Color::Grey as usize] == 0
-            && self.hand_tokens[Color::Brown as usize] == 0
-            && self.hand_tokens[Color::Green as usize] == 0
-            && self.hand_tokens[Color::Red as usize] == 0
-        {
+        let g = self.hand_tokens[Color::Grey as usize];
+        let br = self.hand_tokens[Color::Brown as usize];
+        let gr = self.hand_tokens[Color::Green as usize];
+        let r = self.hand_tokens[Color::Red as usize];
+        if g == 0 && br == 0 && gr == 0 && r == 0 {
             return false;
         }
         let p = &self.players[self.active_player as usize];
-        let mut reachable_cards = 0u64;
+        let mut req_transient = 0u8;
         let mut i = 0;
         while i < 4 {
             let ac = p.active_cards[i];
             if ac.card_id != 0 && ac.card_id <= 62 && ac.remaining_cubes > 0 {
-                reachable_cards |= 1u64 << (ac.card_id - 1);
+                req_transient |= get_card(ac.card_id).transient_states_mask;
             }
             i += 1;
         }
@@ -531,16 +535,71 @@ impl GameState {
             && (p.unfinished_cards() < 4 || p.has_one_cube_active_card() || p.has_unbuilt_sanctuary());
         if can_draft_later {
             let nr = self.config.num_river();
-            let mut r = 0;
-            while r < nr {
-                let cid = self.river[r];
+            let mut rv = 0;
+            while rv < nr {
+                let cid = self.river[rv];
                 if cid != 0 && cid <= 62 {
-                    reachable_cards |= 1u64 << (cid - 1);
+                    req_transient |= get_card(cid).transient_states_mask;
                 }
-                r += 1;
+                rv += 1;
             }
         }
-        (reachable_cards & TRANSIENT_STATE_CARDS_MASK) != 0
+        if req_transient == 0 {
+            return false;
+        }
+
+        // Scan unlocked occupied hexes on the active player's board for existing transient states.
+        let mut board_t = 0u8;
+        let mut occ = p.board.occupied_mask() & !p.board.any_cube_mask();
+        while occ != 0 {
+            let hx = occ.trailing_zeros() as u8;
+            occ &= occ - 1;
+            match p.board.state_raw(hx) {
+                x if x == StackState::Mountain1 as u8 => board_t |= 1u8 << 0,
+                x if x == StackState::Mountain2 as u8 => board_t |= 1u8 << 1,
+                x if x == StackState::Trunk1 as u8 => board_t |= 1u8 << 2,
+                x if x == StackState::Trunk2 as u8 => board_t |= 1u8 << 3,
+                x if x == StackState::Red1 as u8 => board_t |= 1u8 << 4,
+                _ => {}
+            }
+        }
+
+        // Bit 0: Mountain1 (covered by Grey or Red; created by Grey)
+        if (req_transient & (1u8 << 0)) != 0
+            && (g > 0 || r > 0)
+            && ((board_t & (1u8 << 0)) != 0 || g >= 2 || (g >= 1 && r >= 1))
+        {
+            return true;
+        }
+        // Bit 1: Mountain2 (covered by Grey; created by Grey on Mountain1 or 2x Grey)
+        if (req_transient & (1u8 << 1)) != 0
+            && g > 0
+            && ((board_t & (1u8 << 1)) != 0 || ((board_t & (1u8 << 0)) != 0 && g >= 2) || g >= 3)
+        {
+            return true;
+        }
+        // Bit 2: Trunk1 (covered by Brown, Green, or Red; created by Brown)
+        if (req_transient & (1u8 << 2)) != 0
+            && (br > 0 || gr > 0 || r > 0)
+            && ((board_t & (1u8 << 2)) != 0 || br >= 2 || (br >= 1 && (gr >= 1 || r >= 1)))
+        {
+            return true;
+        }
+        // Bit 3: Trunk2 (covered by Green; created by Brown on Trunk1 or 2x Brown)
+        if (req_transient & (1u8 << 3)) != 0
+            && gr > 0
+            && ((board_t & (1u8 << 3)) != 0 || ((board_t & (1u8 << 2)) != 0 && br >= 1) || br >= 2)
+        {
+            return true;
+        }
+        // Bit 4: Red1 (covered by Red; created by Red)
+        if (req_transient & (1u8 << 4)) != 0
+            && r > 0
+            && ((board_t & (1u8 << 4)) != 0 || r >= 2)
+        {
+            return true;
+        }
+        false
     }
 
     /// Full exact legal action mask matching BGA micro-steps.
@@ -1237,6 +1296,110 @@ impl GameState {
             }
         }
         h
+    }
+
+    /// 128-bit deterministic observation-equivalence hash for NN evaluation caching.
+    ///
+    /// Includes all fields that affect `ObsV1` tensors (including `discarded_tokens`) and
+    /// excludes canonicalization-only fields (`last_placed_key`, `emptied_hole`) that do
+    /// not affect unmasked network outputs.
+    pub fn obs_hash_128(&self) -> (u64, u64) {
+        let header = (self.config.num_players as u64)
+            | ((self.config.side as u64) << 4)
+            | ((self.config.nature_spirit as u64) << 8)
+            | ((self.config.pulse as u64) << 9)
+            | ((self.config.whispers as u64) << 10)
+            | ((self.config.sanctuaries as u64) << 11)
+            | ((self.phase as u64) << 12)
+            | ((self.active_player as u64) << 16)
+            | ((self.starting_player as u64) << 20)
+            | ((self.round as u64) << 24)
+            | ((self.picked_group as u64) << 40)
+            | ((self.drafted_this_turn as u64) << 41)
+            | ((self.drafted_sanctuary_this_turn as u64) << 42)
+            | ((self.last_round_triggered as u64) << 43);
+        let mut h1 = mix64(header);
+        let mut h2 = mix64(header ^ 0xa076_1d64_78bd_642f);
+
+        let d1 = self.deck_mask.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        h1 ^= mix64(d1);
+        h2 ^= mix64(self.deck_mask.rotate_left(19) ^ 0xe703_7ed1_a0b4_28db);
+        let sd = self.sanctuary_deck_mask as u64;
+        h1 ^= mix64(sd ^ 0x4242_1337_cafe_f00d);
+        h2 ^= mix64(sd.wrapping_mul(0x8ebc_6af0_9c88_c6e3));
+
+        let mut bag_word = 0u64;
+        let mut hand_word = 0u64;
+        let mut disc_word = 0u64;
+        for c in 0..NUM_COLORS {
+            bag_word |= (self.bag[c] as u64) << (c * 8);
+            hand_word |= (self.hand_tokens[c] as u64) << (c * 8);
+            disc_word |= (self.discarded_tokens[c] as u64) << (c * 8);
+        }
+        h1 ^= mix64(bag_word ^ 0x1111_2222_3333_4444);
+        h2 ^= mix64(bag_word.rotate_left(13) ^ 0x5899_65cc_7537_4cc3);
+        h1 ^= mix64(hand_word ^ 0x5555_6666_7777_8888);
+        h2 ^= mix64(hand_word.rotate_left(29) ^ 0x1d8e_4e27_c47d_124f);
+        h1 ^= mix64(disc_word ^ 0x3c6e_f372_fe94_f82b);
+        h2 ^= mix64(disc_word.rotate_left(7) ^ 0xbb67_ae85_84ca_a73b);
+
+        let mut river_word = 0u64;
+        for r in 0..MAX_RIVER {
+            river_word |= (self.river[r] as u64) << (r * 8);
+        }
+        for s in 0..MAX_SANCTUARY_RIVER {
+            river_word |= (self.sanctuary_river[s] as u64) << ((MAX_RIVER + s) * 8);
+        }
+        h1 ^= mix64(river_word ^ 0x9999_aaaa_bbbb_cccc);
+        h2 ^= mix64(river_word.rotate_left(23) ^ 0xa54f_f53a_5f1d_36f1);
+
+        for hole in 0..MAX_HOLES {
+            let hw = (self.central_holes[hole][0] as u64)
+                | ((self.central_holes[hole][1] as u64) << 8)
+                | ((self.central_holes[hole][2] as u64) << 16);
+            let salt = (hole as u64 + 1).wrapping_mul(0xd1b5_4a32_d192_ed03);
+            h1 ^= mix64(hw ^ salt);
+            h2 ^= mix64(hw.rotate_left(11) ^ salt.rotate_left(31));
+        }
+
+        let hex_count = self.config.side.hex_count();
+        for p_idx in 0..self.config.num_players as usize {
+            let p = &self.players[p_idx];
+            let psalt = (p_idx as u64 + 1).wrapping_mul(0x94d0_49bb_1331_11eb);
+            let mut meta = (p.completed_animal_points as u64)
+                | ((p.completed_animal_count as u64) << 16)
+                | ((p.animal_cubes_placed as u64) << 24)
+                | ((p.sanctuary_cubes_stored as u64) << 32)
+                | ((p.completed_sanctuary_colors_mask as u64) << 40)
+                | ((p.spirit_card as u64) << 48)
+                | ((p.spirit_settled as u64) << 56);
+            h1 ^= mix64(meta ^ psalt);
+            h2 ^= mix64(meta.rotate_left(17) ^ psalt.rotate_left(37));
+            let opt_meta = (p.spirit_options[0] as u64) | ((p.spirit_options[1] as u64) << 8);
+            h1 ^= mix64(opt_meta ^ psalt.rotate_left(7));
+            h2 ^= mix64(opt_meta.wrapping_mul(0x2545_f491_4f6c_dd1d) ^ psalt);
+            meta = 0;
+            for s in 0..4 {
+                meta |= (p.active_cards[s].card_id as u64) << (s * 16);
+                meta |= (p.active_cards[s].remaining_cubes as u64) << (s * 16 + 8);
+            }
+            h1 ^= mix64(meta ^ psalt.rotate_left(17));
+            h2 ^= mix64(meta.rotate_left(25) ^ psalt.rotate_left(43));
+            let mut occ = p.board.occupied_mask();
+            while occ != 0 {
+                let hx = occ.trailing_zeros() as usize;
+                occ &= occ - 1;
+                if hx < hex_count {
+                    let v = (p.board.state_raw(hx as u8) as u64)
+                        | ((p.board.has_animal_cube(hx as u8) as u64) << 6)
+                        | ((p.board.has_whisper_cube(hx as u8) as u64) << 7);
+                    let w = v | ((hx as u64) << 8);
+                    h1 ^= mix64(w ^ psalt.rotate_left((hx as u32) & 31));
+                    h2 ^= mix64(w.wrapping_mul(0xbf58_476d_1ce4_e5b9) ^ psalt.rotate_left(((hx as u32) + 13) & 31));
+                }
+            }
+        }
+        (h1, h2)
     }
 }
 

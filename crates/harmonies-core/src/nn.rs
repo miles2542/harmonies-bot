@@ -378,6 +378,36 @@ fn dot_slice(a: &[f32], b: &[f32], avx2: bool) -> f32 {
 
 #[inline]
 #[allow(unsafe_code)]
+fn softmax_inplace(scores: &mut [f32], avx2: bool) {
+    #[cfg(target_arch = "x86_64")]
+    if avx2 {
+        unsafe { crate::nn_simd::softmax_inplace_avx2(scores) };
+        return;
+    }
+    let _ = avx2;
+    if scores.is_empty() {
+        return;
+    }
+    let mut max_s = f32::NEG_INFINITY;
+    for &v in scores.iter() {
+        if v > max_s {
+            max_s = v;
+        }
+    }
+    let mut sum_exp = 0.0f32;
+    for v in scores.iter_mut() {
+        let e = (*v - max_s).exp();
+        *v = e;
+        sum_exp += e;
+    }
+    let inv = 1.0f32 / sum_exp;
+    for v in scores.iter_mut() {
+        *v *= inv;
+    }
+}
+
+#[inline]
+#[allow(unsafe_code)]
 fn axpy_slice(dst: &mut [f32], src: &[f32], alpha: f32, avx2: bool) {
     debug_assert_eq!(dst.len(), src.len());
     #[cfg(target_arch = "x86_64")]
@@ -487,11 +517,107 @@ fn next_uniform_sym(rng: &mut Rng) -> f32 {
 }
 
 #[derive(Clone, Debug)]
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+struct QLinearWeights {
+    k_pad: usize,
+    /// Packed `i8` weights in `[N/16, k_pad/4, 2, 8, 4]` panels (+ `NR=8` + scalar tail).
+    q_weight: Vec<i8>,
+    /// Per-output-channel symmetric scale `max(|w_o|) / 127.0`.
+    w_scale: Vec<f32>,
+    /// Precomputed `sum_k(q_weight[o, k]) * w_scale[o]` for exact `x_min` zero-point correction.
+    w_sum_scaled: Vec<f32>,
+}
+
+impl QLinearWeights {
+    fn from_packed_f32(packed_f32: &[f32], in_dim: usize, out_dim: usize) -> Self {
+        let row_major = unpack_linear_weights(packed_f32, in_dim, out_dim);
+        let k_pad = (in_dim + 3) & !3;
+        let k_groups = k_pad / 4;
+        let mut q_row_major = vec![0i8; out_dim * k_pad];
+        let mut w_scale = vec![0.0f32; out_dim];
+        let mut w_sum_scaled = vec![0.0f32; out_dim];
+
+        for o in 0..out_dim {
+            let row = &row_major[o * in_dim..(o + 1) * in_dim];
+            let mut max_abs = 0.0f32;
+            for &v in row {
+                let a = v.abs();
+                if a > max_abs {
+                    max_abs = a;
+                }
+            }
+            let scale = (max_abs / 127.0f32).max(1e-8);
+            let inv_scale = 1.0f32 / scale;
+            w_scale[o] = scale;
+            let dst = &mut q_row_major[o * k_pad..(o + 1) * k_pad];
+            let mut sum_q = 0i32;
+            for k in 0..in_dim {
+                let q = (row[k] * inv_scale).round().clamp(-127.0, 127.0) as i8;
+                dst[k] = q;
+                sum_q += q as i32;
+            }
+            w_sum_scaled[o] = (sum_q as f32) * scale;
+        }
+
+        // Pack into [N/16, k_groups, 2, 8, 4] + [NR=8] + scalar tail
+        let mut q_weight = vec![0i8; out_dim * k_pad];
+        let o16 = out_dim & !15;
+        let o8 = out_dim & !7;
+        let mut o = 0usize;
+        while o < o16 {
+            let panel = o * k_pad;
+            for kg in 0..k_groups {
+                let dst = panel + kg * 64;
+                for j in 0..8 {
+                    let src = (o + j) * k_pad + kg * 4;
+                    for t in 0..4 {
+                        q_weight[dst + j * 4 + t] = q_row_major[src + t];
+                    }
+                }
+                for j in 0..8 {
+                    let src = (o + 8 + j) * k_pad + kg * 4;
+                    for t in 0..4 {
+                        q_weight[dst + 32 + j * 4 + t] = q_row_major[src + t];
+                    }
+                }
+            }
+            o += 16;
+        }
+        if o < o8 {
+            let panel = o * k_pad;
+            for kg in 0..k_groups {
+                let dst = panel + kg * 32;
+                for j in 0..8 {
+                    let src = (o + j) * k_pad + kg * 4;
+                    for t in 0..4 {
+                        q_weight[dst + j * 4 + t] = q_row_major[src + t];
+                    }
+                }
+            }
+            o += 8;
+        }
+        while o < out_dim {
+            let off = o * k_pad;
+            q_weight[off..off + k_pad].copy_from_slice(&q_row_major[off..off + k_pad]);
+            o += 1;
+        }
+
+        Self {
+            k_pad,
+            q_weight,
+            w_scale,
+            w_sum_scaled,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
 struct Linear {
     in_dim: usize,
     out_dim: usize,
     weight: Vec<f32>,
     bias: Vec<f32>,
+    q: Option<QLinearWeights>,
 }
 
 impl Linear {
@@ -508,6 +634,7 @@ impl Linear {
             out_dim,
             weight,
             bias,
+            q: None,
         }
     }
 
@@ -520,7 +647,92 @@ impl Linear {
             out_dim,
             weight,
             bias,
+            q: None,
         })
+    }
+
+    fn ensure_quantized(&mut self) {
+        if self.q.is_none() {
+            self.q = Some(QLinearWeights::from_packed_f32(
+                &self.weight,
+                self.in_dim,
+                self.out_dim,
+            ));
+        }
+    }
+
+    #[inline]
+    #[allow(unsafe_code)]
+    fn forward_one_maybe_q8(
+        &self,
+        input: &[f32],
+        output: &mut [f32],
+        avx2: bool,
+        int8: bool,
+        q_x: &mut [u8],
+    ) {
+        #[cfg(target_arch = "x86_64")]
+        if int8 && avx2 {
+            if let Some(q) = &self.q {
+                unsafe {
+                    crate::nn_simd::linear_q8_forward_one_avx2(
+                        &q.q_weight,
+                        &q.w_scale,
+                        &q.w_sum_scaled,
+                        &self.bias,
+                        self.in_dim,
+                        self.out_dim,
+                        q.k_pad,
+                        input,
+                        output,
+                        q_x,
+                    );
+                }
+                return;
+            }
+        }
+        let _ = (int8, q_x);
+        self.forward_one(input, output, avx2);
+    }
+
+    #[inline]
+    #[allow(unsafe_code, clippy::too_many_arguments)]
+    fn forward_rows_maybe_q8(
+        &self,
+        inputs: &[f32],
+        outputs: &mut [f32],
+        rows: usize,
+        avx2: bool,
+        int8: bool,
+        q_x: &mut [u8],
+        q_scales: &mut [f32],
+        q_mins: &mut [f32],
+    ) {
+        #[cfg(target_arch = "x86_64")]
+        if int8 && avx2 {
+            if let Some(q) = &self.q {
+                unsafe {
+                    crate::nn_simd::linear_q8_forward_rows_avx2(
+                        &q.q_weight,
+                        &q.w_scale,
+                        &q.w_sum_scaled,
+                        &self.bias,
+                        self.in_dim,
+                        self.out_dim,
+                        q.k_pad,
+                        inputs,
+                        outputs,
+                        rows,
+                        q_x,
+                        q_scales,
+                        q_mins,
+                    );
+                }
+                return;
+            }
+        }
+        let _ = (int8, q_x, q_scales, q_mins);
+        self.forward_rows(inputs, outputs, rows, avx2);
     }
 
     fn write_to(&self, out: &mut Vec<u8>) {
@@ -974,6 +1186,11 @@ pub struct NnScratch {
     seat_tok: Vec<f32>,   // 4 * d_card
     val_seat: Vec<f32>,   // 4 * d_v
     val_glob: Vec<f32>,   // d_v
+
+    // W8A8 dynamic activation quantization scratch (zero hot-path allocs)
+    q_x: Vec<u8>,
+    q_scales: [f32; 32],
+    q_mins: [f32; 32],
 }
 
 impl NnScratch {
@@ -985,6 +1202,10 @@ impl NnScratch {
         let tok_in_cap = (OBS_CARD_SLOTS * (dc + OBS_CARD_DIM))
             .max(OBS_OPP_COUNT * (dc + OBS_OPP_DIM))
             .max(OBS_HOLE_COUNT * OBS_HOLE_DIM);
+        let q_x_cap = (OBS_HEX_COUNT * ((3 * dh + 3) & !3))
+            .max(ENTITY_TOKENS * ((2 * dc + 3) & !3))
+            .max((cfg.trunk_in_dim() + 3) & !3)
+            .max((dt + 3) & !3);
         Self {
             cfg,
             film_hid: [0.0; FILM_HID],
@@ -1025,6 +1246,9 @@ impl NnScratch {
             seat_tok: vec![0.0; MAX_PLAYERS * dc],
             val_seat: vec![0.0; MAX_PLAYERS * dv],
             val_glob: vec![0.0; dv],
+            q_x: vec![0u8; q_x_cap],
+            q_scales: [0.0; 32],
+            q_mins: [0.0; 32],
         }
     }
 }
@@ -1048,6 +1272,7 @@ pub enum EvalMode {
 pub struct HarmoniesNet {
     cfg: Hrm1Config,
     use_avx2_fma: bool,
+    use_int8: bool,
     film_fc1: Linear,
     film_hex: Linear,
     film_trunk: Linear,
@@ -1109,6 +1334,45 @@ impl HarmoniesNet {
 
     pub fn make_scratch(&self) -> NnScratch {
         NnScratch::new(self.cfg)
+    }
+
+    /// Returns whether W8A8 quantized backbone/trunk inference is enabled.
+    pub fn uses_int8(&self) -> bool {
+        self.use_int8
+    }
+
+    /// Enable or disable runtime-dispatched AVX2 W8A8 quantization for backbone and trunk
+    /// linear layers (input stems and all policy/value/PMF heads remain `f32`).
+    /// On non-AVX2 platforms (including `wasm32`), inference cleanly falls back to `f32`.
+    pub fn set_use_int8(&mut self, enable: bool) {
+        if enable {
+            self.ensure_int8_weights();
+        }
+        self.use_int8 = enable;
+    }
+
+    /// Builder-style variant of [`Self::set_use_int8`].
+    pub fn with_int8(mut self, enable: bool) -> Self {
+        self.set_use_int8(enable);
+        self
+    }
+
+    fn ensure_int8_weights(&mut self) {
+        for blk in &mut self.hex_blocks {
+            blk.pw1.ensure_quantized();
+            blk.pw2.ensure_quantized();
+        }
+        self.cross_attn.q_proj.ensure_quantized();
+        self.cross_attn.kv_proj.ensure_quantized();
+        self.cross_attn.out_proj.ensure_quantized();
+        self.cross_attn.ffn1.ensure_quantized();
+        self.cross_attn.ffn2.ensure_quantized();
+        for layer in &mut self.self_attn {
+            layer.qkv_proj.ensure_quantized();
+            layer.out_proj.ensure_quantized();
+            layer.ffn1.ensure_quantized();
+            layer.ffn2.ensure_quantized();
+        }
     }
 
     pub fn init_random(cfg: Hrm1Config, seed: u64) -> Self {
@@ -1188,6 +1452,7 @@ impl HarmoniesNet {
         Self {
             cfg,
             use_avx2_fma: detect_avx2_fma(),
+            use_int8: false,
             film_fc1: Linear::init_xavier(&mut rng, OBS_MODE_DIM, FILM_HID),
             film_hex: Linear::init_xavier(&mut rng, FILM_HID, 2 * dh),
             film_trunk: Linear::init_xavier(&mut rng, FILM_HID, 2 * dt),
@@ -1529,6 +1794,7 @@ impl HarmoniesNet {
         Ok(Self {
             cfg,
             use_avx2_fma: detect_avx2_fma(),
+            use_int8: false,
             film_fc1,
             film_hex,
             film_trunk,
@@ -1594,6 +1860,10 @@ impl HarmoniesNet {
     }
 
     /// Zero-allocation forward pass evaluating only the heads required by `mode`.
+    ///
+    /// Fields of `out` skipped by `mode` (for example `policy_logits` and `v_dec_win`
+    /// under `EvalMode::Afterstate`, or `pmf_*` when `need_pmf == false`) are left
+    /// untouched and may contain stale values from prior calls.
     pub fn forward_into_mode(
         &self,
         obs: &ObsV1,
@@ -1602,8 +1872,9 @@ impl HarmoniesNet {
         s: &mut NnScratch,
         out: &mut NnOutput,
     ) {
-        debug_assert_eq!(s.cfg, self.cfg);
+        assert_eq!(s.cfg, self.cfg, "NnScratch config mismatch");
         let avx2 = self.use_avx2_fma;
+        let int8 = self.use_int8 && avx2;
         let dh = self.cfg.d_hex;
         let dc = self.cfg.d_card;
         let dt = self.cfg.d_trunk;
@@ -1665,7 +1936,7 @@ impl HarmoniesNet {
                 gp_mean[c] *= inv_hc;
             }
             blk.gp_proj
-                .forward_one(&s.hex_pool, &mut s.gp_vec, avx2);
+                .forward_one_maybe_q8(&s.hex_pool, &mut s.gp_vec, avx2, int8, &mut s.q_x);
 
             // Build concat(y, nb_sum, dw) for each active hex
             let cat_stride = 3 * dh;
@@ -1693,14 +1964,30 @@ impl HarmoniesNet {
             }
 
             // Pointwise mix: pw1 -> +gp -> SiLU -> pw2 -> residual
-            blk.pw1
-                .forward_rows(&s.hex_cat, &mut s.hex_u, hex_count, avx2);
+            blk.pw1.forward_rows_maybe_q8(
+                &s.hex_cat,
+                &mut s.hex_u,
+                hex_count,
+                avx2,
+                int8,
+                &mut s.q_x,
+                &mut s.q_scales,
+                &mut s.q_mins,
+            );
             for h in 0..hex_count {
                 let row = &mut s.hex_u[h * dh..(h + 1) * dh];
                 add_bias_silu_inplace(row, &s.gp_vec, avx2);
             }
-            blk.pw2
-                .forward_rows(&s.hex_u, &mut s.hex_out, hex_count, avx2);
+            blk.pw2.forward_rows_maybe_q8(
+                &s.hex_u,
+                &mut s.hex_out,
+                hex_count,
+                avx2,
+                int8,
+                &mut s.q_x,
+                &mut s.q_scales,
+                &mut s.q_mins,
+            );
             add_inplace(
                 &mut s.hex[..hex_count * dh],
                 &s.hex_out[..hex_count * dh],
@@ -1828,80 +2115,136 @@ impl HarmoniesNet {
             self.opp_ln2.forward_inplace(row, avx2);
         }
 
-        // 4. Hex-to-Card Cross-Attention (Q: 14 cards, K/V: active hexes)
-        for slot in 0..OBS_CARD_SLOTS {
-            self.cross_attn.q_ln.forward_one(
-                &s.ent[slot * dc..(slot + 1) * dc],
-                &mut s.cross_q_in[slot * dc..(slot + 1) * dc],
-                avx2,
-            );
-        }
-        for h in 0..hex_count {
-            self.cross_attn.kv_ln.forward_one(
-                &s.hex[h * dh..(h + 1) * dh],
-                &mut s.cross_kv_in[h * dh..(h + 1) * dh],
-                avx2,
-            );
-        }
-        self.cross_attn
-            .q_proj
-            .forward_rows(&s.cross_q_in, &mut s.cross_q, OBS_CARD_SLOTS, avx2);
-        self.cross_attn
-            .kv_proj
-            .forward_rows(&s.cross_kv_in, &mut s.cross_kv, hex_count, avx2);
-
-        for q_idx in 0..OBS_CARD_SLOTS {
-            for head in 0..n_heads {
-                let h_off = head * d_head;
-                let q_vec = &s.cross_q[q_idx * dc + h_off..q_idx * dc + h_off + d_head];
-                let mut scores = [0.0f32; MAX_HEXES];
-                let mut max_s = f32::NEG_INFINITY;
-                for k_idx in 0..hex_count {
-                    let k_base = k_idx * 2 * dc + h_off;
-                    let k_vec = &s.cross_kv[k_base..k_base + d_head];
-                    let sc = dot_slice(q_vec, k_vec, avx2) * inv_sqrt_d_head;
-                    scores[k_idx] = sc;
-                    if sc > max_s {
-                        max_s = sc;
-                    }
-                }
-                let mut sum_exp = 0.0f32;
-                for k_idx in 0..hex_count {
-                    let e = (scores[k_idx] - max_s).exp();
-                    scores[k_idx] = e;
-                    sum_exp += e;
-                }
-                let inv_sum = 1.0f32 / sum_exp;
-                let out_head =
-                    &mut s.cross_attn[q_idx * dc + h_off..q_idx * dc + h_off + d_head];
-                out_head.fill(0.0);
-                for k_idx in 0..hex_count {
-                    let w = scores[k_idx] * inv_sum;
-                    let v_base = k_idx * 2 * dc + dc + h_off;
-                    let v_vec = &s.cross_kv[v_base..v_base + d_head];
-                    axpy_slice(out_head, v_vec, w, avx2);
+        // 4. Hex-to-Card Cross-Attention (Q: active cards in Decision/Afterstate, all 14 in Full)
+        let compact_inactive = !matches!(mode, EvalMode::Full);
+        let mut active_cards = [0usize; OBS_CARD_SLOTS];
+        let mut n_active_cards = 0usize;
+        if compact_inactive {
+            for slot in 0..OBS_CARD_SLOTS {
+                if obs.card_ids[slot] != 0 {
+                    active_cards[n_active_cards] = slot;
+                    n_active_cards += 1;
                 }
             }
+        } else {
+            for slot in 0..OBS_CARD_SLOTS {
+                active_cards[slot] = slot;
+            }
+            n_active_cards = OBS_CARD_SLOTS;
         }
-        self.cross_attn
-            .out_proj
-            .forward_rows(&s.cross_attn, &mut s.cross_proj, OBS_CARD_SLOTS, avx2);
-        add_inplace(&mut s.ent[..OBS_CARD_SLOTS * dc], &s.cross_proj, avx2);
-        for slot in 0..OBS_CARD_SLOTS {
-            self.cross_attn.ffn_ln.forward_one(
-                &s.ent[slot * dc..(slot + 1) * dc],
-                &mut s.cross_q_in[slot * dc..(slot + 1) * dc],
+
+        if n_active_cards > 0 {
+            for idx in 0..n_active_cards {
+                let slot = active_cards[idx];
+                self.cross_attn.q_ln.forward_one(
+                    &s.ent[slot * dc..(slot + 1) * dc],
+                    &mut s.cross_q_in[idx * dc..(idx + 1) * dc],
+                    avx2,
+                );
+            }
+            for h in 0..hex_count {
+                self.cross_attn.kv_ln.forward_one(
+                    &s.hex[h * dh..(h + 1) * dh],
+                    &mut s.cross_kv_in[h * dh..(h + 1) * dh],
+                    avx2,
+                );
+            }
+            self.cross_attn.q_proj.forward_rows_maybe_q8(
+                &s.cross_q_in,
+                &mut s.cross_q,
+                n_active_cards,
                 avx2,
+                int8,
+                &mut s.q_x,
+                &mut s.q_scales,
+                &mut s.q_mins,
             );
+            self.cross_attn.kv_proj.forward_rows_maybe_q8(
+                &s.cross_kv_in,
+                &mut s.cross_kv,
+                hex_count,
+                avx2,
+                int8,
+                &mut s.q_x,
+                &mut s.q_scales,
+                &mut s.q_mins,
+            );
+
+            for q_idx in 0..n_active_cards {
+                for head in 0..n_heads {
+                    let h_off = head * d_head;
+                    let q_vec = &s.cross_q[q_idx * dc + h_off..q_idx * dc + h_off + d_head];
+                    let mut scores = [0.0f32; MAX_HEXES];
+                    for k_idx in 0..hex_count {
+                        let k_base = k_idx * 2 * dc + h_off;
+                        let k_vec = &s.cross_kv[k_base..k_base + d_head];
+                        scores[k_idx] = dot_slice(q_vec, k_vec, avx2) * inv_sqrt_d_head;
+                    }
+                    softmax_inplace(&mut scores[..hex_count], avx2);
+                    let out_head =
+                        &mut s.cross_attn[q_idx * dc + h_off..q_idx * dc + h_off + d_head];
+                    out_head.fill(0.0);
+                    for k_idx in 0..hex_count {
+                        let w = scores[k_idx];
+                        let v_base = k_idx * 2 * dc + dc + h_off;
+                        let v_vec = &s.cross_kv[v_base..v_base + d_head];
+                        axpy_slice(out_head, v_vec, w, avx2);
+                    }
+                }
+            }
+            self.cross_attn.out_proj.forward_rows_maybe_q8(
+                &s.cross_attn,
+                &mut s.cross_proj,
+                n_active_cards,
+                avx2,
+                int8,
+                &mut s.q_x,
+                &mut s.q_scales,
+                &mut s.q_mins,
+            );
+            for idx in 0..n_active_cards {
+                let slot = active_cards[idx];
+                add_inplace(
+                    &mut s.ent[slot * dc..(slot + 1) * dc],
+                    &s.cross_proj[idx * dc..(idx + 1) * dc],
+                    avx2,
+                );
+                self.cross_attn.ffn_ln.forward_one(
+                    &s.ent[slot * dc..(slot + 1) * dc],
+                    &mut s.cross_q_in[idx * dc..(idx + 1) * dc],
+                    avx2,
+                );
+            }
+            self.cross_attn.ffn1.forward_rows_maybe_q8(
+                &s.cross_q_in,
+                &mut s.cross_ffn,
+                n_active_cards,
+                avx2,
+                int8,
+                &mut s.q_x,
+                &mut s.q_scales,
+                &mut s.q_mins,
+            );
+            silu_inplace(&mut s.cross_ffn[..n_active_cards * 2 * dc], avx2);
+            self.cross_attn.ffn2.forward_rows_maybe_q8(
+                &s.cross_ffn,
+                &mut s.cross_proj,
+                n_active_cards,
+                avx2,
+                int8,
+                &mut s.q_x,
+                &mut s.q_scales,
+                &mut s.q_mins,
+            );
+            for idx in 0..n_active_cards {
+                let slot = active_cards[idx];
+                add_inplace(
+                    &mut s.ent[slot * dc..(slot + 1) * dc],
+                    &s.cross_proj[idx * dc..(idx + 1) * dc],
+                    avx2,
+                );
+            }
         }
-        self.cross_attn
-            .ffn1
-            .forward_rows(&s.cross_q_in, &mut s.cross_ffn, OBS_CARD_SLOTS, avx2);
-        silu_inplace(&mut s.cross_ffn, avx2);
-        self.cross_attn
-            .ffn2
-            .forward_rows(&s.cross_ffn, &mut s.cross_proj, OBS_CARD_SLOTS, avx2);
-        add_inplace(&mut s.ent[..OBS_CARD_SLOTS * dc], &s.cross_proj, avx2);
 
         // 5. Entity Self-Attention over 22 tokens (masking absent cards & opponents)
         let mut present = [true; ENTITY_TOKENS];
@@ -1912,82 +2255,128 @@ impl HarmoniesNet {
             present[OBS_CARD_SLOTS + OBS_HOLE_COUNT + k] = (k + 1) < (obs.active_seats as usize);
         }
 
-        for layer in &self.self_attn {
+        let mut active_ent = [0usize; ENTITY_TOKENS];
+        let mut n_active_ent = 0usize;
+        if compact_inactive {
             for t in 0..ENTITY_TOKENS {
+                if present[t] {
+                    active_ent[n_active_ent] = t;
+                    n_active_ent += 1;
+                }
+            }
+        } else {
+            for t in 0..ENTITY_TOKENS {
+                active_ent[t] = t;
+            }
+            n_active_ent = ENTITY_TOKENS;
+        }
+        let mut present_pos = [0usize; ENTITY_TOKENS];
+        let mut n_present = 0usize;
+        for pos in 0..n_active_ent {
+            if present[active_ent[pos]] {
+                present_pos[n_present] = pos;
+                n_present += 1;
+            }
+        }
+
+        for layer in &self.self_attn {
+            for pos in 0..n_active_ent {
+                let t = active_ent[pos];
                 layer.ln1.forward_one(
                     &s.ent[t * dc..(t + 1) * dc],
-                    &mut s.ent_norm[t * dc..(t + 1) * dc],
+                    &mut s.ent_norm[pos * dc..(pos + 1) * dc],
                     avx2,
                 );
             }
-            layer
-                .qkv_proj
-                .forward_rows(&s.ent_norm, &mut s.ent_qkv, ENTITY_TOKENS, avx2);
+            layer.qkv_proj.forward_rows_maybe_q8(
+                &s.ent_norm,
+                &mut s.ent_qkv,
+                n_active_ent,
+                avx2,
+                int8,
+                &mut s.q_x,
+                &mut s.q_scales,
+                &mut s.q_mins,
+            );
 
-            for q_idx in 0..ENTITY_TOKENS {
+            for q_pos in 0..n_active_ent {
                 for head in 0..n_heads {
                     let h_off = head * d_head;
-                    let q_base = q_idx * 3 * dc + h_off;
+                    let q_base = q_pos * 3 * dc + h_off;
                     let q_vec = &s.ent_qkv[q_base..q_base + d_head];
-                    let mut scores = [MASKED_LOGIT; ENTITY_TOKENS];
-                    let mut max_s = f32::NEG_INFINITY;
-                    for k_idx in 0..ENTITY_TOKENS {
-                        if !present[k_idx] {
-                            continue;
-                        }
-                        let k_base = k_idx * 3 * dc + dc + h_off;
+                    let mut scores = [0.0f32; ENTITY_TOKENS];
+                    for ki in 0..n_present {
+                        let k_pos = present_pos[ki];
+                        let k_base = k_pos * 3 * dc + dc + h_off;
                         let k_vec = &s.ent_qkv[k_base..k_base + d_head];
-                        let sc = dot_slice(q_vec, k_vec, avx2) * inv_sqrt_d_head;
-                        scores[k_idx] = sc;
-                        if sc > max_s {
-                            max_s = sc;
-                        }
+                        scores[ki] = dot_slice(q_vec, k_vec, avx2) * inv_sqrt_d_head;
                     }
-                    let mut sum_exp = 0.0f32;
-                    for k_idx in 0..ENTITY_TOKENS {
-                        if present[k_idx] {
-                            let e = (scores[k_idx] - max_s).exp();
-                            scores[k_idx] = e;
-                            sum_exp += e;
-                        } else {
-                            scores[k_idx] = 0.0;
-                        }
-                    }
-                    let inv_sum = 1.0f32 / sum_exp;
+                    softmax_inplace(&mut scores[..n_present], avx2);
                     let out_head =
-                        &mut s.ent_attn[q_idx * dc + h_off..q_idx * dc + h_off + d_head];
+                        &mut s.ent_attn[q_pos * dc + h_off..q_pos * dc + h_off + d_head];
                     out_head.fill(0.0);
-                    for k_idx in 0..ENTITY_TOKENS {
-                        if !present[k_idx] {
-                            continue;
-                        }
-                        let w = scores[k_idx] * inv_sum;
-                        let v_base = k_idx * 3 * dc + 2 * dc + h_off;
+                    for ki in 0..n_present {
+                        let w = scores[ki];
+                        let k_pos = present_pos[ki];
+                        let v_base = k_pos * 3 * dc + 2 * dc + h_off;
                         let v_vec = &s.ent_qkv[v_base..v_base + d_head];
                         axpy_slice(out_head, v_vec, w, avx2);
                     }
                 }
             }
 
-            layer
-                .out_proj
-                .forward_rows(&s.ent_attn, &mut s.ent_proj, ENTITY_TOKENS, avx2);
-            add_inplace(&mut s.ent, &s.ent_proj, avx2);
-            for t in 0..ENTITY_TOKENS {
+            layer.out_proj.forward_rows_maybe_q8(
+                &s.ent_attn,
+                &mut s.ent_proj,
+                n_active_ent,
+                avx2,
+                int8,
+                &mut s.q_x,
+                &mut s.q_scales,
+                &mut s.q_mins,
+            );
+            for pos in 0..n_active_ent {
+                let t = active_ent[pos];
+                add_inplace(
+                    &mut s.ent[t * dc..(t + 1) * dc],
+                    &s.ent_proj[pos * dc..(pos + 1) * dc],
+                    avx2,
+                );
                 layer.ln2.forward_one(
                     &s.ent[t * dc..(t + 1) * dc],
-                    &mut s.ent_norm[t * dc..(t + 1) * dc],
+                    &mut s.ent_norm[pos * dc..(pos + 1) * dc],
                     avx2,
                 );
             }
-            layer
-                .ffn1
-                .forward_rows(&s.ent_norm, &mut s.ent_ffn, ENTITY_TOKENS, avx2);
-            silu_inplace(&mut s.ent_ffn, avx2);
-            layer
-                .ffn2
-                .forward_rows(&s.ent_ffn, &mut s.ent_proj, ENTITY_TOKENS, avx2);
-            add_inplace(&mut s.ent, &s.ent_proj, avx2);
+            layer.ffn1.forward_rows_maybe_q8(
+                &s.ent_norm,
+                &mut s.ent_ffn,
+                n_active_ent,
+                avx2,
+                int8,
+                &mut s.q_x,
+                &mut s.q_scales,
+                &mut s.q_mins,
+            );
+            silu_inplace(&mut s.ent_ffn[..n_active_ent * 2 * dc], avx2);
+            layer.ffn2.forward_rows_maybe_q8(
+                &s.ent_ffn,
+                &mut s.ent_proj,
+                n_active_ent,
+                avx2,
+                int8,
+                &mut s.q_x,
+                &mut s.q_scales,
+                &mut s.q_mins,
+            );
+            for pos in 0..n_active_ent {
+                let t = active_ent[pos];
+                add_inplace(
+                    &mut s.ent[t * dc..(t + 1) * dc],
+                    &s.ent_proj[pos * dc..(pos + 1) * dc],
+                    avx2,
+                );
+            }
         }
 
         // 6. Global Trunk
@@ -2033,7 +2422,8 @@ impl HarmoniesNet {
         off += dc;
         s.trunk_in[off..off + OBS_GLOBAL_DIM].copy_from_slice(&obs.global_feats);
 
-        self.trunk_in.forward_one(&s.trunk_in, &mut s.trunk_g, avx2);
+        self.trunk_in
+            .forward_one_maybe_q8(&s.trunk_in, &mut s.trunk_g, avx2, int8, &mut s.q_x);
         self.trunk_in_ln.forward_inplace(&mut s.trunk_g, avx2);
         for c in 0..dt {
             s.trunk_g[c] = (1.0 + s.film_trunk[c]) * s.trunk_g[c] + s.film_trunk[dt + c];
@@ -2042,9 +2432,11 @@ impl HarmoniesNet {
 
         for blk in &self.trunk_blocks {
             blk.ln.forward_one(&s.trunk_g, &mut s.trunk_norm, avx2);
-            blk.fc1.forward_one(&s.trunk_norm, &mut s.trunk_h1, avx2);
+            blk.fc1
+                .forward_one_maybe_q8(&s.trunk_norm, &mut s.trunk_h1, avx2, int8, &mut s.q_x);
             silu_inplace(&mut s.trunk_h1, avx2);
-            blk.fc2.forward_one(&s.trunk_h1, &mut s.trunk_h2, avx2);
+            blk.fc2
+                .forward_one_maybe_q8(&s.trunk_h1, &mut s.trunk_h2, avx2, int8, &mut s.q_x);
             add_inplace(&mut s.trunk_g, &s.trunk_h2, avx2);
         }
         self.trunk_final_ln.forward_inplace(&mut s.trunk_g, avx2);
@@ -2082,34 +2474,47 @@ impl HarmoniesNet {
                     .forward_scalar_concat(tok, g_emb, avx2);
             }
             // PlaceToken (15..171, 6 x 26)
-            self.pol_place_hex
-                .forward_rows(&s.hex, &mut s.place_hex, OBS_HEX_COUNT, avx2);
-            self.pol_place_glob
-                .forward_one(g_emb, &mut s.place_glob, avx2);
-            for h in 0..OBS_HEX_COUNT {
-                let row = &mut s.place_hex[h * dh..(h + 1) * dh];
-                add_bias_silu_inplace(row, &s.place_glob, avx2);
-            }
-            self.pol_place_out
-                .forward_rows(&s.place_hex, &mut s.place_out, OBS_HEX_COUNT, avx2);
-            for h in 0..OBS_HEX_COUNT {
-                for col in 0..6usize {
-                    out.policy_logits[15 + col * MAX_HEXES + h] = s.place_out[h * 6 + col];
+            let need_place = !compact_inactive
+                || obs.action_mask[15..171].iter().any(|&m| m != 0);
+            if need_place {
+                let place_rows = if compact_inactive { hex_count } else { OBS_HEX_COUNT };
+                self.pol_place_hex
+                    .forward_rows(&s.hex, &mut s.place_hex, place_rows, avx2);
+                self.pol_place_glob
+                    .forward_one(g_emb, &mut s.place_glob, avx2);
+                for h in 0..place_rows {
+                    let row = &mut s.place_hex[h * dh..(h + 1) * dh];
+                    add_bias_silu_inplace(row, &s.place_glob, avx2);
+                }
+                self.pol_place_out
+                    .forward_rows(&s.place_hex, &mut s.place_out, place_rows, avx2);
+                for h in 0..place_rows {
+                    for col in 0..6usize {
+                        out.policy_logits[15 + col * MAX_HEXES + h] = s.place_out[h * 6 + col];
+                    }
                 }
             }
             // SettleCube (171..275, 4 x 26)
-            self.pol_settle_q
-                .forward_rows(&s.ent[..4 * dc], &mut s.settle_q, 4, avx2);
-            self.pol_settle_k
-                .forward_rows(&s.hex, &mut s.settle_k, OBS_HEX_COUNT, avx2);
-            let inv_sqrt_dv = 1.0f32 / (dv as f32).sqrt();
-            for slot in 0..4usize {
-                let q = &s.settle_q[slot * dv..(slot + 1) * dv];
-                for h in 0..OBS_HEX_COUNT {
-                    let k = &s.settle_k[h * dv..(h + 1) * dv];
-                    let dot = dot_slice(q, k, avx2);
-                    out.policy_logits[171 + slot * MAX_HEXES + h] =
-                        dot * inv_sqrt_dv + self.pol_settle_bias;
+            let need_settle = !compact_inactive
+                || obs.action_mask[171..275].iter().any(|&m| m != 0);
+            if need_settle {
+                let settle_rows = if compact_inactive { hex_count } else { OBS_HEX_COUNT };
+                self.pol_settle_q
+                    .forward_rows(&s.ent[..4 * dc], &mut s.settle_q, 4, avx2);
+                self.pol_settle_k
+                    .forward_rows(&s.hex, &mut s.settle_k, settle_rows, avx2);
+                let inv_sqrt_dv = 1.0f32 / (dv as f32).sqrt();
+                for slot in 0..4usize {
+                    if compact_inactive && obs.card_ids[slot] == 0 {
+                        continue;
+                    }
+                    let q = &s.settle_q[slot * dv..(slot + 1) * dv];
+                    for h in 0..settle_rows {
+                        let k = &s.settle_k[h * dv..(h + 1) * dv];
+                        let dot = dot_slice(q, k, avx2);
+                        out.policy_logits[171 + slot * MAX_HEXES + h] =
+                            dot * inv_sqrt_dv + self.pol_settle_bias;
+                    }
                 }
             }
             // StoreSanctuaryCube (275..279): card_tok[0..4]
@@ -2296,24 +2701,378 @@ mod tests {
             "AVX2 vs scalar max_diff too large: {max_diff}"
         );
 
+        let np = obs.active_seats as usize;
+        let assert_close = |a: f32, b: f32, label: &str| {
+            let d = (a - b).abs();
+            assert!(d < 1e-5, "{label} diff too large: {d} (left={a}, right={b})");
+        };
+
         let mut out_dec = NnOutput::zeroed();
-        net.forward_into_mode(&obs, false, EvalMode::Decision { need_pmf: true }, &mut s_fast, &mut out_dec);
-        assert_eq!(out_dec.policy_logits, out_fast.policy_logits);
-        assert_eq!(out_dec.v_dec_win, out_fast.v_dec_win);
-        assert_eq!(out_dec.pmf_dec, out_fast.pmf_dec);
+        net.forward_into_mode(
+            &obs,
+            false,
+            EvalMode::Decision { need_pmf: true },
+            &mut s_fast,
+            &mut out_dec,
+        );
+        for a in 0..NUM_ACTIONS {
+            if obs.action_mask[a] != 0 {
+                assert_close(out_dec.policy_logits[a], out_fast.policy_logits[a], "dec policy");
+            }
+        }
+        for p in 0..np {
+            assert_close(out_dec.v_dec_win[p], out_fast.v_dec_win[p], "dec v_win");
+            for b in 0..SCORE_PMF_BINS {
+                assert_close(out_dec.pmf_dec[p][b], out_fast.pmf_dec[p][b], "dec pmf");
+            }
+        }
 
         let mut out_dec_nopmf = NnOutput::zeroed();
-        net.forward_into_mode(&obs, false, EvalMode::Decision { need_pmf: false }, &mut s_fast, &mut out_dec_nopmf);
-        assert_eq!(out_dec_nopmf.policy_logits, out_fast.policy_logits);
-        assert_eq!(out_dec_nopmf.v_dec_win, out_fast.v_dec_win);
+        net.forward_into_mode(
+            &obs,
+            false,
+            EvalMode::Decision { need_pmf: false },
+            &mut s_fast,
+            &mut out_dec_nopmf,
+        );
+        for a in 0..NUM_ACTIONS {
+            if obs.action_mask[a] != 0 {
+                assert_close(
+                    out_dec_nopmf.policy_logits[a],
+                    out_fast.policy_logits[a],
+                    "dec_nopmf policy",
+                );
+            }
+        }
+        for p in 0..np {
+            assert_close(out_dec_nopmf.v_dec_win[p], out_fast.v_dec_win[p], "dec_nopmf v_win");
+        }
 
         let mut out_aft = NnOutput::zeroed();
-        net.forward_into_mode(&obs, false, EvalMode::Afterstate { need_pmf: true }, &mut s_fast, &mut out_aft);
-        assert_eq!(out_aft.v_after_win, out_fast.v_after_win);
-        assert_eq!(out_aft.pmf_after, out_fast.pmf_after);
+        net.forward_into_mode(
+            &obs,
+            false,
+            EvalMode::Afterstate { need_pmf: true },
+            &mut s_fast,
+            &mut out_aft,
+        );
+        for p in 0..np {
+            assert_close(out_aft.v_after_win[p], out_fast.v_after_win[p], "aft v_win");
+            for b in 0..SCORE_PMF_BINS {
+                assert_close(out_aft.pmf_after[p][b], out_fast.pmf_after[p][b], "aft pmf");
+            }
+        }
 
         let mut out_aft_nopmf = NnOutput::zeroed();
-        net.forward_into_mode(&obs, false, EvalMode::Afterstate { need_pmf: false }, &mut s_fast, &mut out_aft_nopmf);
-        assert_eq!(out_aft_nopmf.v_after_win, out_fast.v_after_win);
+        net.forward_into_mode(
+            &obs,
+            false,
+            EvalMode::Afterstate { need_pmf: false },
+            &mut s_fast,
+            &mut out_aft_nopmf,
+        );
+        for p in 0..np {
+            assert_close(out_aft_nopmf.v_after_win[p], out_fast.v_after_win[p], "aft_nopmf v_win");
+        }
+
+        // Step through several game turns (PickGroup, PlaceTokens, DraftRiver, SettleCube)
+        // to verify compacted active-entity attention and conditional policy heads match Full.
+        let mut st_play = st.clone();
+        for _step in 0..24 {
+            if st_play.phase == crate::state::Phase::GameOver {
+                break;
+            }
+            if st_play.phase == crate::state::Phase::AwaitingRefill {
+                st_play.apply_refill(&mut rng);
+                continue;
+            }
+            let mask = st_play.legal_actions();
+            let legal: Vec<u16> = mask.iter().collect();
+            if legal.is_empty() {
+                break;
+            }
+            let obs_step = encode_obs_v1(&st_play, true, false);
+            let full_step = net.forward(&obs_step, false, &mut s_fast);
+            let mut dec_step = NnOutput::zeroed();
+            net.forward_into_mode(
+                &obs_step,
+                false,
+                EvalMode::Decision { need_pmf: false },
+                &mut s_fast,
+                &mut dec_step,
+            );
+            for a in 0..NUM_ACTIONS {
+                if obs_step.action_mask[a] != 0 {
+                    assert_close(
+                        dec_step.policy_logits[a],
+                        full_step.policy_logits[a],
+                        "step dec policy",
+                    );
+                }
+            }
+            for p in 0..(obs_step.active_seats as usize) {
+                assert_close(dec_step.v_dec_win[p], full_step.v_dec_win[p], "step dec v_win");
+            }
+            let act = legal[(rng.next_u64() as usize) % legal.len()];
+            st_play.apply_action(act);
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "NnScratch config mismatch")]
+    fn mismatched_scratch_panics_in_release() {
+        let mut rng = Rng::new(0x1111_2222);
+        let st = GameState::new_game(GameConfig::new(2, BoardSide::SideA, false), &mut rng);
+        let obs = encode_obs_v1(&st, true, false);
+        let net_med = HarmoniesNet::init_random(Hrm1Config::medium(), 0x3333_4444);
+        let mut scratch_base = NnScratch::new(Hrm1Config::base());
+        let mut out = NnOutput::zeroed();
+        net_med.forward_into_mode(&obs, false, EvalMode::Full, &mut scratch_base, &mut out);
+    }
+
+    #[test]
+    fn w8a8_zero_saturation_and_accuracy() {
+        let mut rng = Rng::new(0xDEAD_BEEF);
+        let avx2 = detect_avx2_fma();
+
+        // 1. Worst-case i16 saturation stress test: all weights = +1.0 (q_w = +127) and
+        //    activations mostly +1000.0 (q_x = 127) with one 0.0 (q_x = 0) so every adjacent
+        //    pair computes 127*127 + 127*127 = 32,258 < 32,767 = i16::MAX (zero saturation).
+        let mut lin_sat = Linear {
+            in_dim: 64,
+            out_dim: 32,
+            weight: pack_linear_weights(&vec![1.0f32; 32 * 64], 64, 32),
+            bias: vec![0.5f32; 32],
+            q: None,
+        };
+        lin_sat.ensure_quantized();
+        let mut x_sat = vec![1000.0f32; 4 * 64];
+        for r in 0..4 {
+            x_sat[r * 64] = 0.0;
+        }
+        let mut y_sat_f32 = vec![0.0f32; 4 * 32];
+        let mut y_sat_q8 = vec![0.0f32; 4 * 32];
+        let mut q_x = vec![0u8; 7 * 476];
+        let mut q_scales = [0.0f32; 32];
+        let mut q_mins = [0.0f32; 32];
+        lin_sat.forward_rows(&x_sat, &mut y_sat_f32, 4, avx2);
+        lin_sat.forward_rows_maybe_q8(
+            &x_sat,
+            &mut y_sat_q8,
+            4,
+            avx2,
+            true,
+            &mut q_x,
+            &mut q_scales,
+            &mut q_mins,
+        );
+        for i in 0..(4 * 32) {
+            let rel = (y_sat_f32[i] - y_sat_q8[i]).abs() / y_sat_f32[i].abs().max(1.0);
+            assert!(
+                rel < 1e-4,
+                "W8A8 saturation stress mismatch at {i}: f32={} q8={}",
+                y_sat_f32[i],
+                y_sat_q8[i]
+            );
+        }
+
+        // 2. Direct Linear test with non-multiple-of-4 in_dim (475 -> 256) + constant row (span == 0)
+        let mut lin = Linear::init_xavier(&mut rng, 475, 256);
+        lin.ensure_quantized();
+        let rows = 7usize;
+        let mut inputs = vec![0.0f32; rows * 475];
+        for v in inputs.iter_mut() {
+            *v = next_uniform_sym(&mut rng) * 5.0;
+        }
+        for k in 0..475 {
+            inputs[3 * 475 + k] = -3.25;
+        }
+        let mut out_f32 = vec![0.0f32; rows * 256];
+        let mut out_q8 = vec![0.0f32; rows * 256];
+        lin.forward_rows(&inputs, &mut out_f32, rows, avx2);
+        lin.forward_rows_maybe_q8(
+            &inputs,
+            &mut out_q8,
+            rows,
+            avx2,
+            true,
+            &mut q_x,
+            &mut q_scales,
+            &mut q_mins,
+        );
+        let mut max_rel_err = 0.0f32;
+        for r in 0..rows {
+            let mut row_max_abs = 0.0f32;
+            let mut row_max_diff = 0.0f32;
+            for o in 0..256 {
+                let a = out_f32[r * 256 + o];
+                let b = out_q8[r * 256 + o];
+                assert!(b.is_finite(), "non-finite W8A8 output at ({r}, {o})");
+                row_max_abs = row_max_abs.max(a.abs());
+                row_max_diff = row_max_diff.max((a - b).abs());
+            }
+            if row_max_abs > 1e-3 {
+                max_rel_err = max_rel_err.max(row_max_diff / row_max_abs);
+            }
+        }
+        assert!(
+            max_rel_err < 0.03,
+            "W8A8 linear max relative error too high: {max_rel_err}"
+        );
+
+        // Also test single-row forward_one_maybe_q8 matches forward_rows_maybe_q8 on row 0
+        let mut out_one = vec![0.0f32; 256];
+        lin.forward_one_maybe_q8(&inputs[..475], &mut out_one, avx2, true, &mut q_x);
+        for o in 0..256 {
+            assert!(
+                (out_one[o] - out_q8[o]).abs() < 1e-4,
+                "W8A8 forward_one vs forward_rows mismatch at {o}: {} vs {}",
+                out_one[o],
+                out_q8[o]
+            );
+        }
+
+        // 3. Full HarmoniesNet W8A8 vs f32 check on a game state
+        let st = GameState::new_game(GameConfig::new(2, BoardSide::SideA, true), &mut rng);
+        let obs = encode_obs_v1(&st, true, false);
+        let net_f32 = HarmoniesNet::init_random(Hrm1Config::base(), 0x55AA_1234);
+        let net_q8 = net_f32.clone().with_int8(true);
+        let mut s_f32 = net_f32.make_scratch();
+        let mut s_q8 = net_q8.make_scratch();
+        let mut o_f32 = NnOutput::zeroed();
+        let mut o_q8 = NnOutput::zeroed();
+        net_f32.forward_into_mode(&obs, false, EvalMode::Decision { need_pmf: false }, &mut s_f32, &mut o_f32);
+        net_q8.forward_into_mode(&obs, false, EvalMode::Decision { need_pmf: false }, &mut s_q8, &mut o_q8);
+        for a in 0..NUM_ACTIONS {
+            if obs.action_mask[a] != 0 {
+                let d = (o_f32.policy_logits[a] - o_q8.policy_logits[a]).abs();
+                assert!(d < 0.25, "W8A8 policy logit diff too high at {a}: {d}");
+            }
+        }
+        for p in 0..2 {
+            let d = (o_f32.v_dec_win[p] - o_q8.v_dec_win[p]).abs();
+            assert!(d < 0.15, "W8A8 value diff too high at seat {p}: {d}");
+        }
+    }
+
+    #[test]
+    fn w8a8_accuracy_on_real_checkpoint_if_present() {
+        let path = std::path::Path::new(
+            "../../.scratch/cloud_stage1/out_harmonies-s1-sl-warmstart-ppo/ppo_sl_base/best.hrm1",
+        );
+        let Ok(bytes) = std::fs::read(path) else {
+            return;
+        };
+        let net_f32 = HarmoniesNet::from_hrm1_bytes(&bytes).expect("valid best.hrm1");
+        let net_q8 = net_f32.clone().with_int8(true);
+        let mut s_f32 = net_f32.make_scratch();
+        let mut s_q8 = net_q8.make_scratch();
+        let mut o_f32 = NnOutput::zeroed();
+        let mut o_q8 = NnOutput::zeroed();
+
+        let mut rng = Rng::new(0x1234_5678);
+        let mut n_states = 0usize;
+        let mut top1_agree = 0usize;
+        let mut kl_sum = 0.0f64;
+        let mut logit_mae_sum = 0.0f64;
+        let mut logit_cnt = 0usize;
+        let mut v_mae_sum = 0.0f64;
+        let mut v_max = 0.0f32;
+
+        for g in 0..12 {
+            let mut st = GameState::new_game(GameConfig::new(2, BoardSide::SideA, false), &mut rng);
+            for step in 0..80 {
+                if st.phase == crate::state::Phase::GameOver {
+                    break;
+                }
+                if st.phase == crate::state::Phase::AwaitingRefill {
+                    st.apply_refill(&mut rng);
+                    continue;
+                }
+                let mask = st.legal_actions();
+                let legal: Vec<u16> = mask.iter().collect();
+                if legal.is_empty() {
+                    break;
+                }
+                if step >= 8 && legal.len() > 1 && n_states < 256 {
+                    let obs = encode_obs_v1(&st, true, false);
+                    net_f32.forward_into_mode(
+                        &obs,
+                        true,
+                        EvalMode::Decision { need_pmf: false },
+                        &mut s_f32,
+                        &mut o_f32,
+                    );
+                    net_q8.forward_into_mode(
+                        &obs,
+                        true,
+                        EvalMode::Decision { need_pmf: false },
+                        &mut s_q8,
+                        &mut o_q8,
+                    );
+                    let mut best_f = legal[0];
+                    let mut best_q = legal[0];
+                    let mut max_f = f32::NEG_INFINITY;
+                    let mut max_q = f32::NEG_INFINITY;
+                    for &a in &legal {
+                        let lf = o_f32.policy_logits[a as usize];
+                        let lq = o_q8.policy_logits[a as usize];
+                        logit_mae_sum += (lf - lq).abs() as f64;
+                        logit_cnt += 1;
+                        if lf > max_f {
+                            max_f = lf;
+                            best_f = a;
+                        }
+                        if lq > max_q {
+                            max_q = lq;
+                            best_q = a;
+                        }
+                    }
+                    if best_f == best_q {
+                        top1_agree += 1;
+                    }
+                    // KL(p_f32 || p_q8)
+                    let mut zf = 0.0f64;
+                    let mut zq = 0.0f64;
+                    for &a in &legal {
+                        zf += ((o_f32.policy_logits[a as usize] - max_f) as f64).exp();
+                        zq += ((o_q8.policy_logits[a as usize] - max_q) as f64).exp();
+                    }
+                    let mut kl = 0.0f64;
+                    for &a in &legal {
+                        let pf = ((o_f32.policy_logits[a as usize] - max_f) as f64).exp() / zf;
+                        let pq = (((o_q8.policy_logits[a as usize] - max_q) as f64).exp() / zq).max(1e-12);
+                        if pf > 1e-12 {
+                            kl += pf * (pf / pq).ln();
+                        }
+                    }
+                    kl_sum += kl;
+                    let vd = (o_f32.v_dec_win[0] - o_q8.v_dec_win[0]).abs();
+                    v_mae_sum += vd as f64;
+                    v_max = v_max.max(vd);
+                    n_states += 1;
+                }
+                let act = legal[(rng.next_u64() as usize) % legal.len()];
+                st.apply_action(act);
+            }
+            if n_states >= 256 || g == 11 {
+                break;
+            }
+        }
+        let top1 = (top1_agree as f64) / (n_states as f64);
+        let mean_kl = kl_sum / (n_states as f64);
+        let logit_mae = logit_mae_sum / (logit_cnt as f64);
+        let v_mae = v_mae_sum / (n_states as f64);
+        println!(
+            "W8A8 real best.hrm1 ({n_states} states): top1={:.2}%, KL={:.6}, logit_MAE={:.4}, v_MAE={:.5}, v_max={:.5}",
+            top1 * 100.0,
+            mean_kl,
+            logit_mae,
+            v_mae,
+            v_max
+        );
+        assert!(top1 >= 0.90, "W8A8 top1 too low: {top1}");
+        assert!(mean_kl < 0.05, "W8A8 KL too high: {mean_kl}");
+        assert!(v_mae < 0.05, "W8A8 v_mae too high: {v_mae}");
     }
 }

@@ -885,7 +885,9 @@ pub(crate) fn write_cat_row(dst: &mut [f32], sb: &harmonies_core::ScoreBreakdown
     side_idx,
     active_seats,
     action_mask,
-    mask_illegal=true
+    mask_illegal=true,
+    use_int8=false,
+    num_threads=0
 ))]
 pub fn rust_hrm1_forward_batch<'py>(
     py: Python<'py>,
@@ -901,8 +903,12 @@ pub fn rust_hrm1_forward_batch<'py>(
     active_seats: PyReadonlyArray1<'py, u8>,
     action_mask: PyReadonlyArray2<'py, u8>,
     mask_illegal: bool,
+    use_int8: bool,
+    num_threads: usize,
 ) -> PyResult<Py<PyDict>> {
-    let net = HarmoniesNet::from_hrm1_bytes(weights_bytes).map_err(PyValueError::new_err)?;
+    let net = HarmoniesNet::from_hrm1_bytes(weights_bytes)
+        .map_err(PyValueError::new_err)?
+        .with_int8(use_int8);
     let b = side_idx.shape()[0];
 
     check_shape(hero_hex.shape(), &[b, OBS_HEX_COUNT, OBS_HEX_DIM], "hero_hex")?;
@@ -963,12 +969,24 @@ pub fn rust_hrm1_forward_batch<'py>(
         obs_vec.push(o);
     }
 
-    let outputs: Vec<NnOutput> = py.allow_threads(|| {
-        obs_vec
-            .par_iter()
-            .map_init(|| net.make_scratch(), |scratch, o| net.forward(o, mask_illegal, scratch))
-            .collect()
+    let outputs: Result<Vec<NnOutput>, String> = py.allow_threads(|| {
+        let run = || {
+            obs_vec
+                .par_iter()
+                .map_init(|| net.make_scratch(), |scratch, o| net.forward(o, mask_illegal, scratch))
+                .collect()
+        };
+        if num_threads > 0 {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(num_threads)
+                .build()
+                .map_err(|e| format!("failed to build rayon pool: {e}"))?;
+            Ok(pool.install(run))
+        } else {
+            Ok(run())
+        }
     });
+    let outputs = outputs.map_err(PyValueError::new_err)?;
 
     let mut pol_flat = Vec::with_capacity(b * NUM_ACTIONS);
     let mut v_dec_flat = Vec::with_capacity(b * MAX_PLAYERS);
