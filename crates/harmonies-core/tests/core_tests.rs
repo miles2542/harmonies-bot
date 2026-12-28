@@ -1215,3 +1215,206 @@ fn search_session_chunked_determinism_and_completed_q_policy() {
         "completed_q_policy sum != 1.0: {prob_sum}"
     );
 }
+
+#[test]
+fn reachability_lut_exactness_and_step_reach() {
+    use harmonies_core::{
+        step_reach, Color, StackState, BASE_NEXT_COLOR_MASK, BASE_REACH_DIST,
+        BASE_REQ_COLORS_PACKED, BUILDING_STATE_MASK, NUM_BASE_STACK_STATES, PLACE_TRANSITION,
+        REACH_UNREACHABLE,
+    };
+
+    // Verify self-distance = 0 and triangle inequality / exact BFS against PLACE_TRANSITION.
+    for from in 0..NUM_BASE_STACK_STATES {
+        assert_eq!(BASE_REACH_DIST[from][from], 0);
+        assert_eq!(BASE_NEXT_COLOR_MASK[from][from], 0);
+        assert_eq!(BASE_REQ_COLORS_PACKED[from][from], 0);
+    }
+
+    // Empty -> Tree3 (Br -> Br -> G): dist 3, next = Brown, req = 2*Brown + 1*Green.
+    let e = StackState::Empty as usize;
+    let t3 = StackState::Tree3 as usize;
+    assert_eq!(BASE_REACH_DIST[e][t3], 3);
+    assert_eq!(BASE_NEXT_COLOR_MASK[e][t3], 1u8 << Color::Brown as u8);
+    let req_t3 = BASE_REQ_COLORS_PACKED[e][t3];
+    assert_eq!((req_t3 >> (Color::Brown as usize * 4)) & 0xF, 2);
+    assert_eq!((req_t3 >> (Color::Green as usize * 4)) & 0xF, 1);
+
+    // Trunk2 -> Tree3: dist 1, next = Green.
+    let tr2 = StackState::Trunk2 as usize;
+    assert_eq!(BASE_REACH_DIST[tr2][t3], 1);
+    assert_eq!(BASE_NEXT_COLOR_MASK[tr2][t3], 1u8 << Color::Green as u8);
+
+    // Water -> Tree3: unreachable.
+    assert_eq!(BASE_REACH_DIST[StackState::Water as usize][t3], REACH_UNREACHABLE);
+
+    // step_reach on already-matched state with cube still returns (0, 0).
+    assert_eq!(
+        step_reach(StackState::Water as u8, true, 1u16 << StackState::Water as u8),
+        (0, 0)
+    );
+    // step_reach on unmatched state with cube returns UNREACHABLE.
+    assert_eq!(
+        step_reach(StackState::Trunk2 as u8, true, 1u16 << StackState::Tree3 as u8),
+        (REACH_UNREACHABLE, 0)
+    );
+    // step_reach on Empty -> BUILDING_STATE_MASK returns dist 2, next = Grey | Brown | Red.
+    let expected_bld_mask =
+        (1u8 << Color::Grey as u8) | (1u8 << Color::Brown as u8) | (1u8 << Color::Red as u8);
+    assert_eq!(
+        step_reach(StackState::Empty as u8, false, BUILDING_STATE_MASK),
+        (2, expected_bld_mask)
+    );
+    // Every next color in BASE_NEXT_COLOR_MASK strictly decreases distance by 1.
+    for from in 0..NUM_BASE_STACK_STATES {
+        for to in 0..NUM_BASE_STACK_STATES {
+            let d = BASE_REACH_DIST[from][to];
+            let m = BASE_NEXT_COLOR_MASK[from][to];
+            if d == 0 || d == REACH_UNREACHABLE {
+                assert_eq!(m, 0);
+            } else {
+                assert_ne!(m, 0);
+                for c in 0..6usize {
+                    let nxt = PLACE_TRANSITION[from][c];
+                    let valid_step = (nxt as usize) < NUM_BASE_STACK_STATES
+                        && BASE_REACH_DIST[nxt as usize][to] != REACH_UNREACHABLE
+                        && BASE_REACH_DIST[nxt as usize][to] + 1 == d;
+                    assert_eq!((m & (1u8 << c)) != 0, valid_step);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn obsv2_feasible_progress_one_away_gain_and_hole_synergy() {
+    use harmonies_core::obs::{
+        encode_obs_into, encode_obs_v1_into, ObsV1, CARD_ACTIVE_TERRAIN_OVERLAP,
+        CARD_BEST_PROGRESS, CARD_COMPLETABLE_FROM_HOLES, CARD_FEASIBLE_PLACEMENTS_NORM,
+        CARD_MAX_STACK_HEIGHT_NORM, CARD_MIN_TOKENS_TO_CUBE_NORM, CARD_OPP_CONTEST_SYNERGY,
+        HEX_ACTIVE_CARD_URGENCY_BASE, HEX_PATTERN_PROGRESS_BASE,
+        HEX_TOKEN_ADVANCES_ACTIVE_VAL_BASE, HEX_TOKEN_COMPLETES_ACTIVE_GAIN_BASE,
+        OBS_CARD_DIM, OBS_CARD_DIM_V1, OBS_HEX_DIM, OBS_HEX_DIM_V1,
+    };
+    use harmonies_core::{card_placements_for_hex, get_card, ActiveCard, Color};
+
+    let mut rng = Rng::new(77);
+    let mut st = GameState::new_game(GameConfig::new(2, BoardSide::SideA, false), &mut rng);
+    st.phase = Phase::TurnPlay;
+    st.active_player = 0;
+    st.picked_group = true;
+    st.hand_tokens = [0; 6];
+    st.hand_tokens[Color::Green as usize] = 1; // 1 Green in hand
+
+    // Pick card 1 (Tree3 + Water + ...), inspect its first placement at an interior hex.
+    let cid = 1u8;
+    let card = get_card(cid);
+    let anchor = 11u8;
+    let placements = card_placements_for_hex(BoardSide::SideA, cid, anchor);
+    assert!(!placements.is_empty());
+    let p = placements[0];
+
+    // Put card 1 in hero slot 0 (3 cubes remaining -> next gain = 4 pts = 0.4) and in opponent slot 0.
+    st.players[0].active_cards = [ActiveCard::default(); 4];
+    st.players[0].active_cards[0] = ActiveCard {
+        card_id: cid,
+        remaining_cubes: card.point_len,
+    };
+    st.players[1].active_cards = [ActiveCard::default(); 4];
+    st.players[1].active_cards[0] = ActiveCard {
+        card_id: cid,
+        remaining_cubes: card.point_len,
+    };
+
+    // Place exact required states on anchor and all other steps EXCEPT the Tree3 step,
+    // which we put at Trunk2 (1 Green away from Tree3).
+    let anchor_state = StackState::from_u8(card.cube_state_mask.trailing_zeros() as u8).unwrap();
+    let mut tree3_hex = None;
+    st.players[0]
+        .board
+        .set_cell(BoardSide::SideA, anchor, anchor_state, false);
+    for k in 0..card.other_len as usize {
+        let req_st = card.other_state_masks[k].trailing_zeros() as u8;
+        if req_st == StackState::Tree3 as u8 && tree3_hex.is_none() {
+            tree3_hex = Some(p[k]);
+            st.players[0]
+                .board
+                .set_cell(BoardSide::SideA, p[k], StackState::Trunk2, false);
+        } else {
+            let st_enum = StackState::from_u8(req_st).unwrap();
+            st.players[0]
+                .board
+                .set_cell(BoardSide::SideA, p[k], st_enum, false);
+        }
+    }
+    let build_hex = tree3_hex.expect("card 1 has a Tree3 step") as usize;
+
+    let mut obs_v2 = ObsV1::zeroed();
+    encode_obs_into(&st, true, false, &mut obs_v2);
+
+    // 1-away Green completion gain on build_hex must be > 0 (0.4 for card 1 first cube).
+    let g_idx = HEX_TOKEN_COMPLETES_ACTIVE_GAIN_BASE + Color::Green as usize;
+    assert!(
+        (obs_v2.hero_hex[build_hex][g_idx] - 0.4).abs() < 1e-5,
+        "expected 0.4 completion gain on build_hex, got {}",
+        obs_v2.hero_hex[build_hex][g_idx]
+    );
+    // Active card urgency on build_hex must be 1 / (1 + 1) = 0.5.
+    assert!(
+        (obs_v2.hero_hex[build_hex][HEX_ACTIVE_CARD_URGENCY_BASE] - 0.5).abs() < 1e-5,
+        "expected 0.5 urgency on build_hex, got {}",
+        obs_v2.hero_hex[build_hex][HEX_ACTIVE_CARD_URGENCY_BASE]
+    );
+    // Card slot 0 should be completable from hand (1 Green in hand), min_tokens = 1 -> 0.5,
+    // opp contest synergy = 1.0 (opponent holds same card), max height = 3/4 = 0.75.
+    assert_eq!(obs_v2.card_feats[0][CARD_COMPLETABLE_FROM_HOLES], 1.0);
+    assert!((obs_v2.card_feats[0][CARD_MIN_TOKENS_TO_CUBE_NORM] - 0.5).abs() < 1e-5);
+    assert!((obs_v2.card_feats[0][CARD_OPP_CONTEST_SYNERGY] - 1.0).abs() < 1e-5);
+    assert!((obs_v2.card_feats[0][CARD_MAX_STACK_HEIGHT_NORM] - 0.75).abs() < 1e-5);
+    assert!(obs_v2.card_feats[0][CARD_FEASIBLE_PLACEMENTS_NORM] > 0.0);
+    assert_eq!(obs_v2.card_feats[0][CARD_ACTIVE_TERRAIN_OVERLAP], 0.0); // no other active card
+
+    // Now test dead-blocked vs feasible progress:
+    // Fill every active hex on the board with Field (irreversible) except anchor (matched) and
+    // build_hex (Water, which cannot become Tree3).
+    for h in 0..BoardSide::SideA.hex_count() as u8 {
+        if h != anchor && !p[..card.other_len as usize].contains(&h) {
+            st.players[0]
+                .board
+                .set_cell(BoardSide::SideA, h, StackState::Field, false);
+        }
+    }
+    st.players[0]
+        .board
+        .set_cell(BoardSide::SideA, build_hex as u8, StackState::Water, false);
+
+    let mut obs_v1_dead = ObsV1::zeroed();
+    let mut obs_v2_dead = ObsV1::zeroed();
+    encode_obs_v1_into(&st, true, false, &mut obs_v1_dead);
+    encode_obs_into(&st, true, false, &mut obs_v2_dead);
+
+    // ObsV1 leaves extended channels strictly zeroed.
+    for h in 0..BoardSide::SideA.hex_count() {
+        for c in OBS_HEX_DIM_V1..OBS_HEX_DIM {
+            assert_eq!(obs_v1_dead.hero_hex[h][c], 0.0);
+        }
+    }
+    for s in 0..14 {
+        for c in OBS_CARD_DIM_V1..OBS_CARD_DIM {
+            assert_eq!(obs_v1_dead.card_feats[s][c], 0.0);
+        }
+    }
+    // ObsV1 falsely reports 2/3 progress on the dead placement at anchor; ObsV2 reports 0.0!
+    assert!(
+        obs_v1_dead.hero_hex[anchor as usize][HEX_PATTERN_PROGRESS_BASE] > 0.5,
+        "ObsV1 should report raw non-feasible progress"
+    );
+    assert_eq!(
+        obs_v2_dead.hero_hex[anchor as usize][HEX_PATTERN_PROGRESS_BASE], 0.0,
+        "ObsV2 must report 0.0 feasible progress on dead-blocked placement"
+    );
+    assert_eq!(obs_v2_dead.card_feats[0][CARD_BEST_PROGRESS], 0.0);
+    assert_eq!(obs_v2_dead.card_feats[0][CARD_FEASIBLE_PLACEMENTS_NORM], 0.0);
+    assert_eq!(obs_v2_dead.card_feats[0][CARD_MIN_TOKENS_TO_CUBE_NORM], 0.0);
+    assert_eq!(obs_v2_dead.hero_hex[build_hex][HEX_TOKEN_ADVANCES_ACTIVE_VAL_BASE], 0.0);
+}

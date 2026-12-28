@@ -23,11 +23,12 @@ pub use action::{
     SOLO_DISCARD_RIVER_BASE, STORE_SANCTUARY_CUBE_BASE,
 };
 pub use board::{
-    next_stack_state, Board, Color, StackState, ALL_COLORS, ANIMAL_CUBE_BIT, ANY_CUBE_BITS,
+    next_stack_state, step_reach, step_reach_with_req, Board, Color, StackState, ALL_COLORS,
+    ANIMAL_CUBE_BIT, ANY_CUBE_BITS, BASE_NEXT_COLOR_MASK, BASE_REACH_DIST, BASE_REQ_COLORS_PACKED,
     BUILDING_STATE_MASK, FIRST_SANCTUARY_CARD_ID, FIRST_SANCTUARY_DONE_STATE, ILLEGAL,
     INITIAL_BAG_COUNTS, NO_COLOR, NUM_BASE_STACK_STATES, NUM_COLORS, NUM_SANCTUARY_CARDS,
-    NUM_STACK_STATES, PLACE_TRANSITION, SANCTUARY_STEPS, STACK_HEIGHT, STATE_MASK_BITS, TOP_COLOR,
-    TOTAL_TOKENS, WHISPER_CUBE_BIT,
+    NUM_STACK_STATES, PLACE_TRANSITION, REACH_UNREACHABLE, SANCTUARY_STEPS, STACK_HEIGHT,
+    STATE_MASK_BITS, TOP_COLOR, TOTAL_TOKENS, WHISPER_CUBE_BIT,
 };
 pub use cards::{
     card_placements_for_hex, get_card, get_card_placement, legal_cube_hexes_mask, ActiveCard,
@@ -47,10 +48,11 @@ pub use nn::{
     SCORE_PMF_MIN, SCORE_PMF_STEP,
 };
 pub use obs::{
-    encode_obs_v1, encode_obs_v1_into, static_card_props_v1, ObsV1, OBS_CARD_DIM, OBS_CARD_SLOTS,
-    OBS_CARD_VOCAB, OBS_GLOBAL_DIM, OBS_HEX_COUNT, OBS_HEX_DIM, OBS_HOLE_COUNT, OBS_HOLE_DIM,
+    encode_obs, encode_obs_into, encode_obs_into_version, encode_obs_v1, encode_obs_v1_into,
+    static_card_props_v1, ObsV1, OBS_CARD_DIM, OBS_CARD_DIM_V1, OBS_CARD_SLOTS, OBS_CARD_VOCAB,
+    OBS_GLOBAL_DIM, OBS_HEX_COUNT, OBS_HEX_DIM, OBS_HEX_DIM_V1, OBS_HOLE_COUNT, OBS_HOLE_DIM,
     OBS_MODE_DIM, OBS_OPP_ACTIVE_CARDS, OBS_OPP_COUNT, OBS_OPP_DIM, OBS_STATIC_CARD_PROP_DIM,
-    STATIC_CARD_PROPS_V1,
+    OBS_VERSION_V1, OBS_VERSION_V2, STATIC_CARD_PROPS_V1,
 };
 pub use bot::{Bot, GreedyTurnBot, NnPolicyBot, RandomBot};
 pub use eval::{
