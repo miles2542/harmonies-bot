@@ -871,6 +871,152 @@ class TrainConfig:
     )
 
 
+def _pad_index_to_size(idx: torch.Tensor, target_size: int) -> torch.Tensor:
+    n_real = int(idx.shape[0])
+    if n_real >= target_size:
+        return idx
+    pad_idx = idx[:1].expand(target_size - n_real)
+    return torch.cat([idx, pad_idx], dim=0)
+
+
+def _pad_obs_dict_to_size(
+    obs: dict[str, torch.Tensor],
+    keys: tuple[str, ...],
+    target_size: int,
+) -> dict[str, torch.Tensor]:
+    first = obs[keys[0]]
+    n_real = int(first.shape[0])
+    if n_real >= target_size:
+        return {k: obs[k] for k in keys}
+    pad_n = target_size - n_real
+    return {
+        k: torch.cat(
+            [obs[k], obs[k][:1].expand((pad_n,) + obs[k].shape[1:])],
+            dim=0,
+        )
+        for k in keys
+    }
+
+
+def _build_static_padded_comb_obs(
+    mb_obs: dict[str, torch.Tensor],
+    aft_obs_t: dict[str, torch.Tensor],
+    a_idx: torch.Tensor | None,
+    dec_slot: int,
+    aft_slot: int,
+) -> tuple[dict[str, torch.Tensor], int]:
+    """Builds a fixed `[dec_slot + aft_slot]` mask-free observation dict for static compile."""
+    dec_pad = _pad_obs_dict_to_size(mb_obs, AFT_OBS_KEYS, dec_slot)
+    if a_idx is not None and int(a_idx.shape[0]) > 0:
+        n_real = int(a_idx.shape[0])
+        a_idx_pad = _pad_index_to_size(a_idx, aft_slot)
+        comb_obs = {
+            k: torch.cat([dec_pad[k], aft_obs_t[k][a_idx_pad]], dim=0)
+            for k in AFT_OBS_KEYS
+        }
+        return comb_obs, n_real
+    comb_obs = {
+        k: torch.cat([dec_pad[k], dec_pad[k][:aft_slot]], dim=0)
+        for k in AFT_OBS_KEYS
+    }
+    return comb_obs, 0
+
+
+def _eval_pfsp_slot_logits(
+    opp_exec_eval: nn.Module,
+    opp_exec_params: list[torch.Tensor],
+    slot_params: list[torch.Tensor],
+    obs_t: dict[str, torch.Tensor],
+    slot_idxs: np.ndarray,
+    b_pfsp: int,
+    *,
+    device: torch.device,
+    pad_to_static: bool,
+    amp_enabled: bool,
+    amp_dtype: torch.dtype,
+    use_cudagraphs: bool,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Evaluates one PFSP opponent slot through the shared compiled exec model."""
+    torch._foreach_copy_(opp_exec_params, slot_params)
+    n_total = int(slot_idxs.size)
+    idx_all = torch.from_numpy(slot_idxs).to(
+        device=device, dtype=torch.long, non_blocking=True
+    )
+    if n_total <= b_pfsp:
+        idx_pad = _pad_index_to_size(idx_all, b_pfsp) if pad_to_static else idx_all
+        o_obs = {k: obs_t[k].index_select(0, idx_pad) for k in AFT_OBS_KEYS}
+        if use_cudagraphs:
+            torch.compiler.cudagraph_mark_step_begin()
+        with torch.amp.autocast(device.type, enabled=amp_enabled, dtype=amp_dtype):
+            o_out = opp_exec_eval(
+                **o_obs, action_mask=None, mask_illegal=False, return_aux=False
+            )
+        o_mask = obs_t["action_mask"].index_select(0, idx_all)
+        o_logits = (
+            o_out["policy_logits"][:n_total]
+            .to(torch.float32)
+            .masked_fill(o_mask == 0, MASKED_LOGIT)
+        )
+        return idx_all, o_logits
+
+    logits_parts: list[torch.Tensor] = []
+    for c0 in range(0, n_total, b_pfsp):
+        idx_c = idx_all[c0 : c0 + b_pfsp]
+        n_real = int(idx_c.shape[0])
+        idx_pad = _pad_index_to_size(idx_c, b_pfsp) if pad_to_static else idx_c
+        o_obs = {k: obs_t[k].index_select(0, idx_pad) for k in AFT_OBS_KEYS}
+        if use_cudagraphs:
+            torch.compiler.cudagraph_mark_step_begin()
+        with torch.amp.autocast(device.type, enabled=amp_enabled, dtype=amp_dtype):
+            o_out = opp_exec_eval(
+                **o_obs, action_mask=None, mask_illegal=False, return_aux=False
+            )
+        o_mask = obs_t["action_mask"].index_select(0, idx_c)
+        logits_parts.append(
+            o_out["policy_logits"][:n_real]
+            .to(torch.float32)
+            .masked_fill(o_mask == 0, MASKED_LOGIT)
+        )
+    return idx_all, torch.cat(logits_parts, dim=0)
+
+
+def _eval_model_logp_chunks(
+    eval_model: nn.Module,
+    flat_obs: dict[str, torch.Tensor],
+    hero_flat_idx: torch.Tensor,
+    eval_chunk: int,
+    *,
+    device: torch.device,
+    batch_size: int,
+    pad_to_static: bool,
+    amp_enabled: bool,
+    amp_dtype: torch.dtype,
+    use_cudagraphs: bool,
+) -> torch.Tensor:
+    """Computes masked float32 policy log-probs on hero rows in static-padded chunks."""
+    out_logp = torch.zeros((batch_size, 283), device=device, dtype=torch.float32)
+    n_hero_flat = int(hero_flat_idx.shape[0])
+    for s0 in range(0, n_hero_flat, eval_chunk):
+        h_slice = hero_flat_idx[s0 : s0 + eval_chunk]
+        n_real = int(h_slice.shape[0])
+        h_pad = _pad_index_to_size(h_slice, eval_chunk) if pad_to_static else h_slice
+        mb_obs = {k: flat_obs[k].index_select(0, h_pad) for k in AFT_OBS_KEYS}
+        if use_cudagraphs:
+            torch.compiler.cudagraph_mark_step_begin()
+        with torch.amp.autocast(device.type, enabled=amp_enabled, dtype=amp_dtype):
+            e_out = eval_model(
+                **mb_obs, action_mask=None, mask_illegal=False, return_aux=False
+            )
+        e_mask = flat_obs["action_mask"].index_select(0, h_slice)
+        e_logits = (
+            e_out["policy_logits"][:n_real]
+            .to(torch.float32)
+            .masked_fill(e_mask == 0, MASKED_LOGIT)
+        )
+        out_logp.index_copy_(0, h_slice, F.log_softmax(e_logits, dim=-1))
+    return out_logp
+
+
 def _value_vec_from_heads(
     v_logits: torch.Tensor, active_seats: torch.Tensor
 ) -> torch.Tensor:
@@ -924,6 +1070,9 @@ def train_ppo(cfg: TrainConfig) -> dict[str, Any]:
 
     active_k = max(1, int(cfg.pfsp_active_k))
     opp_models: list[HarmoniesNet] = []
+    opp_slot_params: list[list[torch.Tensor]] = []
+    opp_exec_model: HarmoniesNet | None = None
+    opp_exec_params: list[torch.Tensor] = []
     if cfg.pfsp:
         for _ in range(active_k):
             om = HarmoniesNet(cfg.preset).to(device)
@@ -931,6 +1080,12 @@ def train_ppo(cfg: TrainConfig) -> dict[str, Any]:
             for p in om.parameters():
                 p.requires_grad_(False)
             opp_models.append(om)
+            opp_slot_params.append(list(om.parameters()))
+        opp_exec_model = copy.deepcopy(model).to(device)
+        opp_exec_model.eval()
+        for p in opp_exec_model.parameters():
+            p.requires_grad_(False)
+        opp_exec_params = list(opp_exec_model.parameters())
     active_opp_meta: list[tuple[str, str]] = []  # slot -> (tier, entry_name)
 
     optimizer = _make_adamw(
@@ -984,23 +1139,32 @@ def train_ppo(cfg: TrainConfig) -> dict[str, Any]:
     env_seed = int(cfg.seed) + seed_offset
     py_rng = random.Random(env_seed)
 
+    use_static_compile = bool(cfg.compile and device.type == "cuda")
     train_model: nn.Module = model
     hero_eval_model: nn.Module = model
     ema_eval_model: nn.Module = ema_model
-    opp_eval_models: list[nn.Module] = list(opp_models)
-    use_cudagraphs = (
-        cfg.compile and device.type == "cuda" and cfg.compile_mode == "reduce-overhead"
-    )
-    if cfg.compile and device.type == "cuda":
-        # Static-shape Inductor compile of the primary model only: dynamic=True
-        # backward stalls on SM 8.9 (PyTorch 2.14+cu130), whereas static shapes
-        # compile once (~4.5s fwd, ~74s fwd+bwd) with zero steady recompiles.
+    opp_exec_eval: nn.Module | None = opp_exec_model
+    use_cudagraphs = use_static_compile and cfg.compile_mode == "reduce-overhead"
+    if use_static_compile:
+        # Static-shape Inductor graphs avoid dynamic=True backward stalls on SM 8.9
+        # while keeping rollout, EMA, afterstate, and shared PFSP eval fully compiled.
         train_model = torch.compile(
             model,
             mode=cfg.compile_mode,
             dynamic=False,
         )
         hero_eval_model = train_model
+        ema_eval_model = torch.compile(
+            ema_model,
+            mode=cfg.compile_mode,
+            dynamic=False,
+        )
+        if opp_exec_model is not None:
+            opp_exec_eval = torch.compile(
+                opp_exec_model,
+                mode=cfg.compile_mode,
+                dynamic=False,
+            )
 
     env = hp.HarmoniesVecEnv(
         num_envs=cfg.num_envs,
@@ -1012,6 +1176,9 @@ def train_ppo(cfg: TrainConfig) -> dict[str, Any]:
     n_envs = cfg.num_envs
     t_steps = cfg.num_steps
     batch_size = n_envs * t_steps
+    b_pfsp = min(n_envs, max(128, n_envs // 2))
+    eval_chunk = min(batch_size, max(4096, cfg.minibatch_size))
+    aft_slot = max(1, cfg.minibatch_size // 4)
     total_updates = max(1, math.ceil(cfg.total_steps / batch_size))
 
     if cfg.pfsp and not pool_loaded:
@@ -1301,23 +1468,28 @@ def train_ppo(cfg: TrainConfig) -> dict[str, Any]:
                             torch.cuda.synchronize()
                         t_roll_hero_ms += (time.perf_counter() - ts0) * 1000.0
 
-                    # Slice obs_t on GPU for active PFSP opponent slots (zero extra CPU->GPU obs copies).
+                    # Slice obs_t on GPU for active PFSP opponent slots via 1 shared compiled exec model.
                     if prof_on:
                         ts0 = time.perf_counter()
-                    if is_pfsp_turn.any():
+                    if is_pfsp_turn.any() and opp_exec_eval is not None:
                         for slot in range(n_active_opps):
                             slot_idxs = np.flatnonzero(is_pfsp_turn & (env_opp_slot_np == slot))
                             if slot_idxs.size == 0:
                                 continue
-                            idx_t = torch.from_numpy(slot_idxs).to(
-                                device=device, dtype=torch.long, non_blocking=True
+                            idx_t, o_logits = _eval_pfsp_slot_logits(
+                                opp_exec_eval,
+                                opp_exec_params,
+                                opp_slot_params[slot],
+                                obs_t,
+                                slot_idxs,
+                                b_pfsp,
+                                device=device,
+                                pad_to_static=use_static_compile,
+                                amp_enabled=amp_enabled,
+                                amp_dtype=amp_dtype,
+                                use_cudagraphs=use_cudagraphs,
                             )
-                            o_obs = {k: v.index_select(0, idx_t) for k, v in obs_t.items()}
-                            with torch.amp.autocast(
-                                device.type, enabled=amp_enabled, dtype=amp_dtype
-                            ):
-                                o_out = opp_eval_models[slot](**o_obs, return_aux=False)
-                            o_probs = F.softmax(o_out["policy_logits"].to(torch.float32), dim=-1)
+                            o_probs = F.softmax(o_logits, dim=-1)
                             o_acts = torch.multinomial(o_probs, num_samples=1).squeeze(-1)
                             actions_gpu.index_copy_(0, idx_t, o_acts)
                     if prof_on:
@@ -1419,12 +1591,12 @@ def train_ppo(cfg: TrainConfig) -> dict[str, Any]:
                         torch.cuda.synchronize()
                     t_roll_boot_ms = (time.perf_counter() - ts0) * 1000.0
 
-                # Deferred single-batch GPU evaluation of all captured afterstates (reused in PPO).
+                # Deferred GPU evaluation of captured afterstates via compiled hero_eval_model.
                 if prof_on:
                     ts0 = time.perf_counter()
                 aft_idxs = np.flatnonzero(rb_has_after.reshape(batch_size))
                 n_aft = int(aft_idxs.size)
-                eval_chunk = max(4096, cfg.minibatch_size)
+                aft_eval_chunk = n_envs if use_static_compile else eval_chunk
                 if n_aft > 0:
                     aft_obs_t = {
                         k: torch.from_numpy(
@@ -1433,17 +1605,27 @@ def train_ppo(cfg: TrainConfig) -> dict[str, Any]:
                         for k, v in rb_after_obs.items()
                     }
                     aft_vecs_parts: list[np.ndarray] = []
-                    for a0 in range(0, n_aft, eval_chunk):
-                        a1 = min(n_aft, a0 + eval_chunk)
-                        a_chunk = {k: v[a0:a1] for k, v in aft_obs_t.items()}
+                    for a0 in range(0, n_aft, aft_eval_chunk):
+                        a1 = min(n_aft, a0 + aft_eval_chunk)
+                        n_real_a = a1 - a0
+                        a_chunk_raw = {k: v[a0:a1] for k, v in aft_obs_t.items()}
+                        a_chunk = (
+                            _pad_obs_dict_to_size(a_chunk_raw, AFT_OBS_KEYS, aft_eval_chunk)
+                            if use_static_compile
+                            else a_chunk_raw
+                        )
+                        if use_cudagraphs:
+                            torch.compiler.cudagraph_mark_step_begin()
                         with torch.amp.autocast(
                             device.type, enabled=amp_enabled, dtype=amp_dtype
                         ):
-                            a_out = model(
+                            a_out = hero_eval_model(
                                 **a_chunk, action_mask=None, mask_illegal=False, return_aux=False
                             )
                         aft_vecs_parts.append(
-                            _value_vec_from_heads(a_out["v_after_win"], a_chunk["active_seats"])
+                            _value_vec_from_heads(
+                                a_out["v_after_win"][:n_real_a], a_chunk_raw["active_seats"]
+                            )
                             .cpu()
                             .numpy()
                             .astype(np.float32)
@@ -1568,21 +1750,23 @@ def train_ppo(cfg: TrainConfig) -> dict[str, Any]:
                     torch.cuda.synchronize()
                 t_flatten_h2d_ms = (time.perf_counter() - ts0) * 1000.0
 
-            # Precompute EMA policy log_probs on hero rows only in large 4096+ chunks.
+            # Precompute EMA policy log_probs on hero rows in static-padded chunks.
             if prof_on:
                 ts0 = time.perf_counter()
             with torch.no_grad():
-                ema_logp_all = torch.zeros((batch_size, 283), device=device, dtype=torch.float32)
                 hero_flat_idx = torch.nonzero(flat_hero_mask, as_tuple=False).squeeze(-1)
-                n_hero_flat = int(hero_flat_idx.shape[0])
-                for s0 in range(0, n_hero_flat, eval_chunk):
-                    h_slice = hero_flat_idx[s0 : s0 + eval_chunk]
-                    mb_obs = {k: v.index_select(0, h_slice) for k, v in flat_obs.items()}
-                    with torch.amp.autocast(device.type, enabled=amp_enabled, dtype=amp_dtype):
-                        e_out = ema_eval_model(**mb_obs, return_aux=False)
-                    ema_logp_all.index_copy_(
-                        0, h_slice, F.log_softmax(e_out["policy_logits"].to(torch.float32), dim=-1)
-                    )
+                ema_logp_all = _eval_model_logp_chunks(
+                    ema_eval_model,
+                    flat_obs,
+                    hero_flat_idx,
+                    eval_chunk,
+                    device=device,
+                    batch_size=batch_size,
+                    pad_to_static=use_static_compile,
+                    amp_enabled=amp_enabled,
+                    amp_dtype=amp_dtype,
+                    use_cudagraphs=use_cudagraphs,
+                )
             if prof_on:
                 if prof_sync:
                     torch.cuda.synchronize()
@@ -1625,36 +1809,21 @@ def train_ppo(cfg: TrainConfig) -> dict[str, Any]:
                     mb_ema_lp = ema_logp_all[mb]
 
                     has_aft_mb = n_aft > 0 and aft_perm is not None and aft_cursor < n_aft
-                    use_static_aft_pad = (
-                        cfg.compile and device.type == "cuda" and b_dec == cfg.minibatch_size
-                    )
                     optimizer.zero_grad(set_to_none=True)
                     if use_cudagraphs:
                         torch.compiler.cudagraph_mark_step_begin()
-                    if use_static_aft_pad:
-                        aft_slot = max(1, cfg.minibatch_size // 2)
+                    if use_static_compile:
+                        dec_slot = cfg.minibatch_size
                         if has_aft_mb:
                             assert aft_perm is not None
                             take = min(aft_mb_size, aft_slot)
                             a_idx = aft_perm[aft_cursor : aft_cursor + take]
                             aft_cursor += int(a_idx.shape[0])
-                            n_real = int(a_idx.shape[0])
-                            if n_real < aft_slot:
-                                pad_idx = a_idx[:1].expand(aft_slot - n_real)
-                                a_idx_pad = torch.cat([a_idx, pad_idx], dim=0)
-                            else:
-                                a_idx_pad = a_idx
-                            comb_obs = {
-                                k: torch.cat([mb_obs[k], aft_obs_t[k][a_idx_pad]], dim=0)
-                                for k in AFT_OBS_KEYS
-                            }
                         else:
-                            n_real = 0
                             a_idx = None
-                            comb_obs = {
-                                k: torch.cat([mb_obs[k], mb_obs[k][:aft_slot]], dim=0)
-                                for k in AFT_OBS_KEYS
-                            }
+                        comb_obs, n_real = _build_static_padded_comb_obs(
+                            mb_obs, aft_obs_t, a_idx, dec_slot, aft_slot
+                        )
                         with torch.amp.autocast(
                             device.type, enabled=amp_enabled, dtype=amp_dtype
                         ):
@@ -1673,14 +1842,14 @@ def train_ppo(cfg: TrainConfig) -> dict[str, Any]:
                             a_seats = aft_obs_t["active_seats"][a_idx]
                             a_valid = torch.ones((n_real,), device=device, dtype=torch.bool)
                             v_aft_loss = masked_value_loss(
-                                comb_out["v_after_win"][b_dec : b_dec + n_real],
+                                comb_out["v_after_win"][dec_slot : dec_slot + n_real],
                                 aft_win_t[a_idx],
                                 a_seats,
                                 aft_score_t[a_idx],
                                 a_valid,
                             )
                             pmf_aft_loss = masked_pmf_loss(
-                                comb_out["pmf_after"][b_dec : b_dec + n_real],
+                                comb_out["pmf_after"][dec_slot : dec_slot + n_real],
                                 aft_score_t[a_idx],
                                 a_seats,
                                 aft_has_term_t[a_idx],
@@ -1844,6 +2013,52 @@ def train_ppo(cfg: TrainConfig) -> dict[str, Any]:
                         acc_kl_ema += kl_ema.detach()
                         acc_clip += clipfrac.detach()
                         n_mbs += 1
+
+                # Overflow guard: never silently drop trailing afterstates if n_aft > aft_slot * num_mbs.
+                if use_static_compile and n_aft > 0 and aft_perm is not None and aft_cursor < n_aft:
+                    dec_slot = cfg.minibatch_size
+                    dummy_dec_obs = {k: flat_obs[k][: min(batch_size, dec_slot)] for k in AFT_OBS_KEYS}
+                    while aft_cursor < n_aft:
+                        a_idx = aft_perm[aft_cursor : aft_cursor + aft_slot]
+                        aft_cursor += int(a_idx.shape[0])
+                        comb_obs, n_real = _build_static_padded_comb_obs(
+                            dummy_dec_obs, aft_obs_t, a_idx, dec_slot, aft_slot
+                        )
+                        optimizer.zero_grad(set_to_none=True)
+                        if use_cudagraphs:
+                            torch.compiler.cudagraph_mark_step_begin()
+                        with torch.amp.autocast(
+                            device.type, enabled=amp_enabled, dtype=amp_dtype
+                        ):
+                            comb_out = train_model(
+                                **comb_obs, action_mask=None, mask_illegal=False, return_aux=True
+                            )
+                        a_seats = aft_obs_t["active_seats"][a_idx]
+                        a_valid = torch.ones((n_real,), device=device, dtype=torch.bool)
+                        v_aft_ov = masked_value_loss(
+                            comb_out["v_after_win"][dec_slot : dec_slot + n_real],
+                            aft_win_t[a_idx],
+                            a_seats,
+                            aft_score_t[a_idx],
+                            a_valid,
+                        )
+                        pmf_aft_ov = masked_pmf_loss(
+                            comb_out["pmf_after"][dec_slot : dec_slot + n_real],
+                            aft_score_t[a_idx],
+                            a_seats,
+                            aft_has_term_t[a_idx],
+                        )
+                        ov_loss = cfg.vf_after_coef * v_aft_ov + cfg.pmf_coef * pmf_aft_ov
+                        if use_scaler:
+                            scaler.scale(ov_loss).backward()
+                            scaler.unscale_(optimizer)
+                            nn.utils.clip_grad_norm_(model.parameters(), cfg.max_grad_norm)
+                            scaler.step(optimizer)
+                            scaler.update()
+                        else:
+                            ov_loss.backward()
+                            nn.utils.clip_grad_norm_(model.parameters(), cfg.max_grad_norm)
+                            optimizer.step()
             if prof_on:
                 if prof_sync:
                     torch.cuda.synchronize()
