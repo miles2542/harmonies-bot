@@ -4,7 +4,7 @@ use crate::action::{
 };
 use crate::bot::Bot;
 use crate::nn::{
-    HarmoniesNet, NnOutput, NnScratch, SCORE_PMF_BINS, SCORE_PMF_MIN, SCORE_PMF_STEP,
+    EvalMode, HarmoniesNet, NnOutput, NnScratch, SCORE_PMF_BINS, SCORE_PMF_MIN, SCORE_PMF_STEP,
 };
 use crate::obs::{encode_obs_v1_into, ObsV1};
 use crate::state::{GameState, Phase, Rng, MAX_PLAYERS};
@@ -316,6 +316,7 @@ pub struct SearchSession {
     scratch: NnScratch,
     obs: ObsV1,
     out: NnOutput,
+    path_nodes: Vec<(usize, Option<usize>)>,
     sims_done: u32,
     target_total_sims: u32,
     nn_evals: u32,
@@ -324,12 +325,24 @@ pub struct SearchSession {
 
 impl SearchSession {
     pub fn new(state: GameState, net: &HarmoniesNet, cfg: SearchConfig, seed: u64) -> Self {
+        let scratch = net.make_scratch();
+        Self::new_with_scratch_and_obs(state, None, net, cfg, seed, scratch)
+    }
+
+    /// Creates a search session reusing a caller-owned `NnScratch` and optional pre-encoded root `ObsV1`.
+    pub fn new_with_scratch_and_obs(
+        state: GameState,
+        root_obs: Option<&ObsV1>,
+        net: &HarmoniesNet,
+        cfg: SearchConfig,
+        seed: u64,
+        mut scratch: NnScratch,
+    ) -> Self {
         let root_mask = if cfg.use_canonical_mask {
             state.canonical_actions()
         } else {
             state.legal_actions()
         };
-        let mut scratch = net.make_scratch();
         let mut obs = ObsV1::zeroed();
         let mut out = NnOutput::zeroed();
 
@@ -347,6 +360,7 @@ impl SearchSession {
                 scratch,
                 obs,
                 out,
+                path_nodes: Vec::new(),
                 sims_done: 0,
                 target_total_sims: 0,
                 nn_evals: 0,
@@ -354,8 +368,25 @@ impl SearchSession {
             };
         }
 
-        encode_obs_v1_into(&state, cfg.use_canonical_mask, false, &mut obs);
-        net.forward_into(&obs, true, &mut scratch, &mut out);
+        let need_pmf = state.config.num_players == 1;
+        if let Some(pre_obs) = root_obs {
+            net.forward_into_mode(
+                pre_obs,
+                true,
+                EvalMode::Decision { need_pmf },
+                &mut scratch,
+                &mut out,
+            );
+        } else {
+            encode_obs_v1_into(&state, cfg.use_canonical_mask, false, &mut obs);
+            net.forward_into_mode(
+                &obs,
+                true,
+                EvalMode::Decision { need_pmf },
+                &mut scratch,
+                &mut out,
+            );
+        }
         let root_v = eval_value_vec(&state, &out, false);
         let root_logits = out.policy_logits;
         let mut select_logits = root_logits;
@@ -371,6 +402,7 @@ impl SearchSession {
             select_pruned_children(&root_mask, &select_logits, cfg.max_root_children, true);
 
         let num_worlds = cfg.num_worlds.max(1);
+        let node_cap = (cfg.sims as usize).saturating_add(4);
         let mut worlds = Vec::with_capacity(num_worlds as usize);
         for w in 0..num_worlds {
             let mut root = Node::new_unexpanded(state);
@@ -389,8 +421,10 @@ impl SearchSession {
                 })
                 .collect();
             let w_seed = seed ^ ((w as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15));
+            let mut nodes = Vec::with_capacity(node_cap);
+            nodes.push(root);
             worlds.push(WorldTree {
-                nodes: vec![root],
+                nodes,
                 rng: Rng::new(w_seed),
             });
         }
@@ -406,11 +440,17 @@ impl SearchSession {
             scratch,
             obs,
             out,
+            path_nodes: Vec::with_capacity(24),
             sims_done: 0,
             target_total_sims: cfg.sims.saturating_mul(num_worlds),
             nn_evals: 1,
             single_action_fast: None,
         }
+    }
+
+    /// Reclaims the owned `NnScratch` so callers can reuse it across sequential searches.
+    pub fn into_scratch(self) -> NnScratch {
+        self.scratch
     }
 
     #[inline]
@@ -435,36 +475,43 @@ impl SearchSession {
     }
 
     fn run_one_sim(&mut self, w_idx: usize, net: &HarmoniesNet) {
-        let mut path_nodes: Vec<(usize, Option<usize>)> = Vec::with_capacity(24);
+        self.path_nodes.clear();
         let mut cur = 0usize;
+        let need_pmf = self.root_state.config.num_players == 1;
 
         let leaf_v = loop {
             let kind = self.worlds[w_idx].nodes[cur].kind;
             match kind {
                 NodeKind::Terminal => {
                     let v = terminal_value_vec(&self.worlds[w_idx].nodes[cur].state);
-                    path_nodes.push((cur, None));
+                    self.path_nodes.push((cur, None));
                     break v;
                 }
                 NodeKind::RefillChance => {
                     if !self.worlds[w_idx].nodes[cur].expanded {
                         let st = self.worlds[w_idx].nodes[cur].state;
                         encode_obs_v1_into(&st, self.cfg.use_canonical_mask, true, &mut self.obs);
-                        net.forward_into(&self.obs, false, &mut self.scratch, &mut self.out);
+                        net.forward_into_mode(
+                            &self.obs,
+                            false,
+                            EvalMode::Afterstate { need_pmf },
+                            &mut self.scratch,
+                            &mut self.out,
+                        );
                         self.nn_evals += 1;
                         let v_after = eval_value_vec(&st, &self.out, true);
                         let node = &mut self.worlds[w_idx].nodes[cur];
                         node.v_init = v_after;
                         node.expanded = true;
-                        path_nodes.push((cur, None));
+                        self.path_nodes.push((cur, None));
                         break v_after;
                     }
                     if !self.cfg.cross_turn_lookahead || self.cfg.max_refill_children == 0 {
                         let v_after = self.worlds[w_idx].nodes[cur].v_init;
-                        path_nodes.push((cur, None));
+                        self.path_nodes.push((cur, None));
                         break v_after;
                     }
-                    path_nodes.push((cur, None));
+                    self.path_nodes.push((cur, None));
                     let cur_children = self.worlds[w_idx].nodes[cur].refill_children.len();
                     if cur_children < self.cfg.max_refill_children as usize {
                         let mut next_st = self.worlds[w_idx].nodes[cur].state;
@@ -498,7 +545,13 @@ impl SearchSession {
                             st.legal_actions()
                         };
                         encode_obs_v1_into(&st, self.cfg.use_canonical_mask, false, &mut self.obs);
-                        net.forward_into(&self.obs, true, &mut self.scratch, &mut self.out);
+                        net.forward_into_mode(
+                            &self.obs,
+                            true,
+                            EvalMode::Decision { need_pmf },
+                            &mut self.scratch,
+                            &mut self.out,
+                        );
                         self.nn_evals += 1;
                         let v_dec = eval_value_vec(&st, &self.out, false);
                         let pruned = select_pruned_children(
@@ -520,13 +573,13 @@ impl SearchSession {
                                 w_vec: [0.0; MAX_PLAYERS],
                             })
                             .collect();
-                        path_nodes.push((cur, None));
+                        self.path_nodes.push((cur, None));
                         break v_dec;
                     }
 
                     let node = &self.worlds[w_idx].nodes[cur];
                     if node.edges.is_empty() {
-                        path_nodes.push((cur, None));
+                        self.path_nodes.push((cur, None));
                         break node.v_init;
                     }
                     let ap = node.state.active_player as usize;
@@ -550,7 +603,7 @@ impl SearchSession {
                         }
                     }
 
-                    path_nodes.push((cur, Some(best_edge)));
+                    self.path_nodes.push((cur, Some(best_edge)));
                     if let Some(child_idx) = self.worlds[w_idx].nodes[cur].edges[best_edge].child {
                         cur = child_idx;
                     } else {
@@ -567,7 +620,7 @@ impl SearchSession {
         };
 
         let np = self.root_state.config.num_players as usize;
-        for (node_idx, edge_opt) in path_nodes {
+        for &(node_idx, edge_opt) in &self.path_nodes {
             let node = &mut self.worlds[w_idx].nodes[node_idx];
             node.visits += 1;
             for p in 0..np {
