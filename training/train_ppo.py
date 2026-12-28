@@ -148,6 +148,22 @@ def hl_gauss_targets(
     return probs / probs.sum(dim=-1, keepdim=True)
 
 
+def compute_sl_kl_coef(
+    global_step: int,
+    sl_kl_coef: float,
+    sl_kl_decay_steps: int,
+) -> float:
+    """Linearly decays fixed-SL KL anchor weight from `sl_kl_coef` to 0 over `sl_kl_decay_steps`."""
+    if sl_kl_coef <= 0.0:
+        return 0.0
+    if sl_kl_decay_steps <= 0:
+        return float(sl_kl_coef)
+    if global_step >= sl_kl_decay_steps:
+        return 0.0
+    progress = max(0.0, float(global_step) / float(sl_kl_decay_steps))
+    return float(sl_kl_coef) * (1.0 - progress)
+
+
 def compute_wsd_lr(
     step: int,
     total_steps: int,
@@ -838,6 +854,9 @@ class TrainConfig:
     aux_turns_coef: float = 0.05
     beta_kl: float = 0.02
     ema_decay: float = 0.995
+    sl_anchor_checkpoint: str = ""
+    sl_kl_coef: float = 0.0
+    sl_kl_decay_steps: int = 20_000_000
     update_epochs: int = 3
     minibatch_size: int = 512
     max_grad_norm: float = 1.0
@@ -1139,10 +1158,30 @@ def train_ppo(cfg: TrainConfig) -> dict[str, Any]:
     env_seed = int(cfg.seed) + seed_offset
     py_rng = random.Random(env_seed)
 
+    has_sl_anchor = bool(cfg.sl_anchor_checkpoint) and cfg.sl_kl_coef > 0.0
+    sl_anchor_params: list[torch.Tensor] | None = None
+    eval_exec_model: HarmoniesNet | None = None
+    eval_exec_params: list[torch.Tensor] = []
+    if has_sl_anchor:
+        sl_path = Path(cfg.sl_anchor_checkpoint)
+        if not sl_path.exists():
+            raise FileNotFoundError(f"sl_anchor_checkpoint not found: {sl_path}")
+        sl_ckpt = torch.load(sl_path, map_location=device, weights_only=False)
+        sl_model = HarmoniesNet(cfg.preset).to(device)
+        sl_model.load_state_dict(sl_ckpt["model"])
+        sl_model.eval()
+        sl_anchor_params = [p.detach().clone() for p in sl_model.parameters()]
+        del sl_model
+        eval_exec_model = copy.deepcopy(ema_model).to(device)
+        eval_exec_model.eval()
+        for p in eval_exec_model.parameters():
+            p.requires_grad_(False)
+        eval_exec_params = list(eval_exec_model.parameters())
+
     use_static_compile = bool(cfg.compile and device.type == "cuda")
     train_model: nn.Module = model
     hero_eval_model: nn.Module = model
-    ema_eval_model: nn.Module = ema_model
+    ema_eval_model: nn.Module = eval_exec_model if eval_exec_model is not None else ema_model
     opp_exec_eval: nn.Module | None = opp_exec_model
     use_cudagraphs = use_static_compile and cfg.compile_mode == "reduce-overhead"
     if use_static_compile:
@@ -1155,7 +1194,7 @@ def train_ppo(cfg: TrainConfig) -> dict[str, Any]:
         )
         hero_eval_model = train_model
         ema_eval_model = torch.compile(
-            ema_model,
+            eval_exec_model if eval_exec_model is not None else ema_model,
             mode=cfg.compile_mode,
             dynamic=False,
         )
@@ -1750,11 +1789,19 @@ def train_ppo(cfg: TrainConfig) -> dict[str, Any]:
                     torch.cuda.synchronize()
                 t_flatten_h2d_ms = (time.perf_counter() - ts0) * 1000.0
 
-            # Precompute EMA policy log_probs on hero rows in static-padded chunks.
+            # Precompute EMA (and optional frozen SL anchor) policy log_probs on hero rows.
             if prof_on:
                 ts0 = time.perf_counter()
+            eff_sl_kl = (
+                compute_sl_kl_coef(global_step, cfg.sl_kl_coef, cfg.sl_kl_decay_steps)
+                if has_sl_anchor
+                else 0.0
+            )
+            sl_logp_all: torch.Tensor | None = None
             with torch.no_grad():
                 hero_flat_idx = torch.nonzero(flat_hero_mask, as_tuple=False).squeeze(-1)
+                if eval_exec_model is not None:
+                    torch._foreach_copy_(eval_exec_params, ema_params_list)
                 ema_logp_all = _eval_model_logp_chunks(
                     ema_eval_model,
                     flat_obs,
@@ -1767,6 +1814,20 @@ def train_ppo(cfg: TrainConfig) -> dict[str, Any]:
                     amp_dtype=amp_dtype,
                     use_cudagraphs=use_cudagraphs,
                 )
+                if eff_sl_kl > 0.0 and sl_anchor_params is not None and eval_exec_model is not None:
+                    torch._foreach_copy_(eval_exec_params, sl_anchor_params)
+                    sl_logp_all = _eval_model_logp_chunks(
+                        ema_eval_model,
+                        flat_obs,
+                        hero_flat_idx,
+                        eval_chunk,
+                        device=device,
+                        batch_size=batch_size,
+                        pad_to_static=use_static_compile,
+                        amp_enabled=amp_enabled,
+                        amp_dtype=amp_dtype,
+                        use_cudagraphs=use_cudagraphs,
+                    )
             if prof_on:
                 if prof_sync:
                     torch.cuda.synchronize()
@@ -1780,6 +1841,7 @@ def train_ppo(cfg: TrainConfig) -> dict[str, Any]:
             acc_aux = torch.zeros((), device=device)
             acc_ent = torch.zeros((), device=device)
             acc_kl_ema = torch.zeros((), device=device)
+            acc_kl_sl = torch.zeros((), device=device)
             acc_clip = torch.zeros((), device=device)
             n_mbs = 0
 
@@ -1947,7 +2009,17 @@ def train_ppo(cfg: TrainConfig) -> dict[str, Any]:
                     safe_ema_lp = torch.where(mask_valid, mb_ema_lp, torch.zeros_like(mb_ema_lp))
                     kl_per_row = (probs * (safe_lp - safe_ema_lp)).sum(dim=-1).clamp_min(0.0)
                     hero_f = mb_hero.to(torch.float32)
-                    kl_ema = (kl_per_row * hero_f).sum() / hero_f.sum().clamp_min(1.0)
+                    hero_denom = hero_f.sum().clamp_min(1.0)
+                    kl_ema = (kl_per_row * hero_f).sum() / hero_denom
+
+                    # Optional decaying fixed-SL KL anchor over legal actions on hero rows.
+                    if eff_sl_kl > 0.0 and sl_logp_all is not None:
+                        mb_sl_lp = sl_logp_all[mb]
+                        safe_sl_lp = torch.where(mask_valid, mb_sl_lp, torch.zeros_like(mb_sl_lp))
+                        kl_sl_per_row = (probs * (safe_lp - safe_sl_lp)).sum(dim=-1).clamp_min(0.0)
+                        kl_sl = (kl_sl_per_row * hero_f).sum() / hero_denom
+                    else:
+                        kl_sl = torch.zeros((), device=device)
 
                     # Decision value (100% of rows via TD-lambda) + Score-PMF (terminal-labeled rows).
                     all_valid = torch.ones((b_dec,), device=device, dtype=torch.bool)
@@ -1990,6 +2062,7 @@ def train_ppo(cfg: TrainConfig) -> dict[str, Any]:
                         + cfg.pmf_coef * pmf_total
                         + aux_total
                         + cfg.beta_kl * kl_ema
+                        + eff_sl_kl * kl_sl
                     )
 
                     if use_scaler:
@@ -2011,6 +2084,7 @@ def train_ppo(cfg: TrainConfig) -> dict[str, Any]:
                         acc_aux += aux_total.detach()
                         acc_ent += mean_ent.detach()
                         acc_kl_ema += kl_ema.detach()
+                        acc_kl_sl += kl_sl.detach()
                         acc_clip += clipfrac.detach()
                         n_mbs += 1
 
@@ -2125,6 +2199,7 @@ def train_ppo(cfg: TrainConfig) -> dict[str, Any]:
                     acc_ent * inv_mb,
                     acc_kl_ema * inv_mb,
                     acc_clip * inv_mb,
+                    acc_kl_sl * inv_mb,
                 ]
             ).cpu().tolist()
 
@@ -2150,6 +2225,9 @@ def train_ppo(cfg: TrainConfig) -> dict[str, Any]:
                 "episodes_finished": episodes_finished,
                 "mean_ep_score": ep_scores_sum / max(1, episodes_finished),
             }
+            if has_sl_anchor:
+                row["kl_sl"] = stats[8]
+                row["eff_sl_kl_coef"] = float(eff_sl_kl)
 
             if not _weights_are_finite(model) or not _weights_are_finite(ema_model):
                 final_status = "failed_nonfinite"
@@ -2242,11 +2320,17 @@ def train_ppo(cfg: TrainConfig) -> dict[str, Any]:
             last_metrics = row
 
             if update_idx == 1 or update_idx % 5 == 0 or global_step >= cfg.total_steps:
+                sl_msg = (
+                    f" kl_sl={row['kl_sl']:.4f} sl_w={eff_sl_kl:.4f}"
+                    if has_sl_anchor
+                    else ""
+                )
                 print(
                     f"[upd {update_idx}/{total_updates} step={global_step}] "
                     f"sps={row['sps']:.0f} lr={row['lr']:.2e} pg={row['pg_loss']:.4f} "
                     f"vd={row['v_dec_loss']:.4f} va={row['v_after_loss']:.4f} "
-                    f"pmf={row['pmf_loss']:.4f} ent={row['entropy']:.3f} kl={row['kl_ema']:.4f}",
+                    f"pmf={row['pmf_loss']:.4f} ent={row['entropy']:.3f} kl={row['kl_ema']:.4f}"
+                    f"{sl_msg}",
                     flush=True,
                 )
 
@@ -2316,6 +2400,11 @@ def parse_args(argv: list[str] | None = None) -> TrainConfig:
     p.add_argument("--decay-mode", choices=["hold", "cooldown"], default="hold")
     p.add_argument("--cooldown-steps", type=int, default=0)
     p.add_argument("--min-lr-frac", type=float, default=0.05)
+    p.add_argument("--lambda-refill", type=float, default=0.65)
+    p.add_argument("--lambda-round", type=float, default=0.85)
+    p.add_argument("--sl-anchor-checkpoint", default="")
+    p.add_argument("--sl-kl-coef", type=float, default=0.0)
+    p.add_argument("--sl-kl-decay-steps", type=int, default=20_000_000)
     p.add_argument("--update-epochs", type=int, default=3)
     p.add_argument("--minibatch-size", type=int, default=512)
     p.add_argument("--pfsp", action=argparse.BooleanOptionalAction, default=True)
@@ -2351,6 +2440,11 @@ def parse_args(argv: list[str] | None = None) -> TrainConfig:
         decay_mode=a.decay_mode,
         cooldown_steps=a.cooldown_steps,
         min_lr_frac=a.min_lr_frac,
+        lambda_refill=a.lambda_refill,
+        lambda_round=a.lambda_round,
+        sl_anchor_checkpoint=a.sl_anchor_checkpoint,
+        sl_kl_coef=a.sl_kl_coef,
+        sl_kl_decay_steps=a.sl_kl_decay_steps,
         update_epochs=a.update_epochs,
         minibatch_size=a.minibatch_size,
         pfsp=a.pfsp,

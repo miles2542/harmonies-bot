@@ -23,10 +23,12 @@ from training.train_ppo import (
     _value_vec_from_heads,
     compute_gae_and_targets,
     compute_masked_ppo_policy_loss,
+    compute_sl_kl_coef,
     compute_wsd_lr,
     hl_gauss_targets,
     masked_pmf_loss,
     masked_value_loss,
+    parse_args,
     train_ppo,
 )
 
@@ -686,3 +688,123 @@ def test_shared_pfsp_opp_exec_model_foreach_copy_parity() -> None:
             **{k: v.index_select(0, idx_t) for k, v in obs_t.items()}, return_aux=False
         )["policy_logits"].to(torch.float32)
         assert float((refreshed_logits - ref2).abs().max().item()) < 1e-5
+
+
+def test_sl_kl_anchor_schedule_training_skip_and_resume_continuity(tmp_path: Path) -> None:
+    assert compute_sl_kl_coef(0, 0.0, 20_000_000) == 0.0
+    assert math.isclose(compute_sl_kl_coef(0, 0.05, 1000), 0.05, rel_tol=1e-6)
+    assert math.isclose(compute_sl_kl_coef(500, 0.05, 1000), 0.025, rel_tol=1e-6)
+    assert compute_sl_kl_coef(1000, 0.05, 1000) == 0.0
+    assert compute_sl_kl_coef(5000, 0.05, 1000) == 0.0
+
+    # Create a distinct frozen SL checkpoint.
+    torch.manual_seed(999)
+    sl_model = HarmoniesNet("base").eval()
+    with torch.no_grad():
+        for p in sl_model.parameters():
+            p.normal_(mean=0.0, std=0.04)
+    sl_ckpt_path = tmp_path / "frozen_sl.pt"
+    torch.save({"preset": "base", "model": sl_model.state_dict()}, sl_ckpt_path)
+
+    run_dir = tmp_path / "ppo_sl_anchor"
+    # 2 updates (batch_size = 8 * 16 = 128), decay_steps = 256 -> active on upd 1 & 2.
+    cfg1 = TrainConfig(
+        preset="base",
+        device="cpu",
+        amp=False,
+        seed=42,
+        num_envs=8,
+        num_steps=16,
+        total_steps=256,
+        lambda_refill=0.92,
+        lambda_round=0.95,
+        sl_anchor_checkpoint=str(sl_ckpt_path),
+        sl_kl_coef=0.05,
+        sl_kl_decay_steps=256,
+        update_epochs=1,
+        minibatch_size=64,
+        pfsp=False,
+        eval_interval=0,
+        out_dir=str(run_dir),
+    )
+    train_ppo(cfg1)
+    rows1 = [
+        json.loads(line)
+        for line in (run_dir / "metrics.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
+    assert len(rows1) == 2
+    assert math.isclose(rows1[0]["eff_sl_kl_coef"], 0.05, abs_tol=1e-6)
+    assert rows1[0]["kl_sl"] > 0.0 and math.isfinite(rows1[0]["kl_sl"])
+    assert math.isclose(rows1[1]["eff_sl_kl_coef"], 0.025, abs_tol=1e-6)
+    assert rows1[1]["kl_sl"] > 0.0 and math.isfinite(rows1[1]["kl_sl"])
+
+    # Verify ema_model in saved checkpoint was NOT overwritten by frozen SL weights.
+    ckpt_after = torch.load(run_dir / "latest.pt", map_location="cpu", weights_only=False)
+    ema_diff = max(
+        float((ckpt_after["ema_model"][k] - sl_model.state_dict()[k]).abs().max().item())
+        for k in sl_model.state_dict()
+        if ckpt_after["ema_model"][k].is_floating_point()
+    )
+    assert ema_diff > 1e-3
+
+    # Resume for 1 more update (global_step=256 >= sl_kl_decay_steps=256 -> skipped cleanly).
+    cfg2 = TrainConfig(
+        preset="base",
+        device="cpu",
+        amp=False,
+        seed=42,
+        num_envs=8,
+        num_steps=16,
+        total_steps=384,
+        lambda_refill=0.92,
+        lambda_round=0.95,
+        sl_anchor_checkpoint=str(sl_ckpt_path),
+        sl_kl_coef=0.05,
+        sl_kl_decay_steps=256,
+        update_epochs=1,
+        minibatch_size=64,
+        pfsp=False,
+        eval_interval=0,
+        resume=str(run_dir),
+        out_dir=str(run_dir),
+    )
+    train_ppo(cfg2)
+    rows2 = [
+        json.loads(line)
+        for line in (run_dir / "metrics.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
+    assert len(rows2) == 3
+    assert rows2[2]["eff_sl_kl_coef"] == 0.0
+    assert rows2[2]["kl_sl"] == 0.0
+
+
+def test_parse_args_horizon_and_sl_anchor_flags() -> None:
+    cfg_default = parse_args([])
+    assert math.isclose(cfg_default.lambda_refill, 0.65, rel_tol=1e-6)
+    assert math.isclose(cfg_default.lambda_round, 0.85, rel_tol=1e-6)
+    assert cfg_default.sl_anchor_checkpoint == ""
+    assert cfg_default.sl_kl_coef == 0.0
+    assert cfg_default.sl_kl_decay_steps == 20_000_000
+
+    cfg_custom = parse_args(
+        [
+            "--lambda-refill",
+            "0.92",
+            "--lambda-round",
+            "0.95",
+            "--num-steps",
+            "128",
+            "--sl-anchor-checkpoint",
+            "best_sl.pt",
+            "--sl-kl-coef",
+            "0.04",
+            "--sl-kl-decay-steps",
+            "15000000",
+        ]
+    )
+    assert math.isclose(cfg_custom.lambda_refill, 0.92, rel_tol=1e-6)
+    assert math.isclose(cfg_custom.lambda_round, 0.95, rel_tol=1e-6)
+    assert cfg_custom.num_steps == 128
+    assert cfg_custom.sl_anchor_checkpoint == "best_sl.pt"
+    assert math.isclose(cfg_custom.sl_kl_coef, 0.04, rel_tol=1e-6)
+    assert cfg_custom.sl_kl_decay_steps == 15_000_000
