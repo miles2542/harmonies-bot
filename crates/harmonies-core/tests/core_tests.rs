@@ -1184,6 +1184,7 @@ fn search_session_chunked_determinism_and_completed_q_policy() {
         max_refill_children: 2,
         add_gumbel_noise: false,
         use_canonical_mask: true,
+        ..SearchConfig::default()
     };
 
     // Run chunked in steps of 5 sims vs one-shot finish and assert identical results.

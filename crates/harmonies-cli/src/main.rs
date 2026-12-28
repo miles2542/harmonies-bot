@@ -592,6 +592,16 @@ fn parse_bot_spec(spec: &str) -> Result<ParsedBotSpec, String> {
                 cfg.c_puct = v
                     .parse::<f32>()
                     .map_err(|_| format!("invalid c_puct='{v}' in '{spec}'"))?;
+            } else if let Some(v) = part.strip_prefix("reuse=") {
+                cfg.reuse_subtree = match v {
+                    "1" | "true" => true,
+                    "0" | "false" => false,
+                    _ => return Err(format!("invalid reuse='{v}' in '{spec}'")),
+                };
+            } else if let Some(v) = part.strip_prefix("min_new_sims=") {
+                cfg.min_new_sims = v
+                    .parse::<u32>()
+                    .map_err(|_| format!("invalid min_new_sims='{v}' in '{spec}'"))?;
             } else {
                 path_parts.push(part);
             }

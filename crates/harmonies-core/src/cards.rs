@@ -66,6 +66,9 @@ pub struct CardDef {
     pub other_len: u8,
     /// True if any pattern step matches a transient state that accepts further base stacking.
     pub has_transient_state: bool,
+    /// 5-bit mask of transient stack states required by this card's pattern:
+    /// bit 0 = Mountain1, bit 1 = Mountain2, bit 2 = Trunk1, bit 3 = Trunk2, bit 4 = Red1.
+    pub transient_states_mask: u8,
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -138,17 +141,24 @@ const fn make_card(
     let mut cube_state_mask = 0u16;
     let mut other_state_masks = [0u16; 3];
     let mut other_len = 0u8;
-    let mut has_transient_state = false;
-    let transient_bits = (1u16 << StackState::Mountain1 as u8)
-        | (1u16 << StackState::Mountain2 as u8)
-        | (1u16 << StackState::Trunk1 as u8)
-        | (1u16 << StackState::Trunk2 as u8)
-        | (1u16 << StackState::Red1 as u8);
+    let mut transient_states_mask = 0u8;
     let mut i = 0usize;
     while i < pattern_len as usize {
         let st = pattern[i];
-        if (st.state_mask & transient_bits) != 0 {
-            has_transient_state = true;
+        if (st.state_mask & (1u16 << StackState::Mountain1 as u8)) != 0 {
+            transient_states_mask |= 1u8 << 0;
+        }
+        if (st.state_mask & (1u16 << StackState::Mountain2 as u8)) != 0 {
+            transient_states_mask |= 1u8 << 1;
+        }
+        if (st.state_mask & (1u16 << StackState::Trunk1 as u8)) != 0 {
+            transient_states_mask |= 1u8 << 2;
+        }
+        if (st.state_mask & (1u16 << StackState::Trunk2 as u8)) != 0 {
+            transient_states_mask |= 1u8 << 3;
+        }
+        if (st.state_mask & (1u16 << StackState::Red1 as u8)) != 0 {
+            transient_states_mask |= 1u8 << 4;
         }
         if st.allow_cube {
             cube_step_idx = i as u8;
@@ -159,6 +169,7 @@ const fn make_card(
         }
         i += 1;
     }
+    let has_transient_state = transient_states_mask != 0;
     CardDef {
         type_arg,
         card_type,
@@ -179,6 +190,7 @@ const fn make_card(
         other_state_masks,
         other_len,
         has_transient_state,
+        transient_states_mask,
     }
 }
 

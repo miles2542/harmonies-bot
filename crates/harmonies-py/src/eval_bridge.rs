@@ -1722,7 +1722,8 @@ fn run_single_reanalyze_game(
     let mut decisions: Vec<ReanalyzeDecRec> = Vec::with_capacity(96);
     let mut afterstates: Vec<ReanalyzeAftRec> = Vec::with_capacity(32);
     let mut pi_entropy_sum = 0.0f64;
-    let mut scratch = net.make_scratch();
+    let mut session: Option<SearchSession> = None;
+    let mut last_action: Option<u16> = None;
 
     while st.phase != Phase::GameOver {
         if st.phase == Phase::AwaitingRefill {
@@ -1734,6 +1735,7 @@ fn run_single_reanalyze_game(
             });
             turn_idx += 1;
             st.apply_refill(&mut rng);
+            last_action = None;
             continue;
         }
 
@@ -1745,6 +1747,7 @@ fn run_single_reanalyze_game(
         if legal_cnt == 1 {
             if let Some(sole) = legal.iter().next() {
                 st.apply_action(sole);
+                last_action = None;
                 continue;
             }
             break;
@@ -1755,10 +1758,26 @@ fn run_single_reanalyze_game(
         let mut d_obs = ObsV1::zeroed();
         encode_obs_v1_into(&st, true, false, &mut d_obs);
 
-        let mut sess =
-            SearchSession::new_with_scratch_and_obs(st, Some(&d_obs), net, scfg, step_seed, scratch);
-        let adv = sess.finish(net);
-        scratch = sess.into_scratch();
+        let adv = if let Some(ref mut sess) = session {
+            if let Some(prev_act) = last_action {
+                sess.advance(prev_act, st, Some(&d_obs), net, step_seed);
+            } else {
+                sess.reset_to(st, Some(&d_obs), net, step_seed);
+            }
+            sess.finish(net)
+        } else {
+            let mut sess = SearchSession::new_with_scratch_and_obs(
+                st,
+                Some(&d_obs),
+                net,
+                scfg,
+                step_seed,
+                net.make_scratch(),
+            );
+            let adv = sess.finish(net);
+            session = Some(sess);
+            adv
+        };
 
         let ap = st.active_player as usize;
         let mut v_rel = [0.0f32; 4];
@@ -1794,6 +1813,7 @@ fn run_single_reanalyze_game(
         });
 
         st.apply_action(chosen);
+        last_action = Some(chosen);
     }
 
     let mut win_targets_abs = [0.0f32; 4];
@@ -1860,6 +1880,8 @@ fn run_single_reanalyze_game(
     temperature = 1.0,
     temp_drop_turn = 12,
     num_threads = 0,
+    reuse_subtree = true,
+    min_new_sims = 0,
 ))]
 #[allow(clippy::too_many_arguments)]
 pub fn rust_generate_reanalyze_batch<'py>(
@@ -1879,6 +1901,8 @@ pub fn rust_generate_reanalyze_batch<'py>(
     temperature: f32,
     temp_drop_turn: u32,
     num_threads: usize,
+    reuse_subtree: bool,
+    min_new_sims: u32,
 ) -> PyResult<Py<PyDict>> {
     let net = HarmoniesNet::from_hrm1_bytes(weights_bytes)
         .map_err(|e| PyValueError::new_err(format!("invalid HRM1 weights: {e:?}")))?;
@@ -1896,6 +1920,8 @@ pub fn rust_generate_reanalyze_batch<'py>(
         cross_turn_lookahead,
         add_gumbel_noise,
         use_canonical_mask: true,
+        reuse_subtree,
+        min_new_sims,
         ..SearchConfig::default()
     };
 
