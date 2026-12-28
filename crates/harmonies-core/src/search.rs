@@ -754,9 +754,34 @@ impl SearchSession {
             .map(|c| c.action)
             .unwrap_or_else(|| self.root_mask.nth_set(0).unwrap());
 
+        let np = self.root_state.config.num_players as usize;
+        let backed_up_root_v = if self.sims_done == 0 || self.worlds.is_empty() {
+            self.root_v
+        } else {
+            let mut total_root_visits: u64 = 0;
+            let mut sum_w = [0.0f64; MAX_PLAYERS];
+            for w in &self.worlds {
+                let root = &w.nodes[0];
+                total_root_visits += root.visits as u64;
+                for p in 0..np {
+                    sum_w[p] += root.w_vec[p] as f64;
+                }
+            }
+            if total_root_visits > 0 {
+                let inv = 1.0f64 / (total_root_visits as f64);
+                let mut v = [0.0f32; MAX_PLAYERS];
+                for p in 0..np {
+                    v[p] = (sum_w[p] * inv) as f32;
+                }
+                v
+            } else {
+                self.root_v
+            }
+        };
+
         SearchAdvice {
             best_action,
-            root_v: self.root_v,
+            root_v: backed_up_root_v,
             completed_q_policy,
             candidates,
             sims_done: self.sims_done,
@@ -782,5 +807,96 @@ impl<'a> Bot for SearchBot<'a> {
         let seed = rng.next_u64();
         let mut session = SearchSession::new(*state, self.net, self.cfg, seed);
         session.finish(self.net).best_action
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bot::GreedyTurnBot;
+    use crate::geometry::BoardSide;
+    use crate::nn::Hrm1Config;
+    use crate::state::GameConfig;
+
+    #[test]
+    fn snapshot_returns_backed_up_root_value() {
+        let net = HarmoniesNet::init_random(Hrm1Config::base(), 0x1234_5678);
+        let mut rng = Rng::new(0xDEAD_BEEF);
+        let mut greedy = GreedyTurnBot;
+
+        // 2P non-trivial mid-game position
+        let cfg_2p = GameConfig::with_expansions(2, BoardSide::SideB, false, true, false, false);
+        let mut st = GameState::new_game(cfg_2p, &mut rng);
+        for _ in 0..18 {
+            if st.phase == Phase::AwaitingRefill {
+                st.apply_refill(&mut rng);
+            } else if st.phase != Phase::GameOver {
+                let a = greedy.select_action(&st, &mut rng);
+                st.apply_action(a);
+            }
+        }
+        while st.phase == Phase::AwaitingRefill {
+            st.apply_refill(&mut rng);
+        }
+
+        let scfg0 = SearchConfig {
+            sims: 0,
+            num_worlds: 1,
+            ..SearchConfig::default()
+        };
+        let mut sess0 = SearchSession::new(st, &net, scfg0, 777);
+        let raw_0ply = sess0.snapshot().root_v;
+
+        let scfg = SearchConfig {
+            sims: 32,
+            num_worlds: 2,
+            ..SearchConfig::default()
+        };
+        let mut sess = SearchSession::new(st, &net, scfg, 777);
+        let adv = sess.finish(&net);
+
+        let mut expected = [0.0f32; MAX_PLAYERS];
+        let mut total_v = 0u64;
+        for w in &sess.worlds {
+            total_v += w.nodes[0].visits as u64;
+            for p in 0..2 {
+                expected[p] += w.nodes[0].w_vec[p];
+            }
+        }
+        for p in 0..2 {
+            expected[p] /= total_v as f32;
+            assert!(
+                (adv.root_v[p] - expected[p]).abs() < 1e-5,
+                "root_v[{p}] mismatch: got {} expected {}",
+                adv.root_v[p],
+                expected[p]
+            );
+        }
+        let sum2: f32 = adv.root_v[0] + adv.root_v[1];
+        assert!((sum2 - 1.0).abs() < 1e-4, "2P root_v sum={sum2}");
+        let diff_0ply = (adv.root_v[0] - raw_0ply[0]).abs() + (adv.root_v[1] - raw_0ply[1]).abs();
+        assert!(
+            diff_0ply > 1e-6,
+            "backed-up root_v should differ from raw 0-ply root_v (diff={diff_0ply})"
+        );
+
+        // 4P sum ~ 1.0
+        let cfg_4p = GameConfig::crescendo(4, BoardSide::SideC, false);
+        let st4 = GameState::new_game(cfg_4p, &mut rng);
+        let mut sess4 = SearchSession::new(st4, &net, scfg, 888);
+        let adv4 = sess4.finish(&net);
+        let sum4: f32 = adv4.root_v[..4].iter().sum();
+        assert!((sum4 - 1.0).abs() < 1e-4, "4P root_v sum={sum4}");
+
+        // 1P Solo finite and in [0.0, 2.0]
+        let cfg_1p = GameConfig::new(1, BoardSide::SideA, false);
+        let st1 = GameState::new_game(cfg_1p, &mut rng);
+        let mut sess1 = SearchSession::new(st1, &net, scfg, 999);
+        let adv1 = sess1.finish(&net);
+        assert!(
+            adv1.root_v[0].is_finite() && (0.0..=2.0).contains(&adv1.root_v[0]),
+            "1P root_v out of range: {}",
+            adv1.root_v[0]
+        );
     }
 }

@@ -1594,6 +1594,10 @@ impl HarmoniesNet {
     }
 
     /// Zero-allocation forward pass evaluating only the heads required by `mode`.
+    ///
+    /// Fields of `out` skipped by `mode` (for example `policy_logits` and `v_dec_win`
+    /// under `EvalMode::Afterstate`, or `pmf_*` when `need_pmf == false`) are left
+    /// untouched and may contain stale values from prior calls.
     pub fn forward_into_mode(
         &self,
         obs: &ObsV1,
@@ -1602,7 +1606,7 @@ impl HarmoniesNet {
         s: &mut NnScratch,
         out: &mut NnOutput,
     ) {
-        debug_assert_eq!(s.cfg, self.cfg);
+        assert_eq!(s.cfg, self.cfg, "NnScratch config mismatch");
         let avx2 = self.use_avx2_fma;
         let dh = self.cfg.d_hex;
         let dc = self.cfg.d_card;
@@ -2315,5 +2319,17 @@ mod tests {
         let mut out_aft_nopmf = NnOutput::zeroed();
         net.forward_into_mode(&obs, false, EvalMode::Afterstate { need_pmf: false }, &mut s_fast, &mut out_aft_nopmf);
         assert_eq!(out_aft_nopmf.v_after_win, out_fast.v_after_win);
+    }
+
+    #[test]
+    #[should_panic(expected = "NnScratch config mismatch")]
+    fn mismatched_scratch_panics_in_release() {
+        let mut rng = Rng::new(0x1111_2222);
+        let st = GameState::new_game(GameConfig::new(2, BoardSide::SideA, false), &mut rng);
+        let obs = encode_obs_v1(&st, true, false);
+        let net_med = HarmoniesNet::init_random(Hrm1Config::medium(), 0x3333_4444);
+        let mut scratch_base = NnScratch::new(Hrm1Config::base());
+        let mut out = NnOutput::zeroed();
+        net_med.forward_into_mode(&obs, false, EvalMode::Full, &mut scratch_base, &mut out);
     }
 }

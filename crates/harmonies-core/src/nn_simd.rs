@@ -83,7 +83,7 @@ pub(crate) unsafe fn silu_inplace_avx2(buf: &mut [f32]) {
 
 #[target_feature(enable = "avx2,fma")]
 pub(crate) unsafe fn add_bias_silu_inplace_avx2(buf: &mut [f32], bias: &[f32]) {
-    debug_assert_eq!(buf.len(), bias.len());
+    assert_eq!(buf.len(), bias.len());
     let len = buf.len();
     let ptr = buf.as_mut_ptr();
     let bptr = bias.as_ptr();
@@ -107,7 +107,7 @@ pub(crate) unsafe fn add_bias_silu_inplace_avx2(buf: &mut [f32], bias: &[f32]) {
 
 #[target_feature(enable = "avx2,fma")]
 pub(crate) unsafe fn dot_avx2(a: &[f32], b: &[f32]) -> f32 {
-    debug_assert_eq!(a.len(), b.len());
+    assert_eq!(a.len(), b.len());
     let len = a.len();
     let pa = a.as_ptr();
     let pb = b.as_ptr();
@@ -139,7 +139,7 @@ pub(crate) unsafe fn dot_avx2(a: &[f32], b: &[f32]) -> f32 {
 
 #[target_feature(enable = "avx2,fma")]
 pub(crate) unsafe fn axpy_avx2(dst: &mut [f32], src: &[f32], alpha: f32) {
-    debug_assert_eq!(dst.len(), src.len());
+    assert_eq!(dst.len(), src.len());
     let len = dst.len();
     let pd = dst.as_mut_ptr();
     let ps = src.as_ptr();
@@ -168,7 +168,7 @@ pub(crate) unsafe fn axpy_avx2(dst: &mut [f32], src: &[f32], alpha: f32) {
 
 #[target_feature(enable = "avx2,fma")]
 pub(crate) unsafe fn add_inplace_avx2(dst: &mut [f32], src: &[f32]) {
-    debug_assert_eq!(dst.len(), src.len());
+    assert_eq!(dst.len(), src.len());
     let len = dst.len();
     let pd = dst.as_mut_ptr();
     let ps = src.as_ptr();
@@ -202,9 +202,9 @@ pub(crate) unsafe fn hex_dw_accum_avx2(
     dw_w: &[f32],
 ) {
     let len = nbsum.len();
-    debug_assert_eq!(dw.len(), len);
-    debug_assert_eq!(y_nb.len(), len);
-    debug_assert_eq!(dw_w.len(), len);
+    assert_eq!(dw.len(), len);
+    assert_eq!(y_nb.len(), len);
+    assert_eq!(dw_w.len(), len);
     let pn = nbsum.as_mut_ptr();
     let pd = dw.as_mut_ptr();
     let py = y_nb.as_ptr();
@@ -236,9 +236,9 @@ pub(crate) unsafe fn layernorm_avx2(
     eps: f32,
 ) {
     let dim = input.len();
-    debug_assert_eq!(weight.len(), dim);
-    debug_assert_eq!(bias.len(), dim);
-    debug_assert_eq!(output.len(), dim);
+    assert_eq!(weight.len(), dim);
+    assert_eq!(bias.len(), dim);
+    assert_eq!(output.len(), dim);
     let px = input.as_ptr();
     let pw = weight.as_ptr();
     let pb = bias.as_ptr();
@@ -297,8 +297,8 @@ pub(crate) unsafe fn layernorm_inplace_avx2(
     eps: f32,
 ) {
     let dim = buf.len();
-    debug_assert_eq!(weight.len(), dim);
-    debug_assert_eq!(bias.len(), dim);
+    assert_eq!(weight.len(), dim);
+    assert_eq!(bias.len(), dim);
     let px = buf.as_mut_ptr();
     let pw = weight.as_ptr();
     let pb = bias.as_ptr();
