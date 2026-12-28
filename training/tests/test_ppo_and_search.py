@@ -15,16 +15,20 @@ from training.model import HarmoniesNet
 from training.train_ppo import (
     AFT_OBS_KEYS,
     TrainConfig,
+    _build_static_padded_comb_obs,
+    _eval_pfsp_slot_logits,
     _rotate_abs_to_rel,
     _rotate_rel_to_abs,
     _select_amp_dtype,
     _value_vec_from_heads,
     compute_gae_and_targets,
     compute_masked_ppo_policy_loss,
+    compute_sl_kl_coef,
     compute_wsd_lr,
     hl_gauss_targets,
     masked_pmf_loss,
     masked_value_loss,
+    parse_args,
     train_ppo,
 )
 
@@ -509,3 +513,298 @@ def test_concatenated_decision_afterstate_forward_matches_separate_gradients() -
         assert p_sep.grad is not None and p_cat.grad is not None, f"missing grad for {name}"
         max_diff = float((p_sep.grad - p_cat.grad).abs().max().item())
         assert max_diff < 1e-5, f"grad mismatch on {name}: max_diff={max_diff}"
+
+
+def test_static_padded_aft_slot_and_tail_minibatch_gradient_parity() -> None:
+    def _rand_obs(b: int) -> dict[str, torch.Tensor]:
+        return {
+            "hero_hex": torch.randn(b, 26, 40),
+            "card_ids": torch.randint(0, 73, (b, 14), dtype=torch.uint8),
+            "card_feats": torch.randn(b, 14, 16),
+            "opp_card_ids": torch.randint(0, 73, (b, 3, 4), dtype=torch.uint8),
+            "opp_feats": torch.randn(b, 3, 48),
+            "holes": torch.randn(b, 5, 8),
+            "global_feats": torch.randn(b, 64),
+            "side_idx": torch.randint(0, 4, (b,), dtype=torch.uint8),
+            "active_seats": torch.randint(1, 5, (b,), dtype=torch.uint8),
+        }
+
+    dec_slot = 16
+    aft_slot = max(1, dec_slot // 4)  # 4 (25%)
+    for b_dec, n_real in [(16, 0), (16, 3), (10, 2)]:
+        torch.manual_seed(100 + b_dec * 10 + n_real)
+        m_ref = HarmoniesNet("base").train()
+        m_pad = HarmoniesNet("base").train()
+        m_pad.load_state_dict(m_ref.state_dict())
+
+        dec_obs = _rand_obs(b_dec)
+        dec_mask = torch.ones(b_dec, 283, dtype=torch.uint8)
+        dec_mask[:, 40:] = 0
+        aft_obs = _rand_obs(max(1, n_real + 2))
+        a_idx = torch.arange(n_real, dtype=torch.long) if n_real > 0 else None
+
+        # Reference unpadded forward+backward
+        o_d = m_ref(**dec_obs, action_mask=dec_mask, mask_illegal=True, return_aux=True)
+        loss_ref = (
+            o_d["policy_logits"].masked_fill(dec_mask == 0, 0.0).pow(2).mean()
+            + o_d["v_dec_win"].pow(2).mean()
+            + o_d["pmf_dec"].pow(2).mean()
+            + o_d["aux_cat_scores"].pow(2).mean()
+            + o_d["aux_final_cubes"].pow(2).mean()
+            + o_d["aux_turns_left"].pow(2).mean()
+        )
+        if n_real > 0 and a_idx is not None:
+            o_a = m_ref(
+                **{k: v[a_idx] for k, v in aft_obs.items()},
+                action_mask=None,
+                mask_illegal=False,
+                return_aux=False,
+            )
+            loss_ref = loss_ref + o_a["v_after_win"].pow(2).mean() + o_a["pmf_after"].pow(2).mean()
+        loss_ref.backward()
+
+        # Static-padded [dec_slot + aft_slot] forward+backward
+        comb_obs, got_real = _build_static_padded_comb_obs(dec_obs, aft_obs, a_idx, dec_slot, aft_slot)
+        assert got_real == n_real
+        assert comb_obs["hero_hex"].shape[0] == dec_slot + aft_slot
+        o_p = m_pad(**comb_obs, action_mask=None, mask_illegal=False, return_aux=True)
+        logits_p = o_p["policy_logits"][:b_dec].masked_fill(dec_mask == 0, -1e9)
+        loss_pad = (
+            logits_p.masked_fill(dec_mask == 0, 0.0).pow(2).mean()
+            + o_p["v_dec_win"][:b_dec].pow(2).mean()
+            + o_p["pmf_dec"][:b_dec].pow(2).mean()
+            + o_p["aux_cat_scores"][:b_dec].pow(2).mean()
+            + o_p["aux_final_cubes"][:b_dec].pow(2).mean()
+            + o_p["aux_turns_left"][:b_dec].pow(2).mean()
+        )
+        if got_real > 0:
+            loss_pad = (
+                loss_pad
+                + o_p["v_after_win"][dec_slot : dec_slot + got_real].pow(2).mean()
+                + o_p["pmf_after"][dec_slot : dec_slot + got_real].pow(2).mean()
+            )
+        loss_pad.backward()
+
+        assert math.isclose(loss_ref.item(), loss_pad.item(), abs_tol=1e-5)
+        for (name, p_ref), (_, p_pad) in zip(m_ref.named_parameters(), m_pad.named_parameters()):
+            if p_ref.grad is None:
+                assert p_pad.grad is None or float(p_pad.grad.abs().max().item()) == 0.0, (
+                    f"unexpected grad leak (b_dec={b_dec}, n_real={n_real}) on {name}"
+                )
+                continue
+            assert p_pad.grad is not None, f"missing grad for {name}"
+            diff = float((p_ref.grad - p_pad.grad).abs().max().item())
+            assert diff < 1e-5, f"grad mismatch (b_dec={b_dec}, n_real={n_real}) on {name}: {diff}"
+
+    # Overflow guard: verify zero afterstates are dropped when n_aft > aft_slot * num_mbs.
+    n_aft = 11
+    num_mbs = 2
+    aft_perm = torch.arange(n_aft, dtype=torch.long)
+    aft_mb_size = max(1, math.ceil(n_aft / num_mbs))
+    aft_cursor = 0
+    visited: list[int] = []
+    for _ in range(num_mbs):
+        take = min(aft_mb_size, aft_slot)
+        a_idx = aft_perm[aft_cursor : aft_cursor + take]
+        aft_cursor += int(a_idx.shape[0])
+        visited.extend(a_idx.tolist())
+    while aft_cursor < n_aft:
+        a_idx = aft_perm[aft_cursor : aft_cursor + aft_slot]
+        aft_cursor += int(a_idx.shape[0])
+        visited.extend(a_idx.tolist())
+    assert visited == list(range(n_aft))
+
+
+def test_shared_pfsp_opp_exec_model_foreach_copy_parity() -> None:
+    torch.manual_seed(777)
+    n_envs = 12
+    b_pfsp = 5
+    opp_models = [HarmoniesNet("base").eval() for _ in range(3)]
+    for i, om in enumerate(opp_models):
+        torch.manual_seed(1000 + i)
+        with torch.no_grad():
+            for p in om.parameters():
+                p.normal_(mean=0.0, std=0.05)
+    opp_slot_params = [list(om.parameters()) for om in opp_models]
+    opp_exec_model = HarmoniesNet("base").eval()
+    opp_exec_params = list(opp_exec_model.parameters())
+
+    obs_t = {
+        "hero_hex": torch.randn(n_envs, 26, 40),
+        "card_ids": torch.randint(0, 73, (n_envs, 14), dtype=torch.uint8),
+        "card_feats": torch.randn(n_envs, 14, 16),
+        "opp_card_ids": torch.randint(0, 73, (n_envs, 3, 4), dtype=torch.uint8),
+        "opp_feats": torch.randn(n_envs, 3, 48),
+        "holes": torch.randn(n_envs, 5, 8),
+        "global_feats": torch.randn(n_envs, 64),
+        "side_idx": torch.randint(0, 4, (n_envs,), dtype=torch.uint8),
+        "active_seats": torch.randint(1, 5, (n_envs,), dtype=torch.uint8),
+        "action_mask": torch.ones(n_envs, 283, dtype=torch.uint8),
+    }
+    obs_t["action_mask"][:, 60:] = 0
+
+    # Test single-chunk (padded to b_pfsp) and multi-chunk (> b_pfsp) slots.
+    slot_tests = [
+        (0, np.array([1, 4, 9], dtype=np.int64)),
+        (1, np.array([0, 2, 3, 5, 6, 8, 11], dtype=np.int64)),
+        (2, np.array([7], dtype=np.int64)),
+    ]
+    with torch.no_grad():
+        for slot, idxs in slot_tests:
+            idx_t, got_logits = _eval_pfsp_slot_logits(
+                opp_exec_model,
+                opp_exec_params,
+                opp_slot_params[slot],
+                obs_t,
+                idxs,
+                b_pfsp,
+                device=torch.device("cpu"),
+                pad_to_static=True,
+                amp_enabled=False,
+                amp_dtype=torch.float32,
+                use_cudagraphs=False,
+            )
+            ref_obs = {k: v.index_select(0, idx_t) for k, v in obs_t.items()}
+            ref_logits = opp_models[slot](**ref_obs, return_aux=False)["policy_logits"].to(torch.float32)
+            diff = float((got_logits - ref_logits).abs().max().item())
+            assert diff < 1e-5, f"slot {slot} parity mismatch: max_diff={diff}"
+
+        # Refresh slot 0 in-place via load_state_dict and verify foreach_copy_ picks up new weights.
+        opp_models[0].load_state_dict(opp_models[2].state_dict())
+        idx_t, refreshed_logits = _eval_pfsp_slot_logits(
+            opp_exec_model,
+            opp_exec_params,
+            opp_slot_params[0],
+            obs_t,
+            np.array([0, 3, 6], dtype=np.int64),
+            b_pfsp,
+            device=torch.device("cpu"),
+            pad_to_static=True,
+            amp_enabled=False,
+            amp_dtype=torch.float32,
+            use_cudagraphs=False,
+        )
+        ref2 = opp_models[2](
+            **{k: v.index_select(0, idx_t) for k, v in obs_t.items()}, return_aux=False
+        )["policy_logits"].to(torch.float32)
+        assert float((refreshed_logits - ref2).abs().max().item()) < 1e-5
+
+
+def test_sl_kl_anchor_schedule_training_skip_and_resume_continuity(tmp_path: Path) -> None:
+    assert compute_sl_kl_coef(0, 0.0, 20_000_000) == 0.0
+    assert math.isclose(compute_sl_kl_coef(0, 0.05, 1000), 0.05, rel_tol=1e-6)
+    assert math.isclose(compute_sl_kl_coef(500, 0.05, 1000), 0.025, rel_tol=1e-6)
+    assert compute_sl_kl_coef(1000, 0.05, 1000) == 0.0
+    assert compute_sl_kl_coef(5000, 0.05, 1000) == 0.0
+
+    # Create a distinct frozen SL checkpoint.
+    torch.manual_seed(999)
+    sl_model = HarmoniesNet("base").eval()
+    with torch.no_grad():
+        for p in sl_model.parameters():
+            p.normal_(mean=0.0, std=0.04)
+    sl_ckpt_path = tmp_path / "frozen_sl.pt"
+    torch.save({"preset": "base", "model": sl_model.state_dict()}, sl_ckpt_path)
+
+    run_dir = tmp_path / "ppo_sl_anchor"
+    # 2 updates (batch_size = 8 * 16 = 128), decay_steps = 256 -> active on upd 1 & 2.
+    cfg1 = TrainConfig(
+        preset="base",
+        device="cpu",
+        amp=False,
+        seed=42,
+        num_envs=8,
+        num_steps=16,
+        total_steps=256,
+        lambda_refill=0.92,
+        lambda_round=0.95,
+        sl_anchor_checkpoint=str(sl_ckpt_path),
+        sl_kl_coef=0.05,
+        sl_kl_decay_steps=256,
+        update_epochs=1,
+        minibatch_size=64,
+        pfsp=False,
+        eval_interval=0,
+        out_dir=str(run_dir),
+    )
+    train_ppo(cfg1)
+    rows1 = [
+        json.loads(line)
+        for line in (run_dir / "metrics.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
+    assert len(rows1) == 2
+    assert math.isclose(rows1[0]["eff_sl_kl_coef"], 0.05, abs_tol=1e-6)
+    assert rows1[0]["kl_sl"] > 0.0 and math.isfinite(rows1[0]["kl_sl"])
+    assert math.isclose(rows1[1]["eff_sl_kl_coef"], 0.025, abs_tol=1e-6)
+    assert rows1[1]["kl_sl"] > 0.0 and math.isfinite(rows1[1]["kl_sl"])
+
+    # Verify ema_model in saved checkpoint was NOT overwritten by frozen SL weights.
+    ckpt_after = torch.load(run_dir / "latest.pt", map_location="cpu", weights_only=False)
+    ema_diff = max(
+        float((ckpt_after["ema_model"][k] - sl_model.state_dict()[k]).abs().max().item())
+        for k in sl_model.state_dict()
+        if ckpt_after["ema_model"][k].is_floating_point()
+    )
+    assert ema_diff > 1e-3
+
+    # Resume for 1 more update (global_step=256 >= sl_kl_decay_steps=256 -> skipped cleanly).
+    cfg2 = TrainConfig(
+        preset="base",
+        device="cpu",
+        amp=False,
+        seed=42,
+        num_envs=8,
+        num_steps=16,
+        total_steps=384,
+        lambda_refill=0.92,
+        lambda_round=0.95,
+        sl_anchor_checkpoint=str(sl_ckpt_path),
+        sl_kl_coef=0.05,
+        sl_kl_decay_steps=256,
+        update_epochs=1,
+        minibatch_size=64,
+        pfsp=False,
+        eval_interval=0,
+        resume=str(run_dir),
+        out_dir=str(run_dir),
+    )
+    train_ppo(cfg2)
+    rows2 = [
+        json.loads(line)
+        for line in (run_dir / "metrics.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
+    assert len(rows2) == 3
+    assert rows2[2]["eff_sl_kl_coef"] == 0.0
+    assert rows2[2]["kl_sl"] == 0.0
+
+
+def test_parse_args_horizon_and_sl_anchor_flags() -> None:
+    cfg_default = parse_args([])
+    assert math.isclose(cfg_default.lambda_refill, 0.65, rel_tol=1e-6)
+    assert math.isclose(cfg_default.lambda_round, 0.85, rel_tol=1e-6)
+    assert cfg_default.sl_anchor_checkpoint == ""
+    assert cfg_default.sl_kl_coef == 0.0
+    assert cfg_default.sl_kl_decay_steps == 20_000_000
+
+    cfg_custom = parse_args(
+        [
+            "--lambda-refill",
+            "0.92",
+            "--lambda-round",
+            "0.95",
+            "--num-steps",
+            "128",
+            "--sl-anchor-checkpoint",
+            "best_sl.pt",
+            "--sl-kl-coef",
+            "0.04",
+            "--sl-kl-decay-steps",
+            "15000000",
+        ]
+    )
+    assert math.isclose(cfg_custom.lambda_refill, 0.92, rel_tol=1e-6)
+    assert math.isclose(cfg_custom.lambda_round, 0.95, rel_tol=1e-6)
+    assert cfg_custom.num_steps == 128
+    assert cfg_custom.sl_anchor_checkpoint == "best_sl.pt"
+    assert math.isclose(cfg_custom.sl_kl_coef, 0.04, rel_tol=1e-6)
+    assert cfg_custom.sl_kl_decay_steps == 15_000_000
