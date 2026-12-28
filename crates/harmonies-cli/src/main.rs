@@ -574,10 +574,25 @@ fn parse_bot_spec(spec: &str) -> Result<ParsedBotSpec, String> {
         return Ok(ParsedBotSpec::Greedy);
     }
     if let Some(rest) = spec.strip_prefix("nn:") {
-        return Ok(ParsedBotSpec::Nn(load_model_spec(rest)?));
+        let mut use_int8 = false;
+        let mut path_parts: Vec<&str> = Vec::new();
+        for part in rest.split(':') {
+            if let Some(v) = part.strip_prefix("int8=") {
+                use_int8 = match v {
+                    "1" | "true" => true,
+                    "0" | "false" => false,
+                    _ => return Err(format!("invalid int8='{v}' in '{spec}'")),
+                };
+            } else {
+                path_parts.push(part);
+            }
+        }
+        let model_path = path_parts.join(":");
+        return Ok(ParsedBotSpec::Nn(load_model_spec(&model_path)?.with_int8(use_int8)));
     }
     if let Some(rest) = spec.strip_prefix("search:") {
         let mut cfg = SearchConfig::default();
+        let mut use_int8 = false;
         let mut path_parts: Vec<&str> = Vec::new();
         for part in rest.split(':') {
             if let Some(v) = part.strip_prefix("sims=") {
@@ -602,12 +617,21 @@ fn parse_bot_spec(spec: &str) -> Result<ParsedBotSpec, String> {
                 cfg.min_new_sims = v
                     .parse::<u32>()
                     .map_err(|_| format!("invalid min_new_sims='{v}' in '{spec}'"))?;
+            } else if let Some(v) = part.strip_prefix("int8=") {
+                use_int8 = match v {
+                    "1" | "true" => true,
+                    "0" | "false" => false,
+                    _ => return Err(format!("invalid int8='{v}' in '{spec}'")),
+                };
             } else {
                 path_parts.push(part);
             }
         }
         let model_path = path_parts.join(":");
-        return Ok(ParsedBotSpec::Search(load_model_spec(&model_path)?, cfg));
+        return Ok(ParsedBotSpec::Search(
+            load_model_spec(&model_path)?.with_int8(use_int8),
+            cfg,
+        ));
     }
     Err(format!(
         "unknown bot spec '{spec}' (expected random | greedy | nn:<path> | search:<path>[:sims=64][:worlds=1][:c_puct=1.5])"

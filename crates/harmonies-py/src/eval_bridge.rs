@@ -70,10 +70,27 @@ fn parse_bot_spec(spec: &str, inline_bytes: Option<&[u8]>) -> PyResult<ArenaBotK
         return Ok(ArenaBotKind::Greedy);
     }
     if let Some(rest) = spec.strip_prefix("nn:") {
-        return Ok(ArenaBotKind::Nn(load_net_from_spec(rest, inline_bytes)?));
+        let mut use_int8 = false;
+        let mut path_parts: Vec<&str> = Vec::new();
+        for part in rest.split(':') {
+            if let Some(v) = part.strip_prefix("int8=") {
+                use_int8 = match v {
+                    "1" | "true" => true,
+                    "0" | "false" => false,
+                    _ => return Err(PyValueError::new_err(format!("invalid int8='{v}'"))),
+                };
+            } else {
+                path_parts.push(part);
+            }
+        }
+        let model_spec = path_parts.join(":");
+        return Ok(ArenaBotKind::Nn(
+            load_net_from_spec(&model_spec, inline_bytes)?.with_int8(use_int8),
+        ));
     }
     if let Some(rest) = spec.strip_prefix("search:") {
         let mut cfg = SearchConfig::default();
+        let mut use_int8 = false;
         let mut path_parts: Vec<&str> = Vec::new();
         for part in rest.split(':') {
             if let Some(v) = part.strip_prefix("sims=") {
@@ -88,13 +105,29 @@ fn parse_bot_spec(spec: &str, inline_bytes: Option<&[u8]>) -> PyResult<ArenaBotK
                 cfg.c_puct = v
                     .parse::<f32>()
                     .map_err(|_| PyValueError::new_err(format!("invalid c_puct='{v}'")))?;
+            } else if let Some(v) = part.strip_prefix("reuse=") {
+                cfg.reuse_subtree = match v {
+                    "1" | "true" => true,
+                    "0" | "false" => false,
+                    _ => return Err(PyValueError::new_err(format!("invalid reuse='{v}'"))),
+                };
+            } else if let Some(v) = part.strip_prefix("min_new_sims=") {
+                cfg.min_new_sims = v
+                    .parse::<u32>()
+                    .map_err(|_| PyValueError::new_err(format!("invalid min_new_sims='{v}'")))?;
+            } else if let Some(v) = part.strip_prefix("int8=") {
+                use_int8 = match v {
+                    "1" | "true" => true,
+                    "0" | "false" => false,
+                    _ => return Err(PyValueError::new_err(format!("invalid int8='{v}'"))),
+                };
             } else {
                 path_parts.push(part);
             }
         }
         let model_spec = path_parts.join(":");
         return Ok(ArenaBotKind::Search(
-            load_net_from_spec(&model_spec, inline_bytes)?,
+            load_net_from_spec(&model_spec, inline_bytes)?.with_int8(use_int8),
             cfg,
         ));
     }
@@ -1882,6 +1915,7 @@ fn run_single_reanalyze_game(
     num_threads = 0,
     reuse_subtree = true,
     min_new_sims = 0,
+    use_int8 = true,
 ))]
 #[allow(clippy::too_many_arguments)]
 pub fn rust_generate_reanalyze_batch<'py>(
@@ -1903,9 +1937,11 @@ pub fn rust_generate_reanalyze_batch<'py>(
     num_threads: usize,
     reuse_subtree: bool,
     min_new_sims: u32,
+    use_int8: bool,
 ) -> PyResult<Py<PyDict>> {
     let net = HarmoniesNet::from_hrm1_bytes(weights_bytes)
-        .map_err(|e| PyValueError::new_err(format!("invalid HRM1 weights: {e:?}")))?;
+        .map_err(|e| PyValueError::new_err(format!("invalid HRM1 weights: {e:?}")))?
+        .with_int8(use_int8);
     let mix = match mode_mix {
         Some(d) => ModeMix::from_py_dict(d)?,
         None => ModeMix::default(),
