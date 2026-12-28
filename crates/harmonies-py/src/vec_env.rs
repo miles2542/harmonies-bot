@@ -3,10 +3,10 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use harmonies_core::{
-    encode_obs_v1_into, BoardSide, Bot, GameConfig, GameState, GreedyTurnBot, HarmoniesNet,
-    NnOutput, ObsV1, Phase, Rng, MAX_PLAYERS, NUM_ACTIONS, OBS_CARD_DIM, OBS_CARD_SLOTS,
-    OBS_GLOBAL_DIM, OBS_HEX_COUNT, OBS_HEX_DIM, OBS_HOLE_COUNT, OBS_HOLE_DIM,
-    OBS_OPP_ACTIVE_CARDS, OBS_OPP_COUNT, OBS_OPP_DIM, SCORE_PMF_BINS,
+    encode_obs_into, BoardSide, Bot, GameConfig, GameState, GreedyTurnBot, HarmoniesNet, NnOutput,
+    ObsV1, Phase, Rng, HRM1_VERSION_V1, MAX_PLAYERS, NUM_ACTIONS, OBS_CARD_DIM, OBS_CARD_DIM_V1,
+    OBS_CARD_SLOTS, OBS_GLOBAL_DIM, OBS_HEX_COUNT, OBS_HEX_DIM, OBS_HEX_DIM_V1, OBS_HOLE_COUNT,
+    OBS_HOLE_DIM, OBS_OPP_ACTIVE_CARDS, OBS_OPP_COUNT, OBS_OPP_DIM, SCORE_PMF_BINS,
 };
 use numpy::{
     PyArray1, PyArray2, PyArray3, PyArrayMethods, PyReadonlyArray1, PyReadonlyArray2,
@@ -495,7 +495,7 @@ impl HarmoniesVecEnv {
                 .enumerate()
                 .for_each_init(ObsV1::zeroed, |obs, (i, slot)| {
                     let is_after = slot.state.phase == Phase::AwaitingRefill;
-                    encode_obs_v1_into(&slot.state, use_canon, is_after, obs);
+                    encode_obs_into(&slot.state, use_canon, is_after, obs);
                     unsafe {
                         ptrs.write_obs(i, obs);
                     }
@@ -671,7 +671,7 @@ impl HarmoniesVecEnv {
                             Phase::AwaitingRefill => {
                                 if !captured_afterstate {
                                     if let Some((ha_ptr, seat_ptr, a_ptrs)) = after_bundle {
-                                        encode_obs_v1_into(&slot.state, use_canon, true, after_obs);
+                                        encode_obs_into(&slot.state, use_canon, true, after_obs);
                                         unsafe {
                                             ha_ptr.write(i, 1);
                                             seat_ptr.write(i, slot.state.active_player);
@@ -753,7 +753,7 @@ impl HarmoniesVecEnv {
                         }
                     }
 
-                    encode_obs_v1_into(&slot.state, use_canon, false, obs);
+                    encode_obs_into(&slot.state, use_canon, false, obs);
                     unsafe {
                         obs_ptrs.write_obs(i, obs);
                     }
@@ -911,9 +911,20 @@ pub fn rust_hrm1_forward_batch<'py>(
         .with_int8(use_int8);
     let b = side_idx.shape()[0];
 
-    check_shape(hero_hex.shape(), &[b, OBS_HEX_COUNT, OBS_HEX_DIM], "hero_hex")?;
+    let hh_dim = hero_hex.shape().get(2).copied().unwrap_or(0);
+    let cf_dim = card_feats.shape().get(2).copied().unwrap_or(0);
+    let allow_v1_dims = net.version() == HRM1_VERSION_V1;
+    if !(hh_dim == OBS_HEX_DIM || (allow_v1_dims && hh_dim == OBS_HEX_DIM_V1)) {
+        check_shape(hero_hex.shape(), &[b, OBS_HEX_COUNT, OBS_HEX_DIM], "hero_hex")?;
+    } else {
+        check_shape(hero_hex.shape(), &[b, OBS_HEX_COUNT, hh_dim], "hero_hex")?;
+    }
     check_shape(card_ids.shape(), &[b, OBS_CARD_SLOTS], "card_ids")?;
-    check_shape(card_feats.shape(), &[b, OBS_CARD_SLOTS, OBS_CARD_DIM], "card_feats")?;
+    if !(cf_dim == OBS_CARD_DIM || (allow_v1_dims && cf_dim == OBS_CARD_DIM_V1)) {
+        check_shape(card_feats.shape(), &[b, OBS_CARD_SLOTS, OBS_CARD_DIM], "card_feats")?;
+    } else {
+        check_shape(card_feats.shape(), &[b, OBS_CARD_SLOTS, cf_dim], "card_feats")?;
+    }
     check_shape(
         opp_card_ids.shape(),
         &[b, OBS_OPP_COUNT, OBS_OPP_ACTIVE_CARDS],
@@ -941,14 +952,14 @@ pub fn rust_hrm1_forward_batch<'py>(
     for i in 0..b {
         let mut o = ObsV1::zeroed();
         for h in 0..OBS_HEX_COUNT {
-            let s = (i * OBS_HEX_COUNT + h) * OBS_HEX_DIM;
-            o.hero_hex[h].copy_from_slice(&hh[s..s + OBS_HEX_DIM]);
+            let s = (i * OBS_HEX_COUNT + h) * hh_dim;
+            o.hero_hex[h][..hh_dim].copy_from_slice(&hh[s..s + hh_dim]);
         }
         o.card_ids
             .copy_from_slice(&ci[i * OBS_CARD_SLOTS..(i + 1) * OBS_CARD_SLOTS]);
         for s_idx in 0..OBS_CARD_SLOTS {
-            let s = (i * OBS_CARD_SLOTS + s_idx) * OBS_CARD_DIM;
-            o.card_feats[s_idx].copy_from_slice(&cf[s..s + OBS_CARD_DIM]);
+            let s = (i * OBS_CARD_SLOTS + s_idx) * cf_dim;
+            o.card_feats[s_idx][..cf_dim].copy_from_slice(&cf[s..s + cf_dim]);
         }
         for k in 0..OBS_OPP_COUNT {
             let s_ci = (i * OBS_OPP_COUNT + k) * OBS_OPP_ACTIVE_CARDS;

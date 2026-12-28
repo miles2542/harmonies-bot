@@ -9,6 +9,7 @@ pub const FIRST_SANCTUARY_CARD_ID: u8 = 63;
 
 pub const ILLEGAL: u8 = 255;
 pub const NO_COLOR: u8 = 255;
+pub const REACH_UNREACHABLE: u8 = 255;
 
 /// Initial token counts per color in the bag (sums to 120).
 pub const INITIAL_BAG_COUNTS: [u8; NUM_COLORS] = [23, 23, 21, 19, 19, 15];
@@ -289,6 +290,173 @@ pub const PLACE_TRANSITION: [[u8; NUM_COLORS]; NUM_STACK_STATES] = {
     t[StackState::Red1 as usize][Color::Red as usize] = StackState::BuildingRed as u8;
     t
 };
+
+/// Compile-time shortest-path token distance (`0..=3`, or `REACH_UNREACHABLE = 255`) between
+/// base stack states `0..15`, derived directly from `PLACE_TRANSITION`.
+pub const BASE_REACH_DIST: [[u8; NUM_BASE_STACK_STATES]; NUM_BASE_STACK_STATES] = {
+    let mut dist = [[REACH_UNREACHABLE; NUM_BASE_STACK_STATES]; NUM_BASE_STACK_STATES];
+    let mut from = 0usize;
+    while from < NUM_BASE_STACK_STATES {
+        dist[from][from] = 0;
+        let mut iter = 0usize;
+        while iter < 4 {
+            let mut u = 0usize;
+            while u < NUM_BASE_STACK_STATES {
+                let du = dist[from][u];
+                if du < REACH_UNREACHABLE {
+                    let mut c = 0usize;
+                    while c < NUM_COLORS {
+                        let v = PLACE_TRANSITION[u][c];
+                        if (v as usize) < NUM_BASE_STACK_STATES && du + 1 < dist[from][v as usize] {
+                            dist[from][v as usize] = du + 1;
+                        }
+                        c += 1;
+                    }
+                }
+                u += 1;
+            }
+            iter += 1;
+        }
+        from += 1;
+    }
+    dist
+};
+
+/// Compile-time 6-bit mask of legal next token color(s) strictly decreasing distance from `from`
+/// to `to` in the base stack lattice `0..15`.
+pub const BASE_NEXT_COLOR_MASK: [[u8; NUM_BASE_STACK_STATES]; NUM_BASE_STACK_STATES] = {
+    let mut mask = [[0u8; NUM_BASE_STACK_STATES]; NUM_BASE_STACK_STATES];
+    let mut from = 0usize;
+    while from < NUM_BASE_STACK_STATES {
+        let mut to = 0usize;
+        while to < NUM_BASE_STACK_STATES {
+            let d = BASE_REACH_DIST[from][to];
+            if d > 0 && d < REACH_UNREACHABLE {
+                let mut m = 0u8;
+                let mut c = 0usize;
+                while c < NUM_COLORS {
+                    let nxt = PLACE_TRANSITION[from][c];
+                    if (nxt as usize) < NUM_BASE_STACK_STATES
+                        && BASE_REACH_DIST[nxt as usize][to] != REACH_UNREACHABLE
+                        && BASE_REACH_DIST[nxt as usize][to] + 1 == d
+                    {
+                        m |= 1u8 << c;
+                    }
+                    c += 1;
+                }
+                mask[from][to] = m;
+            }
+            to += 1;
+        }
+        from += 1;
+    }
+    mask
+};
+
+/// Compile-time packed required color multiset (4 bits per color `c in 0..6`) along the unique
+/// shortest path from `from` to `to` in the base stack tree `0..15` (`0` if `dist == 0` or unreachable).
+pub const BASE_REQ_COLORS_PACKED: [[u32; NUM_BASE_STACK_STATES]; NUM_BASE_STACK_STATES] = {
+    let mut req = [[0u32; NUM_BASE_STACK_STATES]; NUM_BASE_STACK_STATES];
+    let mut from = 0usize;
+    while from < NUM_BASE_STACK_STATES {
+        let mut to = 0usize;
+        while to < NUM_BASE_STACK_STATES {
+            let d = BASE_REACH_DIST[from][to];
+            if d > 0 && d < REACH_UNREACHABLE {
+                let mut cur = from;
+                let mut packed = 0u32;
+                let mut rem = d;
+                while rem > 0 {
+                    let cmask = BASE_NEXT_COLOR_MASK[cur][to];
+                    let c = cmask.trailing_zeros() as usize;
+                    packed += 1u32 << (c * 4);
+                    cur = PLACE_TRANSITION[cur][c] as usize;
+                    rem -= 1;
+                }
+                req[from][to] = packed;
+            }
+            to += 1;
+        }
+        from += 1;
+    }
+    req
+};
+
+/// Computes `(min_dist, first_color_mask)` from `cur_state` to any target base stack state in
+/// `target_mask`. Already-matched states return `(0, 0)` even if `has_any_cube` is true.
+#[inline]
+pub const fn step_reach(cur_state: u8, has_any_cube: bool, target_mask: u16) -> (u8, u8) {
+    if (cur_state as usize) < NUM_BASE_STACK_STATES && (target_mask & (1u16 << cur_state)) != 0 {
+        return (0, 0);
+    }
+    if has_any_cube || (cur_state as usize) >= NUM_BASE_STACK_STATES {
+        return (REACH_UNREACHABLE, 0);
+    }
+    let cur = cur_state as usize;
+    let mut min_dist = REACH_UNREACHABLE;
+    let mut color_mask = 0u8;
+    let mut m = target_mask;
+    while m != 0 {
+        let to = m.trailing_zeros() as usize;
+        m &= m - 1;
+        if to < NUM_BASE_STACK_STATES {
+            let d = BASE_REACH_DIST[cur][to];
+            if d < min_dist {
+                min_dist = d;
+                color_mask = BASE_NEXT_COLOR_MASK[cur][to];
+            } else if d == min_dist && d < REACH_UNREACHABLE {
+                color_mask |= BASE_NEXT_COLOR_MASK[cur][to];
+            }
+        }
+    }
+    (min_dist, color_mask)
+}
+
+/// Extended `step_reach` also returning `(packed_req_colors, is_empty_building_any)` for fast
+/// hole-completability checks. When `is_empty_building_any` is true (`cur_state == Empty` and
+/// `target_mask == BUILDING_STATE_MASK`), `packed_req_colors` is `0` and any of `{Gr+R, Br+R, R+R}`
+/// satisfies this step.
+#[inline]
+pub const fn step_reach_with_req(
+    cur_state: u8,
+    has_any_cube: bool,
+    target_mask: u16,
+) -> (u8, u8, u32, bool) {
+    if (cur_state as usize) < NUM_BASE_STACK_STATES && (target_mask & (1u16 << cur_state)) != 0 {
+        return (0, 0, 0, false);
+    }
+    if has_any_cube || (cur_state as usize) >= NUM_BASE_STACK_STATES {
+        return (REACH_UNREACHABLE, 0, 0, false);
+    }
+    if cur_state == 0 && target_mask == BUILDING_STATE_MASK {
+        return (
+            2,
+            (1u8 << Color::Grey as u8) | (1u8 << Color::Brown as u8) | (1u8 << Color::Red as u8),
+            0,
+            true,
+        );
+    }
+    let cur = cur_state as usize;
+    let mut min_dist = REACH_UNREACHABLE;
+    let mut color_mask = 0u8;
+    let mut req_packed = 0u32;
+    let mut m = target_mask;
+    while m != 0 {
+        let to = m.trailing_zeros() as usize;
+        m &= m - 1;
+        if to < NUM_BASE_STACK_STATES {
+            let d = BASE_REACH_DIST[cur][to];
+            if d < min_dist {
+                min_dist = d;
+                color_mask = BASE_NEXT_COLOR_MASK[cur][to];
+                req_packed = BASE_REQ_COLORS_PACKED[cur][to];
+            } else if d == min_dist && d < REACH_UNREACHABLE {
+                color_mask |= BASE_NEXT_COLOR_MASK[cur][to];
+            }
+        }
+    }
+    (min_dist, color_mask, req_packed, false)
+}
 
 /// For each Sanctuary `s` (`0..10`, corresponding to card `63 + s`), its 3 stack-extension steps
 /// `(from_state, color_idx, next_state)` advancing height 1->2, 2->3, and 3->4 (completed).

@@ -8,9 +8,9 @@ import harmonies_py as hp
 
 def alloc_obs_buffers(n: int) -> dict[str, np.ndarray]:
     return {
-        "hero_hex": np.zeros((n, 26, 40), dtype=np.float32),
+        "hero_hex": np.zeros((n, 26, 56), dtype=np.float32),
         "card_ids": np.zeros((n, 14), dtype=np.uint8),
-        "card_feats": np.zeros((n, 14, 16), dtype=np.float32),
+        "card_feats": np.zeros((n, 14, 24), dtype=np.float32),
         "opp_card_ids": np.zeros((n, 3, 4), dtype=np.uint8),
         "opp_feats": np.zeros((n, 3, 48), dtype=np.float32),
         "holes": np.zeros((n, 5, 8), dtype=np.float32),
@@ -31,9 +31,9 @@ def alloc_step_buffers(n: int) -> dict[str, np.ndarray]:
         "episode_turns": np.zeros((n,), dtype=np.int32),
         "has_afterstate": np.zeros((n,), dtype=np.uint8),
         "afterstate_seat": np.zeros((n,), dtype=np.uint8),
-        "after_hero_hex": np.zeros((n, 26, 40), dtype=np.float32),
+        "after_hero_hex": np.zeros((n, 26, 56), dtype=np.float32),
         "after_card_ids": np.zeros((n, 14), dtype=np.uint8),
-        "after_card_feats": np.zeros((n, 14, 16), dtype=np.float32),
+        "after_card_feats": np.zeros((n, 14, 24), dtype=np.float32),
         "after_opp_card_ids": np.zeros((n, 3, 4), dtype=np.uint8),
         "after_opp_feats": np.zeros((n, 3, 48), dtype=np.float32),
         "after_holes": np.zeros((n, 5, 8), dtype=np.float32),

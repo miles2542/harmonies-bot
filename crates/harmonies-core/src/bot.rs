@@ -6,7 +6,7 @@ use crate::board::{
 use crate::cards::{card_placements_for_hex, get_card, ActiveCard};
 use crate::geometry::{BoardSide, NEIGHBOR_MASK, SIDE_D_NON_ARID_MASK};
 use crate::nn::{HarmoniesNet, NnOutput, NnScratch};
-use crate::obs::{encode_obs_v1_into, ObsV1};
+use crate::obs::{encode_obs_into_version, ObsV1};
 use crate::scoring::score_player;
 use crate::state::{GameState, Phase, Rng};
 
@@ -729,7 +729,13 @@ impl<'a> Bot for NnPolicyBot<'a> {
             return mask.nth_set(0).unwrap();
         }
 
-        encode_obs_v1_into(state, self.use_canonical_mask, false, &mut self.obs);
+        encode_obs_into_version(
+            state,
+            self.use_canonical_mask,
+            false,
+            self.net.obs_version(),
+            &mut self.obs,
+        );
         self.net
             .forward_into(&self.obs, true, &mut self.scratch, &mut self.out);
 

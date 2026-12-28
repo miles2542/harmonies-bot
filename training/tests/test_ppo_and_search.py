@@ -461,9 +461,9 @@ def test_concatenated_decision_afterstate_forward_matches_separate_gradients() -
     b_dec, b_aft = 6, 4
     def _rand_obs(b: int) -> dict[str, torch.Tensor]:
         return {
-            "hero_hex": torch.randn(b, 26, 40),
+            "hero_hex": torch.randn(b, 26, 56),
             "card_ids": torch.randint(0, 73, (b, 14), dtype=torch.uint8),
-            "card_feats": torch.randn(b, 14, 16),
+            "card_feats": torch.randn(b, 14, 24),
             "opp_card_ids": torch.randint(0, 73, (b, 3, 4), dtype=torch.uint8),
             "opp_feats": torch.randn(b, 3, 48),
             "holes": torch.randn(b, 5, 8),
@@ -518,9 +518,9 @@ def test_concatenated_decision_afterstate_forward_matches_separate_gradients() -
 def test_static_padded_aft_slot_and_tail_minibatch_gradient_parity() -> None:
     def _rand_obs(b: int) -> dict[str, torch.Tensor]:
         return {
-            "hero_hex": torch.randn(b, 26, 40),
+            "hero_hex": torch.randn(b, 26, 56),
             "card_ids": torch.randint(0, 73, (b, 14), dtype=torch.uint8),
-            "card_feats": torch.randn(b, 14, 16),
+            "card_feats": torch.randn(b, 14, 24),
             "opp_card_ids": torch.randint(0, 73, (b, 3, 4), dtype=torch.uint8),
             "opp_feats": torch.randn(b, 3, 48),
             "holes": torch.randn(b, 5, 8),
@@ -630,9 +630,9 @@ def test_shared_pfsp_opp_exec_model_foreach_copy_parity() -> None:
     opp_exec_params = list(opp_exec_model.parameters())
 
     obs_t = {
-        "hero_hex": torch.randn(n_envs, 26, 40),
+        "hero_hex": torch.randn(n_envs, 26, 56),
         "card_ids": torch.randint(0, 73, (n_envs, 14), dtype=torch.uint8),
-        "card_feats": torch.randn(n_envs, 14, 16),
+        "card_feats": torch.randn(n_envs, 14, 24),
         "opp_card_ids": torch.randint(0, 73, (n_envs, 3, 4), dtype=torch.uint8),
         "opp_feats": torch.randn(n_envs, 3, 48),
         "holes": torch.randn(n_envs, 5, 8),

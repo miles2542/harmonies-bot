@@ -21,7 +21,7 @@ from training.model import (
 )
 
 HRM1_MAGIC = b"HRM1"
-HRM1_VERSION = 1
+HRM1_VERSION = 2
 HRM1_QUANT_F16 = 0
 HRM1_HEADER_FMT = "<4s15I"
 HRM1_HEADER_BYTES = 64
@@ -106,6 +106,17 @@ def export_hrm1_bytes(model: HarmoniesNet) -> tuple[bytes, int, int]:
             _append_ln(chunks, layer.ln2)
             _append_linear(chunks, layer.ffn1)
             _append_linear(chunks, layer.ffn2)
+
+        # 5b. Bidirectional Entity-to-Hex Reverse Cross-Attention (HRM1 v2)
+        rc = model.rev_cross_attn
+        _append_ln(chunks, rc.q_ln)
+        _append_ln(chunks, rc.kv_ln)
+        _append_linear(chunks, rc.q_proj)
+        _append_linear(chunks, rc.kv_proj)
+        _append_linear(chunks, rc.out_proj)
+        _append_ln(chunks, rc.ffn_ln)
+        _append_linear(chunks, rc.ffn1)
+        _append_linear(chunks, rc.ffn2)
 
         # 6. Global trunk
         _append_linear(chunks, model.trunk_in)

@@ -3,9 +3,9 @@ use crate::action::{
     PICK_GROUP_BASE, PLACE_TOKEN_BASE, SETTLE_CUBE_BASE, STORE_SANCTUARY_CUBE_BASE,
 };
 use crate::board::{
-    Board, Color, ALL_COLORS, FIRST_SANCTUARY_CARD_ID, FIRST_SANCTUARY_DONE_STATE, NO_COLOR,
-    NUM_BASE_STACK_STATES, NUM_COLORS, PREFIX_OWNER_SANCTUARY_BIT, SANCTUARY_STEPS, STACK_HEIGHT,
-    TOP_COLOR,
+    step_reach_with_req, Board, Color, ALL_COLORS, FIRST_SANCTUARY_CARD_ID,
+    FIRST_SANCTUARY_DONE_STATE, NO_COLOR, NUM_BASE_STACK_STATES, NUM_COLORS,
+    PREFIX_OWNER_SANCTUARY_BIT, REACH_UNREACHABLE, SANCTUARY_STEPS, STACK_HEIGHT, TOP_COLOR,
 };
 use crate::cards::{
     card_placements_for_hex, get_card, legal_cube_hexes_mask, CardKind, CARDS, NUM_CARDS,
@@ -14,10 +14,15 @@ use crate::geometry::{BoardSide, COORDS, MAX_HEXES, NEIGHBOR_MASK, SIDE_D_NON_AR
 use crate::scoring::score_animal_card;
 use crate::state::{GameState, Phase, MAX_HOLES, MAX_RIVER, MAX_SANCTUARY_RIVER};
 
+pub const OBS_VERSION_V1: u8 = 1;
+pub const OBS_VERSION_V2: u8 = 2;
+
 pub const OBS_HEX_COUNT: usize = MAX_HEXES;
-pub const OBS_HEX_DIM: usize = 40;
+pub const OBS_HEX_DIM_V1: usize = 40;
+pub const OBS_HEX_DIM: usize = 56;
 pub const OBS_CARD_SLOTS: usize = 14;
-pub const OBS_CARD_DIM: usize = 16;
+pub const OBS_CARD_DIM_V1: usize = 16;
+pub const OBS_CARD_DIM: usize = 24;
 pub const OBS_OPP_COUNT: usize = 3;
 pub const OBS_OPP_ACTIVE_CARDS: usize = 4;
 pub const OBS_OPP_DIM: usize = 48;
@@ -50,8 +55,12 @@ pub const HEX_SANCTUARY_ADJ_MATCH_NORM: usize = 36;
 pub const HEX_COORD_COL_NORM: usize = 37;
 pub const HEX_COORD_ROW_NORM: usize = 38;
 pub const HEX_EMPTY_NEIGHBORS_NORM: usize = 39;
+// ObsV2 hero hex feature offsets (40..56).
+pub const HEX_TOKEN_COMPLETES_ACTIVE_GAIN_BASE: usize = 40; // 40..46
+pub const HEX_TOKEN_ADVANCES_ACTIVE_VAL_BASE: usize = 46; // 46..52
+pub const HEX_ACTIVE_CARD_URGENCY_BASE: usize = 52; // 52..56
 
-// Card slot feature offsets (16 channels).
+// Card slot feature offsets (16 channels in v1, 24 channels in v2).
 pub const CARD_ZONE_BASE: usize = 0; // 0..4
 pub const CARD_IS_PRESENT: usize = 4;
 pub const CARD_REM_CUBES_NORM: usize = 5;
@@ -65,6 +74,15 @@ pub const CARD_BEST_PROGRESS: usize = 12;
 pub const CARD_IS_SANCTUARY_STARTED: usize = 13;
 pub const CARD_IS_SPIRIT: usize = 14;
 pub const CARD_WHISPER_OR_SANCTUARY_SIGN: usize = 15;
+// ObsV2 card slot feature offsets (16..24).
+pub const CARD_FEASIBLE_PLACEMENTS_NORM: usize = 16;
+pub const CARD_MIN_TOKENS_TO_CUBE_NORM: usize = 17;
+pub const CARD_COMPLETABLE_FROM_HOLES: usize = 18;
+pub const CARD_ACTIVE_TERRAIN_OVERLAP: usize = 19;
+pub const CARD_PTS_PER_TOKEN_EFF: usize = 20;
+pub const CARD_FEASIBLE_ANCHORS_CAP_NORM: usize = 21;
+pub const CARD_OPP_CONTEST_SYNERGY: usize = 22;
+pub const CARD_MAX_STACK_HEIGHT_NORM: usize = 23;
 
 // Global feature offsets (64 channels).
 pub const GLOB_PLAYERS_BASE: usize = 0; // 0..4
@@ -194,6 +212,495 @@ pub const fn static_card_props_v1() -> &'static [[f32; OBS_STATIC_CARD_PROP_DIM]
     &STATIC_CARD_PROPS_V1
 }
 
+/// Compile-time base stack-state bitmask required by each card (`row 0` = 0).
+/// For pattern cards (`1..=62`), union of all step `state_mask`s.
+/// For Sanctuary cards (`63..=72`), base stack states whose top color matches `card.colors_mask`.
+const CARD_REQ_STATE_MASK: [u16; OBS_CARD_VOCAB] = {
+    let mut table = [0u16; OBS_CARD_VOCAB];
+    let mut idx = 0usize;
+    while idx < NUM_CARDS {
+        let card = &CARDS[idx];
+        let mut mask = 0u16;
+        if card.is_sanctuary {
+            let mut st = 1usize;
+            while st < NUM_BASE_STACK_STATES {
+                let tc = TOP_COLOR[st];
+                if tc < 6 && (card.colors_mask & (1u8 << tc)) != 0 {
+                    mask |= 1u16 << st;
+                }
+                st += 1;
+            }
+        } else {
+            let mut s = 0usize;
+            while s < card.pattern_len as usize {
+                mask |= card.pattern[s].state_mask;
+                s += 1;
+            }
+        }
+        table[idx + 1] = mask;
+        idx += 1;
+    }
+    table
+};
+
+/// Compile-time normalized max required stack height (`1..=4` divided by `4.0`) per card.
+const CARD_MAX_HEIGHT_NORM_TABLE: [f32; OBS_CARD_VOCAB] = {
+    let mut table = [0.0f32; OBS_CARD_VOCAB];
+    let mut idx = 0usize;
+    while idx < NUM_CARDS {
+        let card = &CARDS[idx];
+        let max_h = if card.is_sanctuary {
+            4u8
+        } else {
+            let mut mh = 0u8;
+            let mut s = 0usize;
+            while s < card.pattern_len as usize {
+                let cl = card.pattern[s].color_len;
+                if cl > mh {
+                    mh = cl;
+                }
+                s += 1;
+            }
+            mh
+        };
+        table[idx + 1] = max_h as f32 / 4.0;
+        idx += 1;
+    }
+    table
+};
+
+#[derive(Copy, Clone, Default)]
+struct CardSpatialSummary {
+    best_progress: f32,
+    feasible_placements: u32,
+    distinct_feasible_anchors: u32,
+    min_tokens_needed: u8,
+    completable_from_holes: bool,
+}
+
+#[inline]
+fn pack_color_counts(counts: &[u8; NUM_COLORS]) -> u32 {
+    (counts[0] as u32)
+        | ((counts[1] as u32) << 4)
+        | ((counts[2] as u32) << 8)
+        | ((counts[3] as u32) << 12)
+        | ((counts[4] as u32) << 16)
+        | ((counts[5] as u32) << 20)
+}
+
+#[inline]
+fn packed_covers(avail: u32, req: u32) -> bool {
+    // Each nibble is <= 12, so check all 6 nibbles without carry borrow.
+    ((avail & 0xF) >= (req & 0xF))
+        && (((avail >> 4) & 0xF) >= ((req >> 4) & 0xF))
+        && (((avail >> 8) & 0xF) >= ((req >> 8) & 0xF))
+        && (((avail >> 12) & 0xF) >= ((req >> 12) & 0xF))
+        && (((avail >> 16) & 0xF) >= ((req >> 16) & 0xF))
+        && (((avail >> 20) & 0xF) >= ((req >> 20) & 0xF))
+}
+
+#[inline]
+fn any_source_covers(
+    avail_sources: &[u32; 6],
+    n_avail: usize,
+    req_packed: u32,
+    has_empty_building: bool,
+) -> bool {
+    if !has_empty_building {
+        for &src in &avail_sources[..n_avail] {
+            if packed_covers(src, req_packed) {
+                return true;
+            }
+        }
+        return false;
+    }
+    // Empty -> BUILDING_STATE_MASK requires 1 Red + 1 of {Grey, Brown, Red}.
+    const BLD_GR: u32 = (1u32 << (Color::Grey as usize * 4)) | (1u32 << (Color::Red as usize * 4));
+    const BLD_BR: u32 = (1u32 << (Color::Brown as usize * 4)) | (1u32 << (Color::Red as usize * 4));
+    const BLD_RR: u32 = 2u32 << (Color::Red as usize * 4);
+    let r1 = req_packed + BLD_GR;
+    let r2 = req_packed + BLD_BR;
+    let r3 = req_packed + BLD_RR;
+    for &src in &avail_sources[..n_avail] {
+        if packed_covers(src, r1) || packed_covers(src, r2) || packed_covers(src, r3) {
+            return true;
+        }
+    }
+    false
+}
+
+#[inline]
+fn jaccard_u16(a: u16, b: u16) -> f32 {
+    if a == 0 || b == 0 {
+        return 0.0;
+    }
+    let inter = (a & b).count_ones();
+    if inter == 0 {
+        return 0.0;
+    }
+    let union = (a | b).count_ones();
+    inter as f32 / union as f32
+}
+
+#[inline]
+fn card_next_gain_norm(cid: u8, rem_cubes: u8) -> f32 {
+    let card = get_card(cid);
+    match card.kind {
+        CardKind::Animal | CardKind::Pulse => {
+            if rem_cubes > 0 {
+                let cur_pts = score_animal_card(cid, rem_cubes);
+                let next_pts = score_animal_card(cid, rem_cubes - 1);
+                (next_pts - cur_pts) as f32 / 10.0
+            } else {
+                0.0
+            }
+        }
+        CardKind::Spirit => {
+            if rem_cubes > 0 {
+                0.6
+            } else {
+                0.0
+            }
+        }
+        CardKind::Whisper => {
+            if rem_cubes > 0 {
+                0.3
+            } else {
+                0.0
+            }
+        }
+        CardKind::Sanctuary => 0.6,
+    }
+}
+
+/// Computes ObsV2 feasible-only spatial summary for a pattern card (`1..=62`).
+/// When `active_out` is `Some((slot, gain_norm, legal_place_masks, hero_hex))`, also populates
+/// `HEX_PATTERN_PROGRESS_BASE + slot`, `HEX_TOKEN_COMPLETES_ACTIVE_GAIN_BASE`,
+/// `HEX_TOKEN_ADVANCES_ACTIVE_VAL_BASE`, and `HEX_ACTIVE_CARD_URGENCY_BASE + slot`.
+#[inline]
+fn pattern_card_v2(
+    board: &Board,
+    side: BoardSide,
+    card_id: u8,
+    avail_sources: &[u32; 6],
+    n_avail: usize,
+    active_out: Option<(usize, f32, &[u32; NUM_COLORS], &mut [[f32; OBS_HEX_DIM]; OBS_HEX_COUNT])>,
+) -> CardSpatialSummary {
+    let mut sum = CardSpatialSummary {
+        min_tokens_needed: REACH_UNREACHABLE,
+        ..CardSpatialSummary::default()
+    };
+    let card = get_card(card_id);
+    if card.is_sanctuary || card.pattern_len == 0 {
+        return sum;
+    }
+    let hex_count = side.hex_count();
+    let inv_len = 1.0f32 / (card.pattern_len as f32);
+    let blocking_cubes = if card.is_whisper {
+        board.whisper_cube_mask()
+    } else {
+        board.animal_cube_mask()
+    };
+    let any_cubes = board.any_cube_mask();
+    let blocked_or_done = blocking_cubes | board.sanctuary_done_mask();
+    let cube_mask = card.cube_state_mask;
+    let other_masks = card.other_state_masks;
+    let other_len = card.other_len as usize;
+
+    let collect_hex = active_out.is_some();
+    let mut hex_prog = [0.0f32; OBS_HEX_COUNT];
+    let mut hex_complete_mask = [0u8; OBS_HEX_COUNT];
+    let mut hex_adv = [[0.0f32; NUM_COLORS]; OBS_HEX_COUNT];
+    let mut hex_min_tok = [REACH_UNREACHABLE; OBS_HEX_COUNT];
+
+    let gain_norm = active_out.as_ref().map_or(0.0, |t| t.1);
+    let legal_place = active_out.as_ref().map(|t| t.2);
+
+    let mut h = 0usize;
+    while h < hex_count {
+        let h_bit = 1u32 << h;
+        if (blocked_or_done & h_bit) != 0 {
+            h += 1;
+            continue;
+        }
+        let h_st = board.state_raw(h as u8);
+        let h_has_cube = (any_cubes & h_bit) != 0;
+        let (a_dist, a_cmask, a_req, a_empty_bld) =
+            step_reach_with_req(h_st, h_has_cube, cube_mask);
+        if a_dist == REACH_UNREACHABLE {
+            h += 1;
+            continue;
+        }
+        let anchor_match = u32::from(a_dist == 0);
+        let placements = card_placements_for_hex(side, card_id, h as u8);
+        let mut best_matched = 0u32;
+        let mut anchor_feasible = false;
+
+        for p in placements {
+            let mut total_dist = a_dist as u32;
+            let mut matched = anchor_match;
+            let mut req_packed = a_req;
+            let mut has_empty_bld = a_empty_bld;
+            let mut feasible = true;
+
+            let mut o_dists = [0u8; 3];
+            let mut o_cmasks = [0u8; 3];
+            let mut k = 0usize;
+            while k < other_len {
+                let oh = p[k] as usize;
+                let ost = board.state_raw(oh as u8);
+                let o_has_cube = (any_cubes & (1u32 << oh)) != 0;
+                let (od, ocm, oreq, obld) =
+                    step_reach_with_req(ost, o_has_cube, other_masks[k]);
+                if od == REACH_UNREACHABLE {
+                    feasible = false;
+                    break;
+                }
+                total_dist += od as u32;
+                if od == 0 {
+                    matched += 1;
+                }
+                req_packed += oreq;
+                has_empty_bld |= obld;
+                o_dists[k] = od;
+                o_cmasks[k] = ocm;
+                k += 1;
+            }
+            if !feasible {
+                continue;
+            }
+
+            anchor_feasible = true;
+            sum.feasible_placements += 1;
+            let td_u8 = total_dist.min(254) as u8;
+            if td_u8 < sum.min_tokens_needed {
+                sum.min_tokens_needed = td_u8;
+            }
+            if matched > best_matched {
+                best_matched = matched;
+            }
+            if !sum.completable_from_holes {
+                if total_dist == 0 {
+                    sum.completable_from_holes = true;
+                } else if total_dist <= 3
+                    && any_source_covers(avail_sources, n_avail, req_packed, has_empty_bld)
+                {
+                    sum.completable_from_holes = true;
+                }
+            }
+
+            if collect_hex && total_dist > 0 {
+                // Record urgency min_tokens on every unmet build hex.
+                if a_dist > 0 && td_u8 < hex_min_tok[h] {
+                    hex_min_tok[h] = td_u8;
+                }
+                let mut k2 = 0usize;
+                while k2 < other_len {
+                    if o_dists[k2] > 0 {
+                        let oh = p[k2] as usize;
+                        if td_u8 < hex_min_tok[oh] {
+                            hex_min_tok[oh] = td_u8;
+                        }
+                    }
+                    k2 += 1;
+                }
+
+                if total_dist == 1 && gain_norm > 0.0 {
+                    if a_dist == 1 {
+                        hex_complete_mask[h] |= a_cmask;
+                    } else {
+                        let mut k3 = 0usize;
+                        while k3 < other_len {
+                            if o_dists[k3] == 1 {
+                                hex_complete_mask[p[k3] as usize] |= o_cmasks[k3];
+                                break;
+                            }
+                            k3 += 1;
+                        }
+                    }
+                } else if (2..=4).contains(&total_dist) && gain_norm > 0.0 {
+                    let adv_val = gain_norm / (total_dist as f32);
+                    if a_dist > 0 {
+                        let mut cm = a_cmask;
+                        while cm != 0 {
+                            let c = cm.trailing_zeros() as usize;
+                            cm &= cm - 1;
+                            if adv_val > hex_adv[h][c] {
+                                hex_adv[h][c] = adv_val;
+                            }
+                        }
+                    }
+                    let mut k3 = 0usize;
+                    while k3 < other_len {
+                        if o_dists[k3] > 0 {
+                            let oh = p[k3] as usize;
+                            let mut cm = o_cmasks[k3];
+                            while cm != 0 {
+                                let c = cm.trailing_zeros() as usize;
+                                cm &= cm - 1;
+                                if adv_val > hex_adv[oh][c] {
+                                    hex_adv[oh][c] = adv_val;
+                                }
+                            }
+                        }
+                        k3 += 1;
+                    }
+                }
+            }
+        }
+
+        if anchor_feasible {
+            sum.distinct_feasible_anchors += 1;
+            let prog = best_matched as f32 * inv_len;
+            hex_prog[h] = prog;
+            if prog > sum.best_progress {
+                sum.best_progress = prog;
+            }
+        }
+        h += 1;
+    }
+
+    if let Some((slot, gain_norm, lpm, hero_hex)) = active_out {
+        let _ = legal_place;
+        let urg_cap = sum.min_tokens_needed.saturating_add(1);
+        for hx in 0..hex_count {
+            let bit = 1u32 << hx;
+            hero_hex[hx][HEX_PATTERN_PROGRESS_BASE + slot] = hex_prog[hx];
+            let mut cm = hex_complete_mask[hx];
+            while cm != 0 {
+                let c = cm.trailing_zeros() as usize;
+                cm &= cm - 1;
+                if (lpm[c] & bit) != 0 {
+                    let idx = HEX_TOKEN_COMPLETES_ACTIVE_GAIN_BASE + c;
+                    hero_hex[hx][idx] = (hero_hex[hx][idx] + gain_norm).min(3.0);
+                }
+            }
+            for c in 0..NUM_COLORS {
+                let v = hex_adv[hx][c];
+                if v > 0.0 && (lpm[c] & bit) != 0 {
+                    let idx = HEX_TOKEN_ADVANCES_ACTIVE_VAL_BASE + c;
+                    hero_hex[hx][idx] = (hero_hex[hx][idx] + v).min(3.0);
+                }
+            }
+            if sum.min_tokens_needed < REACH_UNREACHABLE && hex_min_tok[hx] <= urg_cap {
+                hero_hex[hx][HEX_ACTIVE_CARD_URGENCY_BASE + slot] =
+                    1.0 / (1.0 + hex_min_tok[hx] as f32);
+            }
+        }
+    }
+
+    sum
+}
+
+/// Computes ObsV2 feasible-only spatial summary for a Sanctuary card (`63..=72`).
+#[inline]
+fn sanctuary_card_v2(
+    board: &Board,
+    side: BoardSide,
+    card_id: u8,
+    started_sanc_mask: u16,
+    avail_sources: &[u32; 6],
+    n_avail: usize,
+    active_out: Option<(usize, &[u32; NUM_COLORS], &mut [[f32; OBS_HEX_DIM]; OBS_HEX_COUNT])>,
+) -> CardSpatialSummary {
+    let mut sum = CardSpatialSummary {
+        min_tokens_needed: REACH_UNREACHABLE,
+        ..CardSpatialSummary::default()
+    };
+    if card_id < FIRST_SANCTUARY_CARD_ID {
+        return sum;
+    }
+    let hex_count = side.hex_count();
+    let s = (card_id - FIRST_SANCTUARY_CARD_ID) as usize;
+    let s_bit = 1u16 << s;
+    let is_started = (started_sanc_mask & s_bit) != 0;
+    let steps = SANCTUARY_STEPS[s];
+    let base_color = TOP_COLOR[steps[0].0 as usize];
+
+    let blocked = board.any_cube_mask() | board.sanctuary_done_mask();
+    let mut hex_prog = [0.0f32; OBS_HEX_COUNT];
+    let mut hex_tok_needed = [REACH_UNREACHABLE; OBS_HEX_COUNT];
+    let mut hex_next_color = [NO_COLOR; OBS_HEX_COUNT];
+
+    for h in 0..hex_count {
+        if (blocked & (1u32 << h)) != 0 {
+            continue;
+        }
+        let st = board.state_raw(h as u8);
+        let (tok_needed, next_c, prog, req_packed) =
+            if is_started && (PREFIX_OWNER_SANCTUARY_BIT[st as usize] & s_bit) == 0 {
+                continue;
+            } else if st == steps[2].0 {
+                (1u8, steps[2].1, 0.75f32, 1u32 << (steps[2].1 as usize * 4))
+            } else if st == steps[1].0 {
+                (
+                    2u8,
+                    steps[1].1,
+                    0.50f32,
+                    (1u32 << (steps[1].1 as usize * 4)) + (1u32 << (steps[2].1 as usize * 4)),
+                )
+            } else if st == steps[0].0 {
+                (
+                    3u8,
+                    steps[0].1,
+                    0.25f32,
+                    (1u32 << (steps[0].1 as usize * 4))
+                        + (1u32 << (steps[1].1 as usize * 4))
+                        + (1u32 << (steps[2].1 as usize * 4)),
+                )
+            } else if st == 0 {
+                (4u8, base_color, 0.0f32, 0u32)
+            } else {
+                continue;
+            };
+
+        sum.feasible_placements += 1;
+        sum.distinct_feasible_anchors += 1;
+        if tok_needed < sum.min_tokens_needed {
+            sum.min_tokens_needed = tok_needed;
+        }
+        if prog > sum.best_progress {
+            sum.best_progress = prog;
+        }
+        if !sum.completable_from_holes
+            && tok_needed <= 3
+            && any_source_covers(avail_sources, n_avail, req_packed, false)
+        {
+            sum.completable_from_holes = true;
+        }
+        hex_prog[h] = prog;
+        hex_tok_needed[h] = tok_needed;
+        hex_next_color[h] = next_c;
+    }
+
+    if let Some((slot, lpm, hero_hex)) = active_out {
+        let urg_cap = sum.min_tokens_needed.saturating_add(1);
+        for hx in 0..hex_count {
+            let tn = hex_tok_needed[hx];
+            if tn == REACH_UNREACHABLE {
+                continue;
+            }
+            let bit = 1u32 << hx;
+            hero_hex[hx][HEX_PATTERN_PROGRESS_BASE + slot] = hex_prog[hx];
+            let nc = hex_next_color[hx] as usize;
+            if nc < NUM_COLORS && (lpm[nc] & bit) != 0 {
+                if tn == 1 {
+                    let idx = HEX_TOKEN_COMPLETES_ACTIVE_GAIN_BASE + nc;
+                    hero_hex[hx][idx] = (hero_hex[hx][idx] + 0.6).min(3.0);
+                } else if (2..=4).contains(&tn) {
+                    let idx = HEX_TOKEN_ADVANCES_ACTIVE_VAL_BASE + nc;
+                    hero_hex[hx][idx] = (hero_hex[hx][idx] + 0.6 / (tn as f32)).min(3.0);
+                }
+            }
+            if tn <= urg_cap {
+                hero_hex[hx][HEX_ACTIVE_CARD_URGENCY_BASE + slot] = 1.0 / (1.0 + tn as f32);
+            }
+        }
+    }
+
+    sum
+}
+
 /// Computes per-hex pattern progress for a pattern card (`1..=62`) on `board`, returning the
 /// maximum progress over all active hexes. Optionally writes per-hex progress into `out_hex`.
 #[inline]
@@ -313,14 +820,18 @@ fn sanctuary_card_progress(
     best
 }
 
-/// Encodes `state` into caller-owned `out` with zero heap allocations.
-pub fn encode_obs_v1_into(
+/// Encodes `state` into caller-owned `out` with zero heap allocations using `obs_version` (`1` or `2`).
+/// When `obs_version == 1`, channels `0..40` and `0..16` are bit-identical to legacy `ObsV1` and
+/// extended channels `40..56` / `16..24` are left zeroed.
+pub fn encode_obs_into_version(
     state: &GameState,
     use_canonical_mask: bool,
     is_afterstate: bool,
+    obs_version: u8,
     out: &mut ObsV1,
 ) {
     *out = ObsV1::zeroed();
+    let is_v2 = obs_version >= OBS_VERSION_V2;
 
     let side = state.config.side;
     let side_idx = side.index();
@@ -436,30 +947,111 @@ pub fn encode_obs_v1_into(
         }
     }
 
-    // Active card per-hex pattern progress (also reused for card_feats[slot][12]).
+    // Precompute available hole/hand color multisets and opponent/hero active terrain masks (v2).
+    let mut avail_sources = [0u32; 6];
+    let mut n_avail_sources = 0usize;
+    let mut hero_active_masks = [0u16; 4];
+    let mut opp_active_unions = [0u16; OBS_OPP_COUNT];
+    if is_v2 {
+        for g in 0..MAX_HOLES {
+            let mut counts = [0u8; NUM_COLORS];
+            let mut total = 0u8;
+            for s in 0..3usize {
+                let c = state.central_holes[g][s];
+                if c != NO_COLOR && (c as usize) < NUM_COLORS {
+                    counts[c as usize] += 1;
+                    total += 1;
+                }
+            }
+            if total > 0 {
+                avail_sources[n_avail_sources] = pack_color_counts(&counts);
+                n_avail_sources += 1;
+            }
+        }
+        if hand_rem > 0 {
+            avail_sources[n_avail_sources] = pack_color_counts(&state.hand_tokens);
+            n_avail_sources += 1;
+        }
+        for s in 0..4usize {
+            let cid = hero.active_cards[s].card_id as usize;
+            if cid != 0 {
+                hero_active_masks[s] = CARD_REQ_STATE_MASK[cid];
+            }
+        }
+        for k in 0..OBS_OPP_COUNT {
+            if k + 1 >= num_players {
+                continue;
+            }
+            let opp_seat = (hero_seat + k + 1) % num_players;
+            let opp = &state.players[opp_seat];
+            let mut u = 0u16;
+            for s in 0..OBS_OPP_ACTIVE_CARDS {
+                let cid = opp.active_cards[s].card_id as usize;
+                if cid != 0 {
+                    u |= CARD_REQ_STATE_MASK[cid];
+                }
+            }
+            opp_active_unions[k] = u;
+        }
+    }
+
+    // Active card per-hex pattern progress (also reused for card_feats[slot][12..24]).
     let mut active_slot_hex_prog = [[0.0f32; OBS_HEX_COUNT]; 4];
     let mut active_slot_best_prog = [0.0f32; 4];
-    for slot in 0..4usize {
-        let cid = hero.active_cards[slot].card_id;
-        if cid == 0 {
-            continue;
+    let mut active_slot_v2 = [CardSpatialSummary::default(); 4];
+    if is_v2 {
+        for slot in 0..4usize {
+            let ac = hero.active_cards[slot];
+            let cid = ac.card_id;
+            if cid == 0 {
+                continue;
+            }
+            active_slot_v2[slot] = if cid >= FIRST_SANCTUARY_CARD_ID {
+                sanctuary_card_v2(
+                    &hero.board,
+                    side,
+                    cid,
+                    started_sanc,
+                    &avail_sources,
+                    n_avail_sources,
+                    Some((slot, &legal_place_masks, &mut out.hero_hex)),
+                )
+            } else {
+                let gain_norm = card_next_gain_norm(cid, ac.remaining_cubes);
+                pattern_card_v2(
+                    &hero.board,
+                    side,
+                    cid,
+                    &avail_sources,
+                    n_avail_sources,
+                    Some((slot, gain_norm, &legal_place_masks, &mut out.hero_hex)),
+                )
+            };
+            active_slot_best_prog[slot] = active_slot_v2[slot].best_progress;
         }
-        active_slot_best_prog[slot] = if cid >= FIRST_SANCTUARY_CARD_ID {
-            sanctuary_card_progress(
-                &hero.board,
-                side,
-                cid,
-                started_sanc,
-                Some(&mut active_slot_hex_prog[slot]),
-            )
-        } else {
-            pattern_card_progress(
-                &hero.board,
-                side,
-                cid,
-                Some(&mut active_slot_hex_prog[slot]),
-            )
-        };
+    } else {
+        for slot in 0..4usize {
+            let cid = hero.active_cards[slot].card_id;
+            if cid == 0 {
+                continue;
+            }
+            active_slot_best_prog[slot] = if cid >= FIRST_SANCTUARY_CARD_ID {
+                sanctuary_card_progress(
+                    &hero.board,
+                    side,
+                    cid,
+                    started_sanc,
+                    Some(&mut active_slot_hex_prog[slot]),
+                )
+            } else {
+                pattern_card_progress(
+                    &hero.board,
+                    side,
+                    cid,
+                    Some(&mut active_slot_hex_prog[slot]),
+                )
+            };
+        }
     }
 
     let coords = &COORDS[side_idx];
@@ -546,7 +1138,9 @@ pub fn encode_obs_v1_into(
             if mask.contains((SETTLE_CUBE_BASE + slot * MAX_HEXES + h) as u16) {
                 row[HEX_LEGAL_CUBE_BASE + slot] = 1.0;
             }
-            row[HEX_PATTERN_PROGRESS_BASE + slot] = active_slot_hex_prog[slot][h];
+            if !is_v2 {
+                row[HEX_PATTERN_PROGRESS_BASE + slot] = active_slot_hex_prog[slot][h];
+            }
         }
 
         row[HEX_COORD_COL_NORM] = coords[h].0 as f32 / 7.0;
@@ -565,7 +1159,8 @@ pub fn encode_obs_v1_into(
                          is_active: bool,
                          is_legal_action: bool,
                          can_store: bool,
-                         precomputed_best: Option<f32>| {
+                         precomputed_best: Option<f32>,
+                         precomputed_v2: Option<CardSpatialSummary>| {
         if cid == 0 {
             return;
         }
@@ -603,16 +1198,84 @@ pub fn encode_obs_v1_into(
             let cube_cnt = legal_cube_hexes_mask(&hero.board, side, cid).count_ones().min(6);
             f[CARD_LEGAL_CUBE_COUNT_NORM] = cube_cnt as f32 / 6.0;
         }
-        f[CARD_BEST_PROGRESS] = match precomputed_best {
-            Some(p) => p,
-            None => {
-                if card.is_sanctuary {
-                    sanctuary_card_progress(&hero.board, side, cid, started_sanc, None)
+        if is_v2 {
+            let sum = match precomputed_v2 {
+                Some(s) => s,
+                None => {
+                    if card.is_sanctuary {
+                        sanctuary_card_v2(
+                            &hero.board,
+                            side,
+                            cid,
+                            started_sanc,
+                            &avail_sources,
+                            n_avail_sources,
+                            None,
+                        )
+                    } else {
+                        pattern_card_v2(
+                            &hero.board,
+                            side,
+                            cid,
+                            &avail_sources,
+                            n_avail_sources,
+                            None,
+                        )
+                    }
+                }
+            };
+            f[CARD_BEST_PROGRESS] = sum.best_progress;
+            f[CARD_FEASIBLE_PLACEMENTS_NORM] = sum.feasible_placements.min(16) as f32 / 16.0;
+            if sum.min_tokens_needed < REACH_UNREACHABLE {
+                let inv_tok = 1.0f32 / (1.0 + sum.min_tokens_needed as f32);
+                f[CARD_MIN_TOKENS_TO_CUBE_NORM] = inv_tok;
+                let eff_gain = if card.is_sanctuary {
+                    0.4
                 } else {
-                    pattern_card_progress(&hero.board, side, cid, None)
+                    card_next_gain_norm(cid, rem_cubes)
+                };
+                f[CARD_PTS_PER_TOKEN_EFF] = eff_gain * inv_tok;
+            }
+            if sum.completable_from_holes {
+                f[CARD_COMPLETABLE_FROM_HOLES] = 1.0;
+            }
+            let my_mask = CARD_REQ_STATE_MASK[cid as usize];
+            let mut other_active_union = 0u16;
+            for s in 0..4usize {
+                if !is_active || s != slot_idx {
+                    other_active_union |= hero_active_masks[s];
                 }
             }
-        };
+            f[CARD_ACTIVE_TERRAIN_OVERLAP] = jaccard_u16(my_mask, other_active_union);
+            let cap = if card.is_sanctuary {
+                1u32
+            } else {
+                rem_cubes.max(1) as u32
+            };
+            f[CARD_FEASIBLE_ANCHORS_CAP_NORM] = sum.distinct_feasible_anchors.min(cap) as f32 / 5.0;
+            let mut max_opp_ov = 0.0f32;
+            for k in 0..OBS_OPP_COUNT {
+                if opp_active_unions[k] != 0 {
+                    let ov = jaccard_u16(my_mask, opp_active_unions[k]);
+                    if ov > max_opp_ov {
+                        max_opp_ov = ov;
+                    }
+                }
+            }
+            f[CARD_OPP_CONTEST_SYNERGY] = max_opp_ov;
+            f[CARD_MAX_STACK_HEIGHT_NORM] = CARD_MAX_HEIGHT_NORM_TABLE[cid as usize];
+        } else {
+            f[CARD_BEST_PROGRESS] = match precomputed_best {
+                Some(p) => p,
+                None => {
+                    if card.is_sanctuary {
+                        sanctuary_card_progress(&hero.board, side, cid, started_sanc, None)
+                    } else {
+                        pattern_card_progress(&hero.board, side, cid, None)
+                    }
+                }
+            };
+        }
         if card.is_sanctuary && (started_sanc & (1u16 << (cid - FIRST_SANCTUARY_CARD_ID))) != 0 {
             f[CARD_IS_SANCTUARY_STARTED] = 1.0;
         }
@@ -640,25 +1303,26 @@ pub fn encode_obs_v1_into(
             false,
             can_store,
             Some(active_slot_best_prog[s]),
+            Some(active_slot_v2[s]),
         );
     }
     for r in 0..MAX_RIVER {
         let cid = state.river[r];
         let rem = if cid != 0 { get_card(cid).point_len } else { 0 };
         let is_legal = mask.contains((DRAFT_RIVER_BASE + r) as u16);
-        fill_card(4 + r, 1, cid, rem, false, is_legal, false, None);
+        fill_card(4 + r, 1, cid, rem, false, is_legal, false, None, None);
     }
     for s in 0..MAX_SANCTUARY_RIVER {
         let cid = state.sanctuary_river[s];
         let is_legal = mask.contains((DRAFT_SANCTUARY_BASE + s) as u16);
-        fill_card(9 + s, 2, cid, 0, false, is_legal, false, None);
+        fill_card(9 + s, 2, cid, 0, false, is_legal, false, None, None);
     }
     if state.phase == Phase::ChooseSpirit {
         for opt in 0..2usize {
             let cid = hero.spirit_options[opt];
             let rem = if cid != 0 { get_card(cid).point_len } else { 0 };
             let is_legal = mask.contains((CHOOSE_SPIRIT_BASE + opt) as u16);
-            fill_card(12 + opt, 3, cid, rem, false, is_legal, false, None);
+            fill_card(12 + opt, 3, cid, rem, false, is_legal, false, None, None);
         }
     }
 
@@ -849,7 +1513,36 @@ pub fn encode_obs_v1_into(
         };
 }
 
-/// Convenience wrapper returning an owned `ObsV1`.
+/// Encodes `state` into caller-owned `out` using the current default observation format (`ObsV2`).
+#[inline]
+pub fn encode_obs_into(
+    state: &GameState,
+    use_canonical_mask: bool,
+    is_afterstate: bool,
+    out: &mut ObsV1,
+) {
+    encode_obs_into_version(state, use_canonical_mask, is_afterstate, OBS_VERSION_V2, out);
+}
+
+/// Encodes `state` into caller-owned `out` using legacy `ObsV1` (`0..40` hex, `0..16` card).
+#[inline]
+pub fn encode_obs_v1_into(
+    state: &GameState,
+    use_canonical_mask: bool,
+    is_afterstate: bool,
+    out: &mut ObsV1,
+) {
+    encode_obs_into_version(state, use_canonical_mask, is_afterstate, OBS_VERSION_V1, out);
+}
+
+/// Convenience wrapper returning an owned `ObsV1` encoded with the default observation format (`ObsV2`).
+pub fn encode_obs(state: &GameState, use_canonical_mask: bool, is_afterstate: bool) -> ObsV1 {
+    let mut out = ObsV1::zeroed();
+    encode_obs_into(state, use_canonical_mask, is_afterstate, &mut out);
+    out
+}
+
+/// Convenience wrapper returning an owned `ObsV1` encoded with legacy `ObsV1`.
 pub fn encode_obs_v1(state: &GameState, use_canonical_mask: bool, is_afterstate: bool) -> ObsV1 {
     let mut out = ObsV1::zeroed();
     encode_obs_v1_into(state, use_canonical_mask, is_afterstate, &mut out);
