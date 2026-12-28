@@ -8,6 +8,8 @@ pub mod cards;
 pub mod eval;
 pub mod geometry;
 pub mod nn;
+#[cfg(target_arch = "x86_64")]
+mod nn_simd;
 pub mod obs;
 pub mod scoring;
 pub mod search;
@@ -40,9 +42,9 @@ pub use geometry::{
     SIDE_D_NON_ARID_MASK,
 };
 pub use nn::{
-    crc32_ieee, f16_bits_to_f32, f32_to_f16_bits, HarmoniesNet, Hrm1Config, NnOutput, NnScratch,
-    HRM1_HEADER_BYTES, HRM1_MAGIC, HRM1_QUANT_F16, HRM1_VERSION, SCORE_PMF_BINS, SCORE_PMF_MIN,
-    SCORE_PMF_STEP,
+    crc32_ieee, f16_bits_to_f32, f32_to_f16_bits, EvalMode, HarmoniesNet, Hrm1Config, NnOutput,
+    NnScratch, HRM1_HEADER_BYTES, HRM1_MAGIC, HRM1_QUANT_F16, HRM1_VERSION, SCORE_PMF_BINS,
+    SCORE_PMF_MIN, SCORE_PMF_STEP,
 };
 pub use obs::{
     encode_obs_v1, encode_obs_v1_into, static_card_props_v1, ObsV1, OBS_CARD_DIM, OBS_CARD_SLOTS,

@@ -1722,6 +1722,7 @@ fn run_single_reanalyze_game(
     let mut decisions: Vec<ReanalyzeDecRec> = Vec::with_capacity(96);
     let mut afterstates: Vec<ReanalyzeAftRec> = Vec::with_capacity(32);
     let mut pi_entropy_sum = 0.0f64;
+    let mut scratch = net.make_scratch();
 
     while st.phase != Phase::GameOver {
         if st.phase == Phase::AwaitingRefill {
@@ -1751,11 +1752,13 @@ fn run_single_reanalyze_game(
 
         let step_seed = game_seed ^ step_counter.wrapping_mul(0xBF58_476D_1CE4_E5B9);
         step_counter += 1;
-        let mut sess = SearchSession::new(st, net, scfg, step_seed);
-        let adv = sess.finish(net);
-
         let mut d_obs = ObsV1::zeroed();
         encode_obs_v1_into(&st, true, false, &mut d_obs);
+
+        let mut sess =
+            SearchSession::new_with_scratch_and_obs(st, Some(&d_obs), net, scfg, step_seed, scratch);
+        let adv = sess.finish(net);
+        scratch = sess.into_scratch();
 
         let ap = st.active_player as usize;
         let mut v_rel = [0.0f32; 4];
