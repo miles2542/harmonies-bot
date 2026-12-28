@@ -6,7 +6,7 @@ use crate::bot::Bot;
 use crate::nn::{
     EvalMode, HarmoniesNet, NnOutput, NnScratch, SCORE_PMF_BINS, SCORE_PMF_MIN, SCORE_PMF_STEP,
 };
-use crate::obs::{encode_obs_v1_into, ObsV1};
+use crate::obs::{encode_obs_into_version, ObsV1};
 use crate::state::{GameState, Phase, Rng, MAX_PLAYERS};
 
 #[derive(Copy, Clone, Debug)]
@@ -519,7 +519,13 @@ impl SearchSession {
                 &mut out,
             );
         } else {
-            encode_obs_v1_into(&state, cfg.use_canonical_mask, false, &mut obs);
+            encode_obs_into_version(
+                &state,
+                cfg.use_canonical_mask,
+                false,
+                net.obs_version(),
+                &mut obs,
+            );
             net.forward_into_mode(
                 &obs,
                 false,
@@ -639,7 +645,13 @@ impl SearchSession {
                 &mut self.out,
             );
         } else {
-            encode_obs_v1_into(&state, self.cfg.use_canonical_mask, false, &mut self.obs);
+            encode_obs_into_version(
+                &state,
+                self.cfg.use_canonical_mask,
+                false,
+                net.obs_version(),
+                &mut self.obs,
+            );
             net.forward_into_mode(
                 &self.obs,
                 false,
@@ -796,10 +808,11 @@ impl SearchSession {
                         &mut self.out,
                     );
                 } else {
-                    encode_obs_v1_into(
+                    encode_obs_into_version(
                         &next_state,
                         self.cfg.use_canonical_mask,
                         false,
+                        net.obs_version(),
                         &mut self.obs,
                     );
                     net.forward_into_mode(
@@ -980,10 +993,11 @@ impl SearchSession {
                             self.cache_hits += 1;
                             cached.v_vec
                         } else {
-                            encode_obs_v1_into(
+                            encode_obs_into_version(
                                 &st,
                                 self.cfg.use_canonical_mask,
                                 true,
+                                net.obs_version(),
                                 &mut self.obs,
                             );
                             net.forward_into_mode(
@@ -1054,10 +1068,11 @@ impl SearchSession {
                                 );
                                 (cached.v_vec, p)
                             } else {
-                                encode_obs_v1_into(
+                                encode_obs_into_version(
                                     &st,
                                     self.cfg.use_canonical_mask,
                                     false,
+                                    net.obs_version(),
                                     &mut self.obs,
                                 );
                                 net.forward_into_mode(

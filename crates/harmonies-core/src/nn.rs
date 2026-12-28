@@ -1,14 +1,16 @@
 use crate::action::NUM_ACTIONS;
 use crate::geometry::{HEX_COUNT, MAX_HEXES, NEIGHBORS, NO_HEX};
 use crate::obs::{
-    ObsV1, OBS_CARD_DIM, OBS_CARD_SLOTS, OBS_CARD_VOCAB, OBS_GLOBAL_DIM, OBS_HEX_COUNT,
-    OBS_HEX_DIM, OBS_HOLE_COUNT, OBS_HOLE_DIM, OBS_MODE_DIM, OBS_OPP_ACTIVE_CARDS, OBS_OPP_COUNT,
-    OBS_OPP_DIM,
+    ObsV1, OBS_CARD_DIM, OBS_CARD_DIM_V1, OBS_CARD_SLOTS, OBS_CARD_VOCAB, OBS_GLOBAL_DIM,
+    OBS_HEX_COUNT, OBS_HEX_DIM, OBS_HEX_DIM_V1, OBS_HOLE_COUNT, OBS_HOLE_DIM, OBS_MODE_DIM,
+    OBS_OPP_ACTIVE_CARDS, OBS_OPP_COUNT, OBS_OPP_DIM, OBS_VERSION_V1, OBS_VERSION_V2,
 };
 use crate::state::{Rng, MAX_PLAYERS};
 
 pub const HRM1_MAGIC: [u8; 4] = *b"HRM1";
-pub const HRM1_VERSION: u32 = 1;
+pub const HRM1_VERSION_V1: u32 = 1;
+pub const HRM1_VERSION_V2: u32 = 2;
+pub const HRM1_VERSION: u32 = HRM1_VERSION_V2;
 pub const HRM1_QUANT_F16: u32 = 0;
 pub const HRM1_HEADER_BYTES: usize = 64;
 
@@ -196,6 +198,10 @@ impl Hrm1Config {
     }
 
     pub fn validate(&self) -> Result<(), String> {
+        self.validate_for_version(HRM1_VERSION)
+    }
+
+    pub fn validate_for_version(&self, version: u32) -> Result<(), String> {
         for (name, val) in [
             ("d_hex", self.d_hex),
             ("d_card", self.d_card),
@@ -218,6 +224,12 @@ impl Hrm1Config {
                 self.d_card, self.attn_heads
             ));
         }
+        if version >= HRM1_VERSION_V2 && self.d_hex % self.attn_heads != 0 {
+            return Err(format!(
+                "HRM1 v2 d_hex ({}) must be divisible by attn_heads ({})",
+                self.d_hex, self.attn_heads
+            ));
+        }
         Ok(())
     }
 
@@ -227,17 +239,40 @@ impl Hrm1Config {
     }
 
     #[inline]
+    pub const fn d_head_hex(&self) -> usize {
+        self.d_hex / self.attn_heads
+    }
+
+    #[inline]
     pub const fn trunk_in_dim(&self) -> usize {
         2 * self.d_hex + 4 * self.d_card + OBS_GLOBAL_DIM
     }
 
-    /// Exact inference parameter count serialized in the `HRM1` binary payload.
+    /// Exact inference parameter count serialized in the `HRM1` binary payload (current version).
     pub fn expected_param_count(&self) -> Result<usize, String> {
-        self.validate()?;
+        self.expected_param_count_for_version(HRM1_VERSION)
+    }
+
+    /// Exact inference parameter count serialized for a specific `HRM1` format version (`1` or `2`).
+    pub fn expected_param_count_for_version(&self, version: u32) -> Result<usize, String> {
+        if version != HRM1_VERSION_V1 && version != HRM1_VERSION_V2 {
+            return Err(format!("unsupported HRM1 version {version}"));
+        }
+        self.validate_for_version(version)?;
         let dh = self.d_hex;
         let dc = self.d_card;
         let dt = self.d_trunk;
         let dv = self.d_v;
+        let obs_hex_dim = if version == HRM1_VERSION_V1 {
+            OBS_HEX_DIM_V1
+        } else {
+            OBS_HEX_DIM
+        };
+        let obs_card_dim = if version == HRM1_VERSION_V1 {
+            OBS_CARD_DIM_V1
+        } else {
+            OBS_CARD_DIM
+        };
         let lin = |i: usize, o: usize| i * o + o;
         let ln = |d: usize| 2 * d;
 
@@ -246,11 +281,11 @@ impl Hrm1Config {
             + lin(FILM_HID, 2 * dt);
 
         let p_hex_blk = ln(dh) + 7 * dh + lin(2 * dh, dh) + lin(3 * dh, dh) + lin(dh, dh);
-        let p_hex = lin(OBS_HEX_DIM, dh) + self.hex_blocks * p_hex_blk + ln(dh);
+        let p_hex = lin(obs_hex_dim, dh) + self.hex_blocks * p_hex_blk + ln(dh);
 
         let p_card_emb = OBS_CARD_VOCAB * dc;
 
-        let p_card_tok = lin(dc + OBS_CARD_DIM, dc) + ln(dc) + lin(dc, dc) + ln(dc) + OBS_CARD_SLOTS * dc;
+        let p_card_tok = lin(dc + obs_card_dim, dc) + ln(dc) + lin(dc, dc) + ln(dc) + OBS_CARD_SLOTS * dc;
         let p_hole_tok = lin(OBS_HOLE_DIM, dc) + ln(dc) + lin(dc, dc) + ln(dc) + OBS_HOLE_COUNT * dc;
         let p_opp_tok = lin(dc + OBS_OPP_DIM, dc) + ln(dc) + lin(dc, dc) + ln(dc);
 
@@ -270,6 +305,19 @@ impl Hrm1Config {
             + lin(dc, 2 * dc)
             + lin(2 * dc, dc);
         let p_self = self.attn_layers * p_self_layer;
+
+        let p_rev_cross = if version >= HRM1_VERSION_V2 {
+            ln(dh)
+                + ln(dc)
+                + lin(dh, dh)
+                + lin(dc, 2 * dh)
+                + lin(dh, dh)
+                + ln(dh)
+                + lin(dh, 2 * dh)
+                + lin(2 * dh, dh)
+        } else {
+            0
+        };
 
         let p_trunk_blk = ln(dt) + lin(dt, dt) + lin(dt, dt);
         let p_trunk = lin(self.trunk_in_dim(), dt)
@@ -291,7 +339,18 @@ impl Hrm1Config {
         let p_val_head = lin(dc, dv) + lin(dt, dv) + lin(dv, 1) + lin(dv, SCORE_PMF_BINS);
         let p_val = lin(dt, dc) + 2 * p_val_head;
 
-        Ok(p_film + p_hex + p_card_emb + p_card_tok + p_hole_tok + p_opp_tok + p_cross + p_self + p_trunk + p_pol + p_val)
+        Ok(p_film
+            + p_hex
+            + p_card_emb
+            + p_card_tok
+            + p_hole_tok
+            + p_opp_tok
+            + p_cross
+            + p_self
+            + p_rev_cross
+            + p_trunk
+            + p_pol
+            + p_val)
     }
 }
 
@@ -1079,6 +1138,18 @@ struct CrossAttnBlock {
 }
 
 #[derive(Clone, Debug)]
+struct ReverseCrossAttnBlock {
+    q_ln: LayerNorm,
+    kv_ln: LayerNorm,
+    q_proj: Linear,
+    kv_proj: Linear,
+    out_proj: Linear,
+    ffn_ln: LayerNorm,
+    ffn1: Linear,
+    ffn2: Linear,
+}
+
+#[derive(Clone, Debug)]
 struct SelfAttnLayer {
     ln1: LayerNorm,
     qkv_proj: Linear,
@@ -1157,7 +1228,7 @@ pub struct NnScratch {
     ent_proj: Vec<f32>, // 22 * d_card
     ent_ffn: Vec<f32>,  // 22 * 2 * d_card
 
-    // Cross-attention buffers
+    // Cross-attention buffers (Card/Entity Q -> Hex KV)
     cross_q_in: Vec<f32>,  // 14 * d_card
     cross_q: Vec<f32>,     // 14 * d_card
     cross_kv_in: Vec<f32>, // 26 * d_hex
@@ -1165,6 +1236,15 @@ pub struct NnScratch {
     cross_attn: Vec<f32>,  // 14 * d_card
     cross_proj: Vec<f32>,  // 14 * d_card
     cross_ffn: Vec<f32>,   // 14 * 2 * d_card
+
+    // Reverse cross-attention buffers (Hex Q -> Entity KV, HRM1 v2)
+    rev_q_in: Vec<f32>,  // 26 * d_hex
+    rev_q: Vec<f32>,     // 26 * d_hex
+    rev_kv_in: Vec<f32>, // 22 * d_card
+    rev_kv: Vec<f32>,    // 22 * 2 * d_hex
+    rev_attn: Vec<f32>,  // 26 * d_hex
+    rev_proj: Vec<f32>,  // 26 * d_hex
+    rev_ffn: Vec<f32>,   // 26 * 2 * d_hex
 
     // Tokenizer input staging
     tok_tmp_in: Vec<f32>,  // max(d_card + 48, 14 * (d_card + 16))
@@ -1231,6 +1311,13 @@ impl NnScratch {
             cross_attn: vec![0.0; OBS_CARD_SLOTS * dc],
             cross_proj: vec![0.0; OBS_CARD_SLOTS * dc],
             cross_ffn: vec![0.0; OBS_CARD_SLOTS * 2 * dc],
+            rev_q_in: vec![0.0; OBS_HEX_COUNT * dh],
+            rev_q: vec![0.0; OBS_HEX_COUNT * dh],
+            rev_kv_in: vec![0.0; ENTITY_TOKENS * dc],
+            rev_kv: vec![0.0; ENTITY_TOKENS * 2 * dh],
+            rev_attn: vec![0.0; OBS_HEX_COUNT * dh],
+            rev_proj: vec![0.0; OBS_HEX_COUNT * dh],
+            rev_ffn: vec![0.0; OBS_HEX_COUNT * 2 * dh],
             tok_tmp_in: vec![0.0; tok_in_cap],
             tok_tmp_mid: vec![0.0; OBS_CARD_SLOTS * dc],
             trunk_in: vec![0.0; cfg.trunk_in_dim()],
@@ -1270,6 +1357,7 @@ pub enum EvalMode {
 
 #[derive(Clone, Debug)]
 pub struct HarmoniesNet {
+    version: u32,
     cfg: Hrm1Config,
     use_avx2_fma: bool,
     use_int8: bool,
@@ -1302,6 +1390,7 @@ pub struct HarmoniesNet {
 
     cross_attn: CrossAttnBlock,
     self_attn: Vec<SelfAttnLayer>,
+    rev_cross_attn: Option<ReverseCrossAttnBlock>,
 
     trunk_in: Linear,
     trunk_in_ln: LayerNorm,
@@ -1330,6 +1419,22 @@ pub struct HarmoniesNet {
 impl HarmoniesNet {
     pub fn config(&self) -> Hrm1Config {
         self.cfg
+    }
+
+    /// Returns the `HRM1` format version (`1` for legacy v1 checkpoints, `2` for bidirectional v2).
+    #[inline]
+    pub fn version(&self) -> u32 {
+        self.version
+    }
+
+    /// Returns the matching observation encoding version (`OBS_VERSION_V1` or `OBS_VERSION_V2`).
+    #[inline]
+    pub fn obs_version(&self) -> u8 {
+        if self.version == HRM1_VERSION_V1 {
+            OBS_VERSION_V1
+        } else {
+            OBS_VERSION_V2
+        }
     }
 
     pub fn make_scratch(&self) -> NnScratch {
@@ -1372,6 +1477,13 @@ impl HarmoniesNet {
             layer.out_proj.ensure_quantized();
             layer.ffn1.ensure_quantized();
             layer.ffn2.ensure_quantized();
+        }
+        if let Some(ref mut rev) = self.rev_cross_attn {
+            rev.q_proj.ensure_quantized();
+            rev.kv_proj.ensure_quantized();
+            rev.out_proj.ensure_quantized();
+            rev.ffn1.ensure_quantized();
+            rev.ffn2.ensure_quantized();
         }
     }
 
@@ -1430,6 +1542,17 @@ impl HarmoniesNet {
             });
         }
 
+        let rev_cross_attn = Some(ReverseCrossAttnBlock {
+            q_ln: LayerNorm::init_ones(dh),
+            kv_ln: LayerNorm::init_ones(dc),
+            q_proj: Linear::init_xavier(&mut rng, dh, dh),
+            kv_proj: Linear::init_xavier(&mut rng, dc, 2 * dh),
+            out_proj: Linear::init_xavier(&mut rng, dh, dh),
+            ffn_ln: LayerNorm::init_ones(dh),
+            ffn1: Linear::init_xavier(&mut rng, dh, 2 * dh),
+            ffn2: Linear::init_xavier(&mut rng, 2 * dh, dh),
+        });
+
         let mut trunk_blocks = Vec::with_capacity(TRUNK_RES_BLOCKS);
         for _ in 0..TRUNK_RES_BLOCKS {
             trunk_blocks.push(TrunkResBlock {
@@ -1450,6 +1573,7 @@ impl HarmoniesNet {
         let v_after = make_val_head(&mut rng);
 
         Self {
+            version: HRM1_VERSION_V2,
             cfg,
             use_avx2_fma: detect_avx2_fma(),
             use_int8: false,
@@ -1476,6 +1600,7 @@ impl HarmoniesNet {
             opp_ln2: LayerNorm::init_ones(dc),
             cross_attn,
             self_attn,
+            rev_cross_attn,
             trunk_in: Linear::init_xavier(&mut rng, cfg.trunk_in_dim(), dt),
             trunk_in_ln: LayerNorm::init_ones(dt),
             trunk_blocks,
@@ -1500,7 +1625,10 @@ impl HarmoniesNet {
     }
 
     pub fn to_hrm1_bytes(&self) -> Vec<u8> {
-        let expected = self.cfg.expected_param_count().expect("valid config");
+        let expected = self
+            .cfg
+            .expected_param_count_for_version(self.version)
+            .expect("valid config");
         let mut payload = Vec::with_capacity(expected * 2);
 
         self.film_fc1.write_to(&mut payload);
@@ -1554,6 +1682,17 @@ impl HarmoniesNet {
             layer.ffn2.write_to(&mut payload);
         }
 
+        if let Some(ref rev) = self.rev_cross_attn {
+            rev.q_ln.write_to(&mut payload);
+            rev.kv_ln.write_to(&mut payload);
+            rev.q_proj.write_to(&mut payload);
+            rev.kv_proj.write_to(&mut payload);
+            rev.out_proj.write_to(&mut payload);
+            rev.ffn_ln.write_to(&mut payload);
+            rev.ffn1.write_to(&mut payload);
+            rev.ffn2.write_to(&mut payload);
+        }
+
         self.trunk_in.write_to(&mut payload);
         self.trunk_in_ln.write_to(&mut payload);
         for blk in &self.trunk_blocks {
@@ -1590,8 +1729,18 @@ impl HarmoniesNet {
 
         let mut blob = Vec::with_capacity(HRM1_HEADER_BYTES + payload.len());
         blob.extend_from_slice(&HRM1_MAGIC);
+        let obs_hex_dim = if self.version == HRM1_VERSION_V1 {
+            OBS_HEX_DIM_V1
+        } else {
+            OBS_HEX_DIM
+        };
+        let obs_card_dim = if self.version == HRM1_VERSION_V1 {
+            OBS_CARD_DIM_V1
+        } else {
+            OBS_CARD_DIM
+        };
         let header_u32s: [u32; 15] = [
-            HRM1_VERSION,
+            self.version,
             HRM1_QUANT_F16,
             self.cfg.d_hex as u32,
             self.cfg.hex_blocks as u32,
@@ -1600,8 +1749,8 @@ impl HarmoniesNet {
             self.cfg.attn_heads as u32,
             self.cfg.d_trunk as u32,
             self.cfg.d_v as u32,
-            OBS_HEX_DIM as u32,
-            OBS_CARD_DIM as u32,
+            obs_hex_dim as u32,
+            obs_card_dim as u32,
             OBS_OPP_DIM as u32,
             OBS_GLOBAL_DIM as u32,
             expected as u32,
@@ -1632,7 +1781,7 @@ impl HarmoniesNet {
         };
         let version = read_u32(0);
         let quant = read_u32(1);
-        if version != HRM1_VERSION {
+        if version != HRM1_VERSION_V1 && version != HRM1_VERSION_V2 {
             return Err(format!("unsupported HRM1 version {version}"));
         }
         if quant != HRM1_QUANT_F16 {
@@ -1651,18 +1800,28 @@ impl HarmoniesNet {
         let obs_card_dim = read_u32(10) as usize;
         let obs_opp_dim = read_u32(11) as usize;
         let obs_global_dim = read_u32(12) as usize;
-        if obs_hex_dim != OBS_HEX_DIM
-            || obs_card_dim != OBS_CARD_DIM
+        let expected_hex_dim = if version == HRM1_VERSION_V1 {
+            OBS_HEX_DIM_V1
+        } else {
+            OBS_HEX_DIM
+        };
+        let expected_card_dim = if version == HRM1_VERSION_V1 {
+            OBS_CARD_DIM_V1
+        } else {
+            OBS_CARD_DIM
+        };
+        if obs_hex_dim != expected_hex_dim
+            || obs_card_dim != expected_card_dim
             || obs_opp_dim != OBS_OPP_DIM
             || obs_global_dim != OBS_GLOBAL_DIM
         {
             return Err(format!(
-                "HRM1 obs dims mismatch: header=({obs_hex_dim},{obs_card_dim},{obs_opp_dim},{obs_global_dim}) expected=({OBS_HEX_DIM},{OBS_CARD_DIM},{OBS_OPP_DIM},{OBS_GLOBAL_DIM})"
+                "HRM1 v{version} obs dims mismatch: header=({obs_hex_dim},{obs_card_dim},{obs_opp_dim},{obs_global_dim}) expected=({expected_hex_dim},{expected_card_dim},{OBS_OPP_DIM},{OBS_GLOBAL_DIM})"
             ));
         }
         let num_params = read_u32(13) as usize;
         let expected_crc = read_u32(14);
-        let expected_params = cfg.expected_param_count()?;
+        let expected_params = cfg.expected_param_count_for_version(version)?;
         if num_params != expected_params {
             return Err(format!(
                 "HRM1 param count mismatch: header={num_params}, expected={expected_params}"
@@ -1694,7 +1853,7 @@ impl HarmoniesNet {
         let film_hex = Linear::read_from(&mut r, FILM_HID, 2 * dh)?;
         let film_trunk = Linear::read_from(&mut r, FILM_HID, 2 * dt)?;
 
-        let hex_stem = Linear::read_from(&mut r, OBS_HEX_DIM, dh)?;
+        let hex_stem = Linear::read_from(&mut r, obs_hex_dim, dh)?;
         let mut hex_blocks = Vec::with_capacity(cfg.hex_blocks);
         for _ in 0..cfg.hex_blocks {
             hex_blocks.push(HexResBlock {
@@ -1709,7 +1868,7 @@ impl HarmoniesNet {
 
         let card_embed = r.read_vec(OBS_CARD_VOCAB * dc)?;
 
-        let card_fc1 = Linear::read_from(&mut r, dc + OBS_CARD_DIM, dc)?;
+        let card_fc1 = Linear::read_from(&mut r, dc + obs_card_dim, dc)?;
         let card_ln1 = LayerNorm::read_from(&mut r, dc)?;
         let card_fc2 = Linear::read_from(&mut r, dc, dc)?;
         let card_ln2 = LayerNorm::read_from(&mut r, dc)?;
@@ -1748,6 +1907,21 @@ impl HarmoniesNet {
                 ffn2: Linear::read_from(&mut r, 2 * dc, dc)?,
             });
         }
+
+        let rev_cross_attn = if version >= HRM1_VERSION_V2 {
+            Some(ReverseCrossAttnBlock {
+                q_ln: LayerNorm::read_from(&mut r, dh)?,
+                kv_ln: LayerNorm::read_from(&mut r, dc)?,
+                q_proj: Linear::read_from(&mut r, dh, dh)?,
+                kv_proj: Linear::read_from(&mut r, dc, 2 * dh)?,
+                out_proj: Linear::read_from(&mut r, dh, dh)?,
+                ffn_ln: LayerNorm::read_from(&mut r, dh)?,
+                ffn1: Linear::read_from(&mut r, dh, 2 * dh)?,
+                ffn2: Linear::read_from(&mut r, 2 * dh, dh)?,
+            })
+        } else {
+            None
+        };
 
         let trunk_in = Linear::read_from(&mut r, cfg.trunk_in_dim(), dt)?;
         let trunk_in_ln = LayerNorm::read_from(&mut r, dt)?;
@@ -1792,6 +1966,7 @@ impl HarmoniesNet {
         }
 
         Ok(Self {
+            version,
             cfg,
             use_avx2_fma: detect_avx2_fma(),
             use_int8: false,
@@ -1818,6 +1993,7 @@ impl HarmoniesNet {
             opp_ln2,
             cross_attn,
             self_attn,
+            rev_cross_attn,
             trunk_in,
             trunk_in_ln,
             trunk_blocks,
@@ -1896,8 +2072,18 @@ impl HarmoniesNet {
             .forward_one(&s.film_hid, &mut s.film_trunk, avx2);
 
         // 2. Hex-Spatial stem + FiLM modulation (zero on inactive hexes)
-        self.hex_stem
-            .forward_rows(obs.hero_hex.as_flattened(), &mut s.hex, hex_count, avx2);
+        if self.hex_stem.in_dim == OBS_HEX_DIM {
+            self.hex_stem
+                .forward_rows(obs.hero_hex.as_flattened(), &mut s.hex, hex_count, avx2);
+        } else {
+            let mut hex_v1 = [0.0f32; OBS_HEX_COUNT * OBS_HEX_DIM_V1];
+            for h in 0..hex_count {
+                hex_v1[h * OBS_HEX_DIM_V1..(h + 1) * OBS_HEX_DIM_V1]
+                    .copy_from_slice(&obs.hero_hex[h][..OBS_HEX_DIM_V1]);
+            }
+            self.hex_stem
+                .forward_rows(&hex_v1, &mut s.hex, hex_count, avx2);
+        }
         for h in 0..hex_count {
             let dst = &mut s.hex[h * dh..(h + 1) * dh];
             for c in 0..dh {
@@ -2020,12 +2206,13 @@ impl HarmoniesNet {
 
         // 3. Entity tokenizers -> s.ent[0..22 * dc]
         // 3a. Card tokens (0..14)
-        let card_in_dim = dc + OBS_CARD_DIM;
+        let card_in_dim = self.card_fc1.in_dim;
+        let card_obs_dim = card_in_dim - dc;
         for slot in 0..OBS_CARD_SLOTS {
             let cid = obs.card_ids[slot] as usize;
             let dst = &mut s.tok_tmp_in[slot * card_in_dim..(slot + 1) * card_in_dim];
             dst[..dc].copy_from_slice(&self.card_embed[cid * dc..(cid + 1) * dc]);
-            dst[dc..].copy_from_slice(&obs.card_feats[slot]);
+            dst[dc..].copy_from_slice(&obs.card_feats[slot][..card_obs_dim]);
         }
         self.card_fc1
             .forward_rows(&s.tok_tmp_in, &mut s.tok_tmp_mid, OBS_CARD_SLOTS, avx2);
@@ -2376,6 +2563,138 @@ impl HarmoniesNet {
                     &s.ent_proj[pos * dc..(pos + 1) * dc],
                     avx2,
                 );
+            }
+        }
+
+        // 5b. Bidirectional Entity-to-Hex Reverse Cross-Attention (HRM1 v2)
+        if let Some(ref rev) = self.rev_cross_attn {
+            let d_head_hex = self.cfg.d_head_hex();
+            let inv_sqrt_d_head_hex = 1.0f32 / (d_head_hex as f32).sqrt();
+
+            for h in 0..hex_count {
+                rev.q_ln.forward_one(
+                    &s.hex[h * dh..(h + 1) * dh],
+                    &mut s.rev_q_in[h * dh..(h + 1) * dh],
+                    avx2,
+                );
+            }
+            for ki in 0..n_present {
+                let t = active_ent[present_pos[ki]];
+                rev.kv_ln.forward_one(
+                    &s.ent[t * dc..(t + 1) * dc],
+                    &mut s.rev_kv_in[ki * dc..(ki + 1) * dc],
+                    avx2,
+                );
+            }
+            rev.q_proj.forward_rows_maybe_q8(
+                &s.rev_q_in,
+                &mut s.rev_q,
+                hex_count,
+                avx2,
+                int8,
+                &mut s.q_x,
+                &mut s.q_scales,
+                &mut s.q_mins,
+            );
+            rev.kv_proj.forward_rows_maybe_q8(
+                &s.rev_kv_in,
+                &mut s.rev_kv,
+                n_present,
+                avx2,
+                int8,
+                &mut s.q_x,
+                &mut s.q_scales,
+                &mut s.q_mins,
+            );
+
+            for q_idx in 0..hex_count {
+                for head in 0..n_heads {
+                    let h_off = head * d_head_hex;
+                    let q_vec = &s.rev_q[q_idx * dh + h_off..q_idx * dh + h_off + d_head_hex];
+                    let mut scores = [0.0f32; ENTITY_TOKENS];
+                    for ki in 0..n_present {
+                        let k_base = ki * 2 * dh + h_off;
+                        let k_vec = &s.rev_kv[k_base..k_base + d_head_hex];
+                        scores[ki] = dot_slice(q_vec, k_vec, avx2) * inv_sqrt_d_head_hex;
+                    }
+                    softmax_inplace(&mut scores[..n_present], avx2);
+                    let out_head =
+                        &mut s.rev_attn[q_idx * dh + h_off..q_idx * dh + h_off + d_head_hex];
+                    out_head.fill(0.0);
+                    for ki in 0..n_present {
+                        let w = scores[ki];
+                        let v_base = ki * 2 * dh + dh + h_off;
+                        let v_vec = &s.rev_kv[v_base..v_base + d_head_hex];
+                        axpy_slice(out_head, v_vec, w, avx2);
+                    }
+                }
+            }
+
+            rev.out_proj.forward_rows_maybe_q8(
+                &s.rev_attn,
+                &mut s.rev_proj,
+                hex_count,
+                avx2,
+                int8,
+                &mut s.q_x,
+                &mut s.q_scales,
+                &mut s.q_mins,
+            );
+            add_inplace(
+                &mut s.hex[..hex_count * dh],
+                &s.rev_proj[..hex_count * dh],
+                avx2,
+            );
+            for h in 0..hex_count {
+                rev.ffn_ln.forward_one(
+                    &s.hex[h * dh..(h + 1) * dh],
+                    &mut s.rev_q_in[h * dh..(h + 1) * dh],
+                    avx2,
+                );
+            }
+            rev.ffn1.forward_rows_maybe_q8(
+                &s.rev_q_in,
+                &mut s.rev_ffn,
+                hex_count,
+                avx2,
+                int8,
+                &mut s.q_x,
+                &mut s.q_scales,
+                &mut s.q_mins,
+            );
+            silu_inplace(&mut s.rev_ffn[..hex_count * 2 * dh], avx2);
+            rev.ffn2.forward_rows_maybe_q8(
+                &s.rev_ffn,
+                &mut s.rev_proj,
+                hex_count,
+                avx2,
+                int8,
+                &mut s.q_x,
+                &mut s.q_scales,
+                &mut s.q_mins,
+            );
+            add_inplace(
+                &mut s.hex[..hex_count * dh],
+                &s.rev_proj[..hex_count * dh],
+                avx2,
+            );
+            s.hex[hex_count * dh..OBS_HEX_COUNT * dh].fill(0.0);
+
+            // Recompute hex_pool (mean + max over active hexes) with card-aware hex embeddings
+            let (hm, hx) = s.hex_pool.split_at_mut(dh);
+            hm.copy_from_slice(&s.hex[..dh]);
+            hx.copy_from_slice(&s.hex[..dh]);
+            for h in 1..hex_count {
+                let row = &s.hex[h * dh..(h + 1) * dh];
+                for c in 0..dh {
+                    hm[c] += row[c];
+                    if row[c] > hx[c] {
+                        hx[c] = row[c];
+                    }
+                }
+            }
+            for c in 0..dh {
+                hm[c] *= inv_hc;
             }
         }
 
@@ -2932,27 +3251,111 @@ mod tests {
             );
         }
 
-        // 3. Full HarmoniesNet W8A8 vs f32 check on a game state
+        // 3. Full HarmoniesNet v2 W8A8 vs f32 check on a game state (base & medium)
         let st = GameState::new_game(GameConfig::new(2, BoardSide::SideA, true), &mut rng);
-        let obs = encode_obs_v1(&st, true, false);
-        let net_f32 = HarmoniesNet::init_random(Hrm1Config::base(), 0x55AA_1234);
-        let net_q8 = net_f32.clone().with_int8(true);
-        let mut s_f32 = net_f32.make_scratch();
-        let mut s_q8 = net_q8.make_scratch();
-        let mut o_f32 = NnOutput::zeroed();
-        let mut o_q8 = NnOutput::zeroed();
-        net_f32.forward_into_mode(&obs, false, EvalMode::Decision { need_pmf: false }, &mut s_f32, &mut o_f32);
-        net_q8.forward_into_mode(&obs, false, EvalMode::Decision { need_pmf: false }, &mut s_q8, &mut o_q8);
-        for a in 0..NUM_ACTIONS {
-            if obs.action_mask[a] != 0 {
-                let d = (o_f32.policy_logits[a] - o_q8.policy_logits[a]).abs();
-                assert!(d < 0.25, "W8A8 policy logit diff too high at {a}: {d}");
+        let obs = crate::obs::encode_obs(&st, true, false);
+        for cfg in [Hrm1Config::base(), Hrm1Config::medium()] {
+            let net_f32 = HarmoniesNet::init_random(cfg, 0x55AA_1234);
+            let net_q8 = net_f32.clone().with_int8(true);
+            let mut s_f32 = net_f32.make_scratch();
+            let mut s_q8 = net_q8.make_scratch();
+            let mut o_f32 = NnOutput::zeroed();
+            let mut o_q8 = NnOutput::zeroed();
+            net_f32.forward_into_mode(&obs, false, EvalMode::Decision { need_pmf: false }, &mut s_f32, &mut o_f32);
+            net_q8.forward_into_mode(&obs, false, EvalMode::Decision { need_pmf: false }, &mut s_q8, &mut o_q8);
+            for a in 0..NUM_ACTIONS {
+                if obs.action_mask[a] != 0 {
+                    let d = (o_f32.policy_logits[a] - o_q8.policy_logits[a]).abs();
+                    assert!(d < 0.25, "W8A8 policy logit diff too high at {a}: {d}");
+                }
+            }
+            for p in 0..2 {
+                let d = (o_f32.v_dec_win[p] - o_q8.v_dec_win[p]).abs();
+                assert!(d < 0.15, "W8A8 value diff too high at seat {p}: {d}");
             }
         }
-        for p in 0..2 {
-            let d = (o_f32.v_dec_win[p] - o_q8.v_dec_win[p]).abs();
-            assert!(d < 0.15, "W8A8 value diff too high at seat {p}: {d}");
+    }
+
+    #[test]
+    fn hrm1_v1_compat_roundtrip_and_v2_vs_v1_arena() {
+        use crate::bot::NnPolicyBot;
+        use crate::eval::{run_crn_arena, ArenaConfig};
+        use crate::obs::{encode_obs_into_version, OBS_VERSION_V1, OBS_VERSION_V2};
+
+        // Construct a synthetic HRM1 v1 binary blob (base preset) and verify load/roundtrip/forward/W8A8.
+        let cfg = Hrm1Config::base();
+        let expected_v1 = cfg.expected_param_count_for_version(HRM1_VERSION_V1).unwrap();
+        let mut rng = Rng::new(0x1337_C0DE);
+        let mut payload = Vec::with_capacity(expected_v1 * 2);
+        for _ in 0..expected_v1 {
+            let v = next_uniform_sym(&mut rng) * 0.05;
+            payload.extend_from_slice(&f32_to_f16_bits(v).to_le_bytes());
         }
+        let crc = crc32_ieee(&payload);
+        let mut blob_v1 = Vec::with_capacity(HRM1_HEADER_BYTES + payload.len());
+        blob_v1.extend_from_slice(&HRM1_MAGIC);
+        let header: [u32; 15] = [
+            HRM1_VERSION_V1,
+            HRM1_QUANT_F16,
+            cfg.d_hex as u32,
+            cfg.hex_blocks as u32,
+            cfg.d_card as u32,
+            cfg.attn_layers as u32,
+            cfg.attn_heads as u32,
+            cfg.d_trunk as u32,
+            cfg.d_v as u32,
+            OBS_HEX_DIM_V1 as u32,
+            OBS_CARD_DIM_V1 as u32,
+            OBS_OPP_DIM as u32,
+            OBS_GLOBAL_DIM as u32,
+            expected_v1 as u32,
+            crc,
+        ];
+        for w in header {
+            blob_v1.extend_from_slice(&w.to_le_bytes());
+        }
+        blob_v1.extend_from_slice(&payload);
+
+        let net_v1 = HarmoniesNet::from_hrm1_bytes(&blob_v1).expect("load synthetic v1");
+        assert_eq!(net_v1.version(), HRM1_VERSION_V1);
+        assert_eq!(net_v1.obs_version(), OBS_VERSION_V1);
+        let rt_v1 = net_v1.to_hrm1_bytes();
+        assert_eq!(rt_v1, blob_v1, "v1 round-trip bytes must be identical");
+
+        let net_v2 = HarmoniesNet::init_random(cfg, 0xCAFE_1234);
+        assert_eq!(net_v2.version(), HRM1_VERSION_V2);
+        assert_eq!(net_v2.obs_version(), OBS_VERSION_V2);
+
+        // Verify v1 forward works in Full, Decision, Afterstate, and W8A8
+        let st = GameState::new_game(GameConfig::new(2, BoardSide::SideB, false), &mut rng);
+        let mut obs_v1 = ObsV1::zeroed();
+        encode_obs_into_version(&st, true, false, net_v1.obs_version(), &mut obs_v1);
+        let mut s_v1 = net_v1.make_scratch();
+        let full_v1 = net_v1.forward(&obs_v1, false, &mut s_v1);
+        let mut dec_v1 = NnOutput::zeroed();
+        net_v1.forward_into_mode(&obs_v1, false, EvalMode::Decision { need_pmf: false }, &mut s_v1, &mut dec_v1);
+        for a in 0..NUM_ACTIONS {
+            if obs_v1.action_mask[a] != 0 {
+                assert!((full_v1.policy_logits[a] - dec_v1.policy_logits[a]).abs() < 1e-4);
+            }
+        }
+        let net_v1_q8 = net_v1.clone().with_int8(true);
+        let mut q8_v1 = NnOutput::zeroed();
+        net_v1_q8.forward_into_mode(&obs_v1, false, EvalMode::Decision { need_pmf: false }, &mut s_v1, &mut q8_v1);
+        for p in 0..2 {
+            assert!(q8_v1.v_dec_win[p].is_finite());
+        }
+
+        // Head-to-head v2 vs v1 CRN arena smoke test (1 seed = 2 games)
+        let arena_cfg = ArenaConfig {
+            game_config: GameConfig::with_expansions(2, BoardSide::SideB, false, true, false, false),
+            num_seeds: 1,
+            base_seed: 0x7777,
+        };
+        let mut bot_v2 = NnPolicyBot::new(&net_v2, 0.0);
+        let mut bot_v1 = NnPolicyBot::new(&net_v1, 0.0);
+        let res = run_crn_arena(arena_cfg, &mut bot_v2, &mut bot_v1);
+        assert_eq!(res.games_played, 2);
     }
 
     #[test]

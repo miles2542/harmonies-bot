@@ -3,7 +3,7 @@ use std::fs;
 use std::path::PathBuf;
 
 use harmonies_core::{
-    encode_obs_v1_into, HarmoniesNet, Hrm1Config, NnOutput, ObsV1, DRAFT_RIVER_BASE,
+    encode_obs_into_version, HarmoniesNet, Hrm1Config, NnOutput, ObsV1, DRAFT_RIVER_BASE,
     DRAFT_SANCTUARY_BASE, END_TURN_ACTION, NUM_ACTIONS, PICK_GROUP_BASE, PLACE_TOKEN_BASE,
     SCORE_PMF_BINS, SCORE_PMF_MIN, SCORE_PMF_STEP, SETTLE_CUBE_BASE, STORE_SANCTUARY_CUBE_BASE,
 };
@@ -257,9 +257,10 @@ pub fn run_human_eval(args: &[String]) -> Result<(), String> {
             }
         }
 
+        let obs_ver = net.obs_version();
         for dec in &trace.decisions {
             // Human players do not follow canonical token placement ordering; use full legal mask.
-            encode_obs_v1_into(&dec.state, false, false, &mut obs);
+            encode_obs_into_version(&dec.state, false, false, obs_ver, &mut obs);
             net.forward_into(&obs, false, &mut scratch, &mut out);
 
             let act = dec.action as usize;
@@ -318,7 +319,7 @@ pub fn run_human_eval(args: &[String]) -> Result<(), String> {
         }
 
         for aft in &trace.afterstates {
-            encode_obs_v1_into(&aft.state, false, true, &mut obs);
+            encode_obs_into_version(&aft.state, false, true, obs_ver, &mut obs);
             net.forward_into(&obs, true, &mut scratch, &mut out);
             eval_value_and_pmf(
                 &mut v_after_stats,

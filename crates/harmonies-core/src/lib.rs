@@ -44,8 +44,8 @@ pub use geometry::{
 };
 pub use nn::{
     crc32_ieee, f16_bits_to_f32, f32_to_f16_bits, EvalMode, HarmoniesNet, Hrm1Config, NnOutput,
-    NnScratch, HRM1_HEADER_BYTES, HRM1_MAGIC, HRM1_QUANT_F16, HRM1_VERSION, SCORE_PMF_BINS,
-    SCORE_PMF_MIN, SCORE_PMF_STEP,
+    NnScratch, HRM1_HEADER_BYTES, HRM1_MAGIC, HRM1_QUANT_F16, HRM1_VERSION, HRM1_VERSION_V1,
+    HRM1_VERSION_V2, SCORE_PMF_BINS, SCORE_PMF_MIN, SCORE_PMF_STEP,
 };
 pub use obs::{
     encode_obs, encode_obs_into, encode_obs_into_version, encode_obs_v1, encode_obs_v1_into,

@@ -8,7 +8,8 @@ use std::path::Path;
 use std::time::Instant;
 
 use harmonies_core::{
-    coord_to_idx, encode_obs_v1_into, run_crn_arena, ActiveCard, ArenaConfig, Board, BoardSide,
+    coord_to_idx, encode_obs_into, encode_obs_v1_into, run_crn_arena, ActiveCard, ArenaConfig,
+    Board, BoardSide,
     Bot, GameConfig, GameState, GreedyTurnBot, HarmoniesNet, Hrm1Config, NnOutput, NnPolicyBot,
     ObsV1, Phase, RandomBot, Rng, SearchBot, SearchConfig, SearchSession, StackState, CARDS,
     NUM_CARDS,
@@ -449,7 +450,7 @@ fn bench_nn() {
         }
     }
 
-    // 1. ObsV1 encode benchmark
+    // 1. ObsV1 & ObsV2 encode benchmarks
     let mut obs_buf = ObsV1::zeroed();
     let enc_iters = 20_000usize;
     let t0 = Instant::now();
@@ -459,21 +460,38 @@ fn bench_nn() {
         encode_obs_v1_into(st, true, st.phase == Phase::AwaitingRefill, &mut obs_buf);
         sink += obs_buf.global_feats[47];
     }
-    let dt_enc = t0.elapsed().as_secs_f64();
+    let dt_enc_v1 = t0.elapsed().as_secs_f64();
     black_box(sink);
     println!(
         "ObsV1 encode    : {:>8.2} us/state ({:>9.0} states/sec, {} iters in {:.3}s)",
-        dt_enc * 1e6 / enc_iters as f64,
-        enc_iters as f64 / dt_enc,
+        dt_enc_v1 * 1e6 / enc_iters as f64,
+        enc_iters as f64 / dt_enc_v1,
         enc_iters,
-        dt_enc
+        dt_enc_v1
     );
 
-    // Pre-encode 16 observations for NN eval benchmarks
+    let t0_v2 = Instant::now();
+    let mut sink_v2 = 0.0f32;
+    for i in 0..enc_iters {
+        let st = &states[i % states.len()];
+        encode_obs_into(st, true, st.phase == Phase::AwaitingRefill, &mut obs_buf);
+        sink_v2 += obs_buf.global_feats[47] + obs_buf.hero_hex[0][40];
+    }
+    let dt_enc_v2 = t0_v2.elapsed().as_secs_f64();
+    black_box(sink_v2);
+    println!(
+        "ObsV2 encode    : {:>8.2} us/state ({:>9.0} states/sec, {} iters in {:.3}s)",
+        dt_enc_v2 * 1e6 / enc_iters as f64,
+        enc_iters as f64 / dt_enc_v2,
+        enc_iters,
+        dt_enc_v2
+    );
+
+    // Pre-encode 16 ObsV2 observations for HRM1 v2 NN eval benchmarks
     let mut obs_batch = Vec::with_capacity(16);
     for st in states.iter().take(16) {
         let mut o = ObsV1::zeroed();
-        encode_obs_v1_into(st, true, st.phase == Phase::AwaitingRefill, &mut o);
+        encode_obs_into(st, true, st.phase == Phase::AwaitingRefill, &mut o);
         obs_batch.push(o);
     }
 
