@@ -992,16 +992,15 @@ def train_ppo(cfg: TrainConfig) -> dict[str, Any]:
         cfg.compile and device.type == "cuda" and cfg.compile_mode == "reduce-overhead"
     )
     if cfg.compile and device.type == "cuda":
+        # Static-shape Inductor compile of the primary model only: dynamic=True
+        # backward stalls on SM 8.9 (PyTorch 2.14+cu130), whereas static shapes
+        # compile once (~4.5s fwd, ~74s fwd+bwd) with zero steady recompiles.
         train_model = torch.compile(
             model,
             mode=cfg.compile_mode,
-            dynamic=(cfg.compile_mode != "reduce-overhead"),
+            dynamic=False,
         )
         hero_eval_model = train_model
-        ema_eval_model = torch.compile(ema_model, mode="default", dynamic=True)
-        opp_eval_models = [
-            torch.compile(om, mode="default", dynamic=True) for om in opp_models
-        ]
 
     env = hp.HarmoniesVecEnv(
         num_envs=cfg.num_envs,
@@ -1277,11 +1276,19 @@ def train_ppo(cfg: TrainConfig) -> dict[str, Any]:
                     }
                     if use_cudagraphs:
                         torch.compiler.cudagraph_mark_step_begin()
+                    obs_no_mask = {k: obs_t[k] for k in AFT_OBS_KEYS}
                     with torch.amp.autocast(
                         device.type, enabled=amp_enabled, dtype=amp_dtype
                     ):
-                        out = hero_eval_model(**obs_t, return_aux=False)
-                    logits = out["policy_logits"].to(torch.float32)
+                        out = hero_eval_model(
+                            **obs_no_mask,
+                            action_mask=None,
+                            mask_illegal=False,
+                            return_aux=False,
+                        )
+                    logits = out["policy_logits"].to(torch.float32).masked_fill(
+                        obs_t["action_mask"] == 0, MASKED_LOGIT
+                    )
                     log_probs = F.log_softmax(logits, dim=-1)
                     probs = log_probs.exp()
                     actions_gpu = torch.multinomial(probs, num_samples=1).squeeze(-1)
@@ -1392,8 +1399,14 @@ def train_ppo(cfg: TrainConfig) -> dict[str, Any]:
                 }
                 if use_cudagraphs:
                     torch.compiler.cudagraph_mark_step_begin()
+                next_obs_no_mask = {k: next_obs_t[k] for k in AFT_OBS_KEYS}
                 with torch.amp.autocast(device.type, enabled=amp_enabled, dtype=amp_dtype):
-                    next_out = hero_eval_model(**next_obs_t, return_aux=False)
+                    next_out = hero_eval_model(
+                        **next_obs_no_mask,
+                        action_mask=None,
+                        mask_illegal=False,
+                        return_aux=False,
+                    )
                 next_val_vecs_rel = (
                     _value_vec_from_heads(next_out["v_dec_win"], next_obs_t["active_seats"])
                     .cpu()
@@ -1423,12 +1436,10 @@ def train_ppo(cfg: TrainConfig) -> dict[str, Any]:
                     for a0 in range(0, n_aft, eval_chunk):
                         a1 = min(n_aft, a0 + eval_chunk)
                         a_chunk = {k: v[a0:a1] for k, v in aft_obs_t.items()}
-                        if use_cudagraphs:
-                            torch.compiler.cudagraph_mark_step_begin()
                         with torch.amp.autocast(
                             device.type, enabled=amp_enabled, dtype=amp_dtype
                         ):
-                            a_out = hero_eval_model(
+                            a_out = model(
                                 **a_chunk, action_mask=None, mask_illegal=False, return_aux=False
                             )
                         aft_vecs_parts.append(
@@ -1614,10 +1625,70 @@ def train_ppo(cfg: TrainConfig) -> dict[str, Any]:
                     mb_ema_lp = ema_logp_all[mb]
 
                     has_aft_mb = n_aft > 0 and aft_perm is not None and aft_cursor < n_aft
+                    use_static_aft_pad = (
+                        cfg.compile and device.type == "cuda" and b_dec == cfg.minibatch_size
+                    )
                     optimizer.zero_grad(set_to_none=True)
                     if use_cudagraphs:
                         torch.compiler.cudagraph_mark_step_begin()
-                    if has_aft_mb:
+                    if use_static_aft_pad:
+                        aft_slot = max(1, cfg.minibatch_size // 2)
+                        if has_aft_mb:
+                            assert aft_perm is not None
+                            take = min(aft_mb_size, aft_slot)
+                            a_idx = aft_perm[aft_cursor : aft_cursor + take]
+                            aft_cursor += int(a_idx.shape[0])
+                            n_real = int(a_idx.shape[0])
+                            if n_real < aft_slot:
+                                pad_idx = a_idx[:1].expand(aft_slot - n_real)
+                                a_idx_pad = torch.cat([a_idx, pad_idx], dim=0)
+                            else:
+                                a_idx_pad = a_idx
+                            comb_obs = {
+                                k: torch.cat([mb_obs[k], aft_obs_t[k][a_idx_pad]], dim=0)
+                                for k in AFT_OBS_KEYS
+                            }
+                        else:
+                            n_real = 0
+                            a_idx = None
+                            comb_obs = {
+                                k: torch.cat([mb_obs[k], mb_obs[k][:aft_slot]], dim=0)
+                                for k in AFT_OBS_KEYS
+                            }
+                        with torch.amp.autocast(
+                            device.type, enabled=amp_enabled, dtype=amp_dtype
+                        ):
+                            comb_out = train_model(
+                                **comb_obs, action_mask=None, mask_illegal=False, return_aux=True
+                            )
+                        logits = comb_out["policy_logits"][:b_dec].to(torch.float32).masked_fill(
+                            mb_obs["action_mask"] == 0, MASKED_LOGIT
+                        )
+                        v_dec_win = comb_out["v_dec_win"][:b_dec]
+                        pmf_dec = comb_out["pmf_dec"][:b_dec]
+                        aux_cat_pred = comb_out["aux_cat_scores"][:b_dec]
+                        aux_cubes_pred = comb_out["aux_final_cubes"][:b_dec]
+                        aux_turns_pred = comb_out["aux_turns_left"][:b_dec]
+                        if n_real > 0 and a_idx is not None:
+                            a_seats = aft_obs_t["active_seats"][a_idx]
+                            a_valid = torch.ones((n_real,), device=device, dtype=torch.bool)
+                            v_aft_loss = masked_value_loss(
+                                comb_out["v_after_win"][b_dec : b_dec + n_real],
+                                aft_win_t[a_idx],
+                                a_seats,
+                                aft_score_t[a_idx],
+                                a_valid,
+                            )
+                            pmf_aft_loss = masked_pmf_loss(
+                                comb_out["pmf_after"][b_dec : b_dec + n_real],
+                                aft_score_t[a_idx],
+                                a_seats,
+                                aft_has_term_t[a_idx],
+                            )
+                        else:
+                            v_aft_loss = torch.zeros((), device=device)
+                            pmf_aft_loss = torch.zeros((), device=device)
+                    elif has_aft_mb:
                         assert aft_perm is not None
                         a_idx = aft_perm[aft_cursor : aft_cursor + aft_mb_size]
                         aft_cursor += aft_mb_size
@@ -1656,11 +1727,19 @@ def train_ppo(cfg: TrainConfig) -> dict[str, Any]:
                             aft_has_term_t[a_idx],
                         )
                     else:
+                        mb_obs_no_mask = {k: mb_obs[k] for k in AFT_OBS_KEYS}
                         with torch.amp.autocast(
                             device.type, enabled=amp_enabled, dtype=amp_dtype
                         ):
-                            out = train_model(**mb_obs, return_aux=True)
-                        logits = out["policy_logits"].to(torch.float32)
+                            out = train_model(
+                                **mb_obs_no_mask,
+                                action_mask=None,
+                                mask_illegal=False,
+                                return_aux=True,
+                            )
+                        logits = out["policy_logits"].to(torch.float32).masked_fill(
+                            mb_obs["action_mask"] == 0, MASKED_LOGIT
+                        )
                         v_dec_win = out["v_dec_win"]
                         pmf_dec = out["pmf_dec"]
                         aux_cat_pred = out["aux_cat_scores"]
