@@ -59,6 +59,56 @@ unsafe fn exp256_ps_fast(z: __m256) -> __m256 {
     _mm256_mul_ps(p, pow2n)
 }
 
+/// Fast AVX2+FMA in-place softmax over a contiguous slice of finite logits.
+#[target_feature(enable = "avx2,fma")]
+pub(crate) unsafe fn softmax_inplace_avx2(scores: &mut [f32]) {
+    let len = scores.len();
+    if len == 0 {
+        return;
+    }
+    let ptr = scores.as_mut_ptr();
+    let mut max_s = *ptr;
+    let mut i = 1usize;
+    while i < len {
+        let v = *ptr.add(i);
+        if v > max_s {
+            max_s = v;
+        }
+        i += 1;
+    }
+
+    let vmax = _mm256_set1_ps(max_s);
+    let mut vsum = _mm256_setzero_ps();
+    i = 0;
+    while i + 8 <= len {
+        let x = _mm256_sub_ps(_mm256_loadu_ps(ptr.add(i)), vmax);
+        let e = exp256_ps_fast(x);
+        _mm256_storeu_ps(ptr.add(i), e);
+        vsum = _mm256_add_ps(vsum, e);
+        i += 8;
+    }
+    let mut sum = hsum256_ps(vsum);
+    while i < len {
+        let e = (*ptr.add(i) - max_s).exp();
+        *ptr.add(i) = e;
+        sum += e;
+        i += 1;
+    }
+
+    let inv_sum = 1.0f32 / sum;
+    let vinv = _mm256_set1_ps(inv_sum);
+    i = 0;
+    while i + 8 <= len {
+        let e = _mm256_loadu_ps(ptr.add(i));
+        _mm256_storeu_ps(ptr.add(i), _mm256_mul_ps(e, vinv));
+        i += 8;
+    }
+    while i < len {
+        *ptr.add(i) *= inv_sum;
+        i += 1;
+    }
+}
+
 #[target_feature(enable = "avx2,fma")]
 pub(crate) unsafe fn silu_inplace_avx2(buf: &mut [f32]) {
     let len = buf.len();
@@ -530,6 +580,55 @@ pub(crate) unsafe fn linear_forward_rows_avx2(
             _mm256_storeu_ps(y_base.add((r + 5) * out_dim + o), c50);
             _mm256_storeu_ps(y_base.add((r + 5) * out_dim + o + 8), c51);
             r += 6;
+        }
+
+        while r + 4 <= rows {
+            let mut c00 = b0;
+            let mut c01 = b1;
+            let mut c10 = b0;
+            let mut c11 = b1;
+            let mut c20 = b0;
+            let mut c21 = b1;
+            let mut c30 = b0;
+            let mut c31 = b1;
+
+            let x0 = x_base.add(r * in_dim);
+            let x1 = x_base.add((r + 1) * in_dim);
+            let x2 = x_base.add((r + 2) * in_dim);
+            let x3 = x_base.add((r + 3) * in_dim);
+
+            let mut wp = w_panel;
+            for k in 0..in_dim {
+                let w0 = _mm256_loadu_ps(wp);
+                let w1 = _mm256_loadu_ps(wp.add(8));
+                wp = wp.add(16);
+
+                let v0 = _mm256_broadcast_ss(&*x0.add(k));
+                c00 = _mm256_fmadd_ps(v0, w0, c00);
+                c01 = _mm256_fmadd_ps(v0, w1, c01);
+
+                let v1 = _mm256_broadcast_ss(&*x1.add(k));
+                c10 = _mm256_fmadd_ps(v1, w0, c10);
+                c11 = _mm256_fmadd_ps(v1, w1, c11);
+
+                let v2 = _mm256_broadcast_ss(&*x2.add(k));
+                c20 = _mm256_fmadd_ps(v2, w0, c20);
+                c21 = _mm256_fmadd_ps(v2, w1, c21);
+
+                let v3 = _mm256_broadcast_ss(&*x3.add(k));
+                c30 = _mm256_fmadd_ps(v3, w0, c30);
+                c31 = _mm256_fmadd_ps(v3, w1, c31);
+            }
+
+            _mm256_storeu_ps(y_base.add(r * out_dim + o), c00);
+            _mm256_storeu_ps(y_base.add(r * out_dim + o + 8), c01);
+            _mm256_storeu_ps(y_base.add((r + 1) * out_dim + o), c10);
+            _mm256_storeu_ps(y_base.add((r + 1) * out_dim + o + 8), c11);
+            _mm256_storeu_ps(y_base.add((r + 2) * out_dim + o), c20);
+            _mm256_storeu_ps(y_base.add((r + 2) * out_dim + o + 8), c21);
+            _mm256_storeu_ps(y_base.add((r + 3) * out_dim + o), c30);
+            _mm256_storeu_ps(y_base.add((r + 3) * out_dim + o + 8), c31);
+            r += 4;
         }
 
         while r + 2 <= rows {

@@ -378,6 +378,36 @@ fn dot_slice(a: &[f32], b: &[f32], avx2: bool) -> f32 {
 
 #[inline]
 #[allow(unsafe_code)]
+fn softmax_inplace(scores: &mut [f32], avx2: bool) {
+    #[cfg(target_arch = "x86_64")]
+    if avx2 {
+        unsafe { crate::nn_simd::softmax_inplace_avx2(scores) };
+        return;
+    }
+    let _ = avx2;
+    if scores.is_empty() {
+        return;
+    }
+    let mut max_s = f32::NEG_INFINITY;
+    for &v in scores.iter() {
+        if v > max_s {
+            max_s = v;
+        }
+    }
+    let mut sum_exp = 0.0f32;
+    for v in scores.iter_mut() {
+        let e = (*v - max_s).exp();
+        *v = e;
+        sum_exp += e;
+    }
+    let inv = 1.0f32 / sum_exp;
+    for v in scores.iter_mut() {
+        *v *= inv;
+    }
+}
+
+#[inline]
+#[allow(unsafe_code)]
 fn axpy_slice(dst: &mut [f32], src: &[f32], alpha: f32, avx2: bool) {
     debug_assert_eq!(dst.len(), src.len());
     #[cfg(target_arch = "x86_64")]
@@ -1832,80 +1862,101 @@ impl HarmoniesNet {
             self.opp_ln2.forward_inplace(row, avx2);
         }
 
-        // 4. Hex-to-Card Cross-Attention (Q: 14 cards, K/V: active hexes)
-        for slot in 0..OBS_CARD_SLOTS {
-            self.cross_attn.q_ln.forward_one(
-                &s.ent[slot * dc..(slot + 1) * dc],
-                &mut s.cross_q_in[slot * dc..(slot + 1) * dc],
-                avx2,
-            );
-        }
-        for h in 0..hex_count {
-            self.cross_attn.kv_ln.forward_one(
-                &s.hex[h * dh..(h + 1) * dh],
-                &mut s.cross_kv_in[h * dh..(h + 1) * dh],
-                avx2,
-            );
-        }
-        self.cross_attn
-            .q_proj
-            .forward_rows(&s.cross_q_in, &mut s.cross_q, OBS_CARD_SLOTS, avx2);
-        self.cross_attn
-            .kv_proj
-            .forward_rows(&s.cross_kv_in, &mut s.cross_kv, hex_count, avx2);
-
-        for q_idx in 0..OBS_CARD_SLOTS {
-            for head in 0..n_heads {
-                let h_off = head * d_head;
-                let q_vec = &s.cross_q[q_idx * dc + h_off..q_idx * dc + h_off + d_head];
-                let mut scores = [0.0f32; MAX_HEXES];
-                let mut max_s = f32::NEG_INFINITY;
-                for k_idx in 0..hex_count {
-                    let k_base = k_idx * 2 * dc + h_off;
-                    let k_vec = &s.cross_kv[k_base..k_base + d_head];
-                    let sc = dot_slice(q_vec, k_vec, avx2) * inv_sqrt_d_head;
-                    scores[k_idx] = sc;
-                    if sc > max_s {
-                        max_s = sc;
-                    }
-                }
-                let mut sum_exp = 0.0f32;
-                for k_idx in 0..hex_count {
-                    let e = (scores[k_idx] - max_s).exp();
-                    scores[k_idx] = e;
-                    sum_exp += e;
-                }
-                let inv_sum = 1.0f32 / sum_exp;
-                let out_head =
-                    &mut s.cross_attn[q_idx * dc + h_off..q_idx * dc + h_off + d_head];
-                out_head.fill(0.0);
-                for k_idx in 0..hex_count {
-                    let w = scores[k_idx] * inv_sum;
-                    let v_base = k_idx * 2 * dc + dc + h_off;
-                    let v_vec = &s.cross_kv[v_base..v_base + d_head];
-                    axpy_slice(out_head, v_vec, w, avx2);
+        // 4. Hex-to-Card Cross-Attention (Q: active cards in Decision/Afterstate, all 14 in Full)
+        let compact_inactive = !matches!(mode, EvalMode::Full);
+        let mut active_cards = [0usize; OBS_CARD_SLOTS];
+        let mut n_active_cards = 0usize;
+        if compact_inactive {
+            for slot in 0..OBS_CARD_SLOTS {
+                if obs.card_ids[slot] != 0 {
+                    active_cards[n_active_cards] = slot;
+                    n_active_cards += 1;
                 }
             }
+        } else {
+            for slot in 0..OBS_CARD_SLOTS {
+                active_cards[slot] = slot;
+            }
+            n_active_cards = OBS_CARD_SLOTS;
         }
-        self.cross_attn
-            .out_proj
-            .forward_rows(&s.cross_attn, &mut s.cross_proj, OBS_CARD_SLOTS, avx2);
-        add_inplace(&mut s.ent[..OBS_CARD_SLOTS * dc], &s.cross_proj, avx2);
-        for slot in 0..OBS_CARD_SLOTS {
-            self.cross_attn.ffn_ln.forward_one(
-                &s.ent[slot * dc..(slot + 1) * dc],
-                &mut s.cross_q_in[slot * dc..(slot + 1) * dc],
-                avx2,
-            );
+
+        if n_active_cards > 0 {
+            for idx in 0..n_active_cards {
+                let slot = active_cards[idx];
+                self.cross_attn.q_ln.forward_one(
+                    &s.ent[slot * dc..(slot + 1) * dc],
+                    &mut s.cross_q_in[idx * dc..(idx + 1) * dc],
+                    avx2,
+                );
+            }
+            for h in 0..hex_count {
+                self.cross_attn.kv_ln.forward_one(
+                    &s.hex[h * dh..(h + 1) * dh],
+                    &mut s.cross_kv_in[h * dh..(h + 1) * dh],
+                    avx2,
+                );
+            }
+            self.cross_attn
+                .q_proj
+                .forward_rows(&s.cross_q_in, &mut s.cross_q, n_active_cards, avx2);
+            self.cross_attn
+                .kv_proj
+                .forward_rows(&s.cross_kv_in, &mut s.cross_kv, hex_count, avx2);
+
+            for q_idx in 0..n_active_cards {
+                for head in 0..n_heads {
+                    let h_off = head * d_head;
+                    let q_vec = &s.cross_q[q_idx * dc + h_off..q_idx * dc + h_off + d_head];
+                    let mut scores = [0.0f32; MAX_HEXES];
+                    for k_idx in 0..hex_count {
+                        let k_base = k_idx * 2 * dc + h_off;
+                        let k_vec = &s.cross_kv[k_base..k_base + d_head];
+                        scores[k_idx] = dot_slice(q_vec, k_vec, avx2) * inv_sqrt_d_head;
+                    }
+                    softmax_inplace(&mut scores[..hex_count], avx2);
+                    let out_head =
+                        &mut s.cross_attn[q_idx * dc + h_off..q_idx * dc + h_off + d_head];
+                    out_head.fill(0.0);
+                    for k_idx in 0..hex_count {
+                        let w = scores[k_idx];
+                        let v_base = k_idx * 2 * dc + dc + h_off;
+                        let v_vec = &s.cross_kv[v_base..v_base + d_head];
+                        axpy_slice(out_head, v_vec, w, avx2);
+                    }
+                }
+            }
+            self.cross_attn
+                .out_proj
+                .forward_rows(&s.cross_attn, &mut s.cross_proj, n_active_cards, avx2);
+            for idx in 0..n_active_cards {
+                let slot = active_cards[idx];
+                add_inplace(
+                    &mut s.ent[slot * dc..(slot + 1) * dc],
+                    &s.cross_proj[idx * dc..(idx + 1) * dc],
+                    avx2,
+                );
+                self.cross_attn.ffn_ln.forward_one(
+                    &s.ent[slot * dc..(slot + 1) * dc],
+                    &mut s.cross_q_in[idx * dc..(idx + 1) * dc],
+                    avx2,
+                );
+            }
+            self.cross_attn
+                .ffn1
+                .forward_rows(&s.cross_q_in, &mut s.cross_ffn, n_active_cards, avx2);
+            silu_inplace(&mut s.cross_ffn[..n_active_cards * 2 * dc], avx2);
+            self.cross_attn
+                .ffn2
+                .forward_rows(&s.cross_ffn, &mut s.cross_proj, n_active_cards, avx2);
+            for idx in 0..n_active_cards {
+                let slot = active_cards[idx];
+                add_inplace(
+                    &mut s.ent[slot * dc..(slot + 1) * dc],
+                    &s.cross_proj[idx * dc..(idx + 1) * dc],
+                    avx2,
+                );
+            }
         }
-        self.cross_attn
-            .ffn1
-            .forward_rows(&s.cross_q_in, &mut s.cross_ffn, OBS_CARD_SLOTS, avx2);
-        silu_inplace(&mut s.cross_ffn, avx2);
-        self.cross_attn
-            .ffn2
-            .forward_rows(&s.cross_ffn, &mut s.cross_proj, OBS_CARD_SLOTS, avx2);
-        add_inplace(&mut s.ent[..OBS_CARD_SLOTS * dc], &s.cross_proj, avx2);
 
         // 5. Entity Self-Attention over 22 tokens (masking absent cards & opponents)
         let mut present = [true; ENTITY_TOKENS];
@@ -1916,57 +1967,63 @@ impl HarmoniesNet {
             present[OBS_CARD_SLOTS + OBS_HOLE_COUNT + k] = (k + 1) < (obs.active_seats as usize);
         }
 
-        for layer in &self.self_attn {
+        let mut active_ent = [0usize; ENTITY_TOKENS];
+        let mut n_active_ent = 0usize;
+        if compact_inactive {
             for t in 0..ENTITY_TOKENS {
+                if present[t] {
+                    active_ent[n_active_ent] = t;
+                    n_active_ent += 1;
+                }
+            }
+        } else {
+            for t in 0..ENTITY_TOKENS {
+                active_ent[t] = t;
+            }
+            n_active_ent = ENTITY_TOKENS;
+        }
+        let mut present_pos = [0usize; ENTITY_TOKENS];
+        let mut n_present = 0usize;
+        for pos in 0..n_active_ent {
+            if present[active_ent[pos]] {
+                present_pos[n_present] = pos;
+                n_present += 1;
+            }
+        }
+
+        for layer in &self.self_attn {
+            for pos in 0..n_active_ent {
+                let t = active_ent[pos];
                 layer.ln1.forward_one(
                     &s.ent[t * dc..(t + 1) * dc],
-                    &mut s.ent_norm[t * dc..(t + 1) * dc],
+                    &mut s.ent_norm[pos * dc..(pos + 1) * dc],
                     avx2,
                 );
             }
             layer
                 .qkv_proj
-                .forward_rows(&s.ent_norm, &mut s.ent_qkv, ENTITY_TOKENS, avx2);
+                .forward_rows(&s.ent_norm, &mut s.ent_qkv, n_active_ent, avx2);
 
-            for q_idx in 0..ENTITY_TOKENS {
+            for q_pos in 0..n_active_ent {
                 for head in 0..n_heads {
                     let h_off = head * d_head;
-                    let q_base = q_idx * 3 * dc + h_off;
+                    let q_base = q_pos * 3 * dc + h_off;
                     let q_vec = &s.ent_qkv[q_base..q_base + d_head];
-                    let mut scores = [MASKED_LOGIT; ENTITY_TOKENS];
-                    let mut max_s = f32::NEG_INFINITY;
-                    for k_idx in 0..ENTITY_TOKENS {
-                        if !present[k_idx] {
-                            continue;
-                        }
-                        let k_base = k_idx * 3 * dc + dc + h_off;
+                    let mut scores = [0.0f32; ENTITY_TOKENS];
+                    for ki in 0..n_present {
+                        let k_pos = present_pos[ki];
+                        let k_base = k_pos * 3 * dc + dc + h_off;
                         let k_vec = &s.ent_qkv[k_base..k_base + d_head];
-                        let sc = dot_slice(q_vec, k_vec, avx2) * inv_sqrt_d_head;
-                        scores[k_idx] = sc;
-                        if sc > max_s {
-                            max_s = sc;
-                        }
+                        scores[ki] = dot_slice(q_vec, k_vec, avx2) * inv_sqrt_d_head;
                     }
-                    let mut sum_exp = 0.0f32;
-                    for k_idx in 0..ENTITY_TOKENS {
-                        if present[k_idx] {
-                            let e = (scores[k_idx] - max_s).exp();
-                            scores[k_idx] = e;
-                            sum_exp += e;
-                        } else {
-                            scores[k_idx] = 0.0;
-                        }
-                    }
-                    let inv_sum = 1.0f32 / sum_exp;
+                    softmax_inplace(&mut scores[..n_present], avx2);
                     let out_head =
-                        &mut s.ent_attn[q_idx * dc + h_off..q_idx * dc + h_off + d_head];
+                        &mut s.ent_attn[q_pos * dc + h_off..q_pos * dc + h_off + d_head];
                     out_head.fill(0.0);
-                    for k_idx in 0..ENTITY_TOKENS {
-                        if !present[k_idx] {
-                            continue;
-                        }
-                        let w = scores[k_idx] * inv_sum;
-                        let v_base = k_idx * 3 * dc + 2 * dc + h_off;
+                    for ki in 0..n_present {
+                        let w = scores[ki];
+                        let k_pos = present_pos[ki];
+                        let v_base = k_pos * 3 * dc + 2 * dc + h_off;
                         let v_vec = &s.ent_qkv[v_base..v_base + d_head];
                         axpy_slice(out_head, v_vec, w, avx2);
                     }
@@ -1975,23 +2032,35 @@ impl HarmoniesNet {
 
             layer
                 .out_proj
-                .forward_rows(&s.ent_attn, &mut s.ent_proj, ENTITY_TOKENS, avx2);
-            add_inplace(&mut s.ent, &s.ent_proj, avx2);
-            for t in 0..ENTITY_TOKENS {
+                .forward_rows(&s.ent_attn, &mut s.ent_proj, n_active_ent, avx2);
+            for pos in 0..n_active_ent {
+                let t = active_ent[pos];
+                add_inplace(
+                    &mut s.ent[t * dc..(t + 1) * dc],
+                    &s.ent_proj[pos * dc..(pos + 1) * dc],
+                    avx2,
+                );
                 layer.ln2.forward_one(
                     &s.ent[t * dc..(t + 1) * dc],
-                    &mut s.ent_norm[t * dc..(t + 1) * dc],
+                    &mut s.ent_norm[pos * dc..(pos + 1) * dc],
                     avx2,
                 );
             }
             layer
                 .ffn1
-                .forward_rows(&s.ent_norm, &mut s.ent_ffn, ENTITY_TOKENS, avx2);
-            silu_inplace(&mut s.ent_ffn, avx2);
+                .forward_rows(&s.ent_norm, &mut s.ent_ffn, n_active_ent, avx2);
+            silu_inplace(&mut s.ent_ffn[..n_active_ent * 2 * dc], avx2);
             layer
                 .ffn2
-                .forward_rows(&s.ent_ffn, &mut s.ent_proj, ENTITY_TOKENS, avx2);
-            add_inplace(&mut s.ent, &s.ent_proj, avx2);
+                .forward_rows(&s.ent_ffn, &mut s.ent_proj, n_active_ent, avx2);
+            for pos in 0..n_active_ent {
+                let t = active_ent[pos];
+                add_inplace(
+                    &mut s.ent[t * dc..(t + 1) * dc],
+                    &s.ent_proj[pos * dc..(pos + 1) * dc],
+                    avx2,
+                );
+            }
         }
 
         // 6. Global Trunk
@@ -2086,34 +2155,47 @@ impl HarmoniesNet {
                     .forward_scalar_concat(tok, g_emb, avx2);
             }
             // PlaceToken (15..171, 6 x 26)
-            self.pol_place_hex
-                .forward_rows(&s.hex, &mut s.place_hex, OBS_HEX_COUNT, avx2);
-            self.pol_place_glob
-                .forward_one(g_emb, &mut s.place_glob, avx2);
-            for h in 0..OBS_HEX_COUNT {
-                let row = &mut s.place_hex[h * dh..(h + 1) * dh];
-                add_bias_silu_inplace(row, &s.place_glob, avx2);
-            }
-            self.pol_place_out
-                .forward_rows(&s.place_hex, &mut s.place_out, OBS_HEX_COUNT, avx2);
-            for h in 0..OBS_HEX_COUNT {
-                for col in 0..6usize {
-                    out.policy_logits[15 + col * MAX_HEXES + h] = s.place_out[h * 6 + col];
+            let need_place = !compact_inactive
+                || obs.action_mask[15..171].iter().any(|&m| m != 0);
+            if need_place {
+                let place_rows = if compact_inactive { hex_count } else { OBS_HEX_COUNT };
+                self.pol_place_hex
+                    .forward_rows(&s.hex, &mut s.place_hex, place_rows, avx2);
+                self.pol_place_glob
+                    .forward_one(g_emb, &mut s.place_glob, avx2);
+                for h in 0..place_rows {
+                    let row = &mut s.place_hex[h * dh..(h + 1) * dh];
+                    add_bias_silu_inplace(row, &s.place_glob, avx2);
+                }
+                self.pol_place_out
+                    .forward_rows(&s.place_hex, &mut s.place_out, place_rows, avx2);
+                for h in 0..place_rows {
+                    for col in 0..6usize {
+                        out.policy_logits[15 + col * MAX_HEXES + h] = s.place_out[h * 6 + col];
+                    }
                 }
             }
             // SettleCube (171..275, 4 x 26)
-            self.pol_settle_q
-                .forward_rows(&s.ent[..4 * dc], &mut s.settle_q, 4, avx2);
-            self.pol_settle_k
-                .forward_rows(&s.hex, &mut s.settle_k, OBS_HEX_COUNT, avx2);
-            let inv_sqrt_dv = 1.0f32 / (dv as f32).sqrt();
-            for slot in 0..4usize {
-                let q = &s.settle_q[slot * dv..(slot + 1) * dv];
-                for h in 0..OBS_HEX_COUNT {
-                    let k = &s.settle_k[h * dv..(h + 1) * dv];
-                    let dot = dot_slice(q, k, avx2);
-                    out.policy_logits[171 + slot * MAX_HEXES + h] =
-                        dot * inv_sqrt_dv + self.pol_settle_bias;
+            let need_settle = !compact_inactive
+                || obs.action_mask[171..275].iter().any(|&m| m != 0);
+            if need_settle {
+                let settle_rows = if compact_inactive { hex_count } else { OBS_HEX_COUNT };
+                self.pol_settle_q
+                    .forward_rows(&s.ent[..4 * dc], &mut s.settle_q, 4, avx2);
+                self.pol_settle_k
+                    .forward_rows(&s.hex, &mut s.settle_k, settle_rows, avx2);
+                let inv_sqrt_dv = 1.0f32 / (dv as f32).sqrt();
+                for slot in 0..4usize {
+                    if compact_inactive && obs.card_ids[slot] == 0 {
+                        continue;
+                    }
+                    let q = &s.settle_q[slot * dv..(slot + 1) * dv];
+                    for h in 0..settle_rows {
+                        let k = &s.settle_k[h * dv..(h + 1) * dv];
+                        let dot = dot_slice(q, k, avx2);
+                        out.policy_logits[171 + slot * MAX_HEXES + h] =
+                            dot * inv_sqrt_dv + self.pol_settle_bias;
+                    }
                 }
             }
             // StoreSanctuaryCube (275..279): card_tok[0..4]
@@ -2300,25 +2382,121 @@ mod tests {
             "AVX2 vs scalar max_diff too large: {max_diff}"
         );
 
+        let np = obs.active_seats as usize;
+        let assert_close = |a: f32, b: f32, label: &str| {
+            let d = (a - b).abs();
+            assert!(d < 1e-5, "{label} diff too large: {d} (left={a}, right={b})");
+        };
+
         let mut out_dec = NnOutput::zeroed();
-        net.forward_into_mode(&obs, false, EvalMode::Decision { need_pmf: true }, &mut s_fast, &mut out_dec);
-        assert_eq!(out_dec.policy_logits, out_fast.policy_logits);
-        assert_eq!(out_dec.v_dec_win, out_fast.v_dec_win);
-        assert_eq!(out_dec.pmf_dec, out_fast.pmf_dec);
+        net.forward_into_mode(
+            &obs,
+            false,
+            EvalMode::Decision { need_pmf: true },
+            &mut s_fast,
+            &mut out_dec,
+        );
+        for a in 0..NUM_ACTIONS {
+            if obs.action_mask[a] != 0 {
+                assert_close(out_dec.policy_logits[a], out_fast.policy_logits[a], "dec policy");
+            }
+        }
+        for p in 0..np {
+            assert_close(out_dec.v_dec_win[p], out_fast.v_dec_win[p], "dec v_win");
+            for b in 0..SCORE_PMF_BINS {
+                assert_close(out_dec.pmf_dec[p][b], out_fast.pmf_dec[p][b], "dec pmf");
+            }
+        }
 
         let mut out_dec_nopmf = NnOutput::zeroed();
-        net.forward_into_mode(&obs, false, EvalMode::Decision { need_pmf: false }, &mut s_fast, &mut out_dec_nopmf);
-        assert_eq!(out_dec_nopmf.policy_logits, out_fast.policy_logits);
-        assert_eq!(out_dec_nopmf.v_dec_win, out_fast.v_dec_win);
+        net.forward_into_mode(
+            &obs,
+            false,
+            EvalMode::Decision { need_pmf: false },
+            &mut s_fast,
+            &mut out_dec_nopmf,
+        );
+        for a in 0..NUM_ACTIONS {
+            if obs.action_mask[a] != 0 {
+                assert_close(
+                    out_dec_nopmf.policy_logits[a],
+                    out_fast.policy_logits[a],
+                    "dec_nopmf policy",
+                );
+            }
+        }
+        for p in 0..np {
+            assert_close(out_dec_nopmf.v_dec_win[p], out_fast.v_dec_win[p], "dec_nopmf v_win");
+        }
 
         let mut out_aft = NnOutput::zeroed();
-        net.forward_into_mode(&obs, false, EvalMode::Afterstate { need_pmf: true }, &mut s_fast, &mut out_aft);
-        assert_eq!(out_aft.v_after_win, out_fast.v_after_win);
-        assert_eq!(out_aft.pmf_after, out_fast.pmf_after);
+        net.forward_into_mode(
+            &obs,
+            false,
+            EvalMode::Afterstate { need_pmf: true },
+            &mut s_fast,
+            &mut out_aft,
+        );
+        for p in 0..np {
+            assert_close(out_aft.v_after_win[p], out_fast.v_after_win[p], "aft v_win");
+            for b in 0..SCORE_PMF_BINS {
+                assert_close(out_aft.pmf_after[p][b], out_fast.pmf_after[p][b], "aft pmf");
+            }
+        }
 
         let mut out_aft_nopmf = NnOutput::zeroed();
-        net.forward_into_mode(&obs, false, EvalMode::Afterstate { need_pmf: false }, &mut s_fast, &mut out_aft_nopmf);
-        assert_eq!(out_aft_nopmf.v_after_win, out_fast.v_after_win);
+        net.forward_into_mode(
+            &obs,
+            false,
+            EvalMode::Afterstate { need_pmf: false },
+            &mut s_fast,
+            &mut out_aft_nopmf,
+        );
+        for p in 0..np {
+            assert_close(out_aft_nopmf.v_after_win[p], out_fast.v_after_win[p], "aft_nopmf v_win");
+        }
+
+        // Step through several game turns (PickGroup, PlaceTokens, DraftRiver, SettleCube)
+        // to verify compacted active-entity attention and conditional policy heads match Full.
+        let mut st_play = st.clone();
+        for _step in 0..24 {
+            if st_play.phase == crate::state::Phase::GameOver {
+                break;
+            }
+            if st_play.phase == crate::state::Phase::AwaitingRefill {
+                st_play.apply_refill(&mut rng);
+                continue;
+            }
+            let mask = st_play.legal_actions();
+            let legal: Vec<u16> = mask.iter().collect();
+            if legal.is_empty() {
+                break;
+            }
+            let obs_step = encode_obs_v1(&st_play, true, false);
+            let full_step = net.forward(&obs_step, false, &mut s_fast);
+            let mut dec_step = NnOutput::zeroed();
+            net.forward_into_mode(
+                &obs_step,
+                false,
+                EvalMode::Decision { need_pmf: false },
+                &mut s_fast,
+                &mut dec_step,
+            );
+            for a in 0..NUM_ACTIONS {
+                if obs_step.action_mask[a] != 0 {
+                    assert_close(
+                        dec_step.policy_logits[a],
+                        full_step.policy_logits[a],
+                        "step dec policy",
+                    );
+                }
+            }
+            for p in 0..(obs_step.active_seats as usize) {
+                assert_close(dec_step.v_dec_win[p], full_step.v_dec_win[p], "step dec v_win");
+            }
+            let act = legal[(rng.next_u64() as usize) % legal.len()];
+            st_play.apply_action(act);
+        }
     }
 
     #[test]
