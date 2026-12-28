@@ -11,9 +11,9 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 OBS_HEX_COUNT = 26
-OBS_HEX_DIM = 40
+OBS_HEX_DIM = 56
 OBS_CARD_SLOTS = 14
-OBS_CARD_DIM = 16
+OBS_CARD_DIM = 24
 OBS_CARD_VOCAB = 73
 OBS_STATIC_CARD_PROPS_DIM = 22
 OBS_OPP_COUNT = 3
@@ -53,6 +53,11 @@ class Hrm1Config:
     def d_head(self) -> int:
         assert self.d_card % self.attn_heads == 0
         return self.d_card // self.attn_heads
+
+    @property
+    def d_head_hex(self) -> int:
+        assert self.d_hex % self.attn_heads == 0
+        return self.d_hex // self.attn_heads
 
 
 PRESETS: dict[str, Hrm1Config] = {
@@ -240,6 +245,61 @@ class SelfAttnLayer(nn.Module):
         return x
 
 
+class ReverseCrossAttnBlock(nn.Module):
+    """Single-layer pre-norm entity-to-hex cross-attention + SiLU FFN (HRM1 v2)."""
+
+    def __init__(self, d_hex: int, d_card: int, attn_heads: int) -> None:
+        super().__init__()
+        self.d_hex = d_hex
+        self.attn_heads = attn_heads
+        self.d_head = d_hex // attn_heads
+        self.q_ln = nn.LayerNorm(d_hex, eps=LN_EPS)
+        self.kv_ln = nn.LayerNorm(d_card, eps=LN_EPS)
+        self.q_proj = nn.Linear(d_hex, d_hex)
+        self.kv_proj = nn.Linear(d_card, 2 * d_hex)
+        self.out_proj = nn.Linear(d_hex, d_hex)
+        self.ffn_ln = nn.LayerNorm(d_hex, eps=LN_EPS)
+        self.ffn1 = nn.Linear(d_hex, 2 * d_hex)
+        self.ffn2 = nn.Linear(2 * d_hex, d_hex)
+
+    def forward(
+        self,
+        hex_emb: torch.Tensor,
+        ent: torch.Tensor,
+        key_present: torch.Tensor,
+        active_mask: torch.Tensor,
+    ) -> torch.Tensor:
+        """
+        hex_emb: [B, 26, d_hex] (zero on inactive hexes)
+        ent: [B, 22, d_card] (post self-attention entity tokens)
+        key_present: [B, 22] bool (True for present entity tokens)
+        active_mask: [B, 26, 1] compute dtype (1.0 active, 0.0 inactive)
+        """
+        b, n_q, dh = hex_emb.shape
+        n_k = ent.shape[1]
+        nh = self.attn_heads
+        d_head = self.d_head
+
+        q = self.q_proj(self.q_ln(hex_emb)).view(b, n_q, nh, d_head).transpose(1, 2)
+        kv = self.kv_proj(self.kv_ln(ent))
+        k, v = kv.split(dh, dim=-1)
+        k = k.view(b, n_k, nh, d_head).transpose(1, 2)
+        v = v.view(b, n_k, nh, d_head).transpose(1, 2)
+
+        ctx = (
+            F.scaled_dot_product_attention(
+                q, k, v, attn_mask=key_present[:, None, None, :]
+            )
+            .transpose(1, 2)
+            .reshape(b, n_q, dh)
+        )
+        hex_emb = (hex_emb + self.out_proj(ctx)) * active_mask
+
+        h = F.silu(self.ffn1(self.ffn_ln(hex_emb)))
+        hex_emb = (hex_emb + self.ffn2(h)) * active_mask
+        return hex_emb
+
+
 class TrunkResBlock(nn.Module):
     def __init__(self, d_trunk: int) -> None:
         super().__init__()
@@ -381,6 +441,9 @@ class HarmoniesNet(nn.Module):
             [SelfAttnLayer(dc, cfg.attn_heads) for _ in range(cfg.attn_layers)]
         )
 
+        # 5b. Bidirectional Entity-to-Hex Reverse Cross-Attention (HRM1 v2)
+        self.rev_cross_attn = ReverseCrossAttnBlock(dh, dc, cfg.attn_heads)
+
         # 6. Global Trunk
         self.trunk_in = nn.Linear(cfg.trunk_in_dim, dt)
         self.trunk_in_ln = nn.LayerNorm(dt, eps=LN_EPS)
@@ -476,10 +539,6 @@ class HarmoniesNet(nn.Module):
             hex_x = blk(hex_x, active_mask, inactive_mask, active_inv_count, nb_flat_pad)
         hex_x = self.hex_final_ln(hex_x).to(compute_dtype) * active_mask
 
-        hex_mean = hex_x.sum(dim=1) * active_inv_count
-        hex_max = hex_x.masked_fill(inactive_mask, float("-inf")).max(dim=1).values
-        hex_pool = torch.cat([hex_mean, hex_max], dim=-1)  # [B, 2*dh]
-
         # 3. Entity tokenizers
         card_table = (
             fused_card_embed_override
@@ -517,6 +576,12 @@ class HarmoniesNet(nn.Module):
 
         for layer in self.self_attn:
             ent = layer(ent, key_present)
+
+        # 5b. Bidirectional Entity-to-Hex Reverse Cross-Attention + updated hex_pool
+        hex_x = self.rev_cross_attn(hex_x, ent, key_present, active_mask)
+        hex_mean = hex_x.sum(dim=1) * active_inv_count
+        hex_max = hex_x.masked_fill(inactive_mask, float("-inf")).max(dim=1).values
+        hex_pool = torch.cat([hex_mean, hex_max], dim=-1)  # [B, 2*dh]
 
         c_out = ent[:, :OBS_CARD_SLOTS, :]
         h_out = ent[:, OBS_CARD_SLOTS : OBS_CARD_SLOTS + OBS_HOLE_COUNT, :]

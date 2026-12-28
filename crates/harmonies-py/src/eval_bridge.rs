@@ -4,14 +4,14 @@ use std::path::Path;
 
 use crate::vec_env::{write_cat_row, ModeMix};
 use harmonies_core::{
-    coord_to_idx, encode_obs_v1_into, finalize_arena_result, get_card, run_crn_seed, Action,
-    ActiveCard, BoardSide, Bot, Color, GameConfig, GameState, GreedyTurnBot, HarmoniesNet,
-    Hrm1Config, NnOutput, NnPolicyBot, ObsV1, Phase, RandomBot, Rng, SearchBot, SearchConfig,
-    SearchSession, DRAFT_RIVER_BASE, DRAFT_SANCTUARY_BASE, END_TURN_ACTION, NO_COLOR, NUM_ACTIONS,
-    OBS_CARD_DIM, OBS_CARD_SLOTS, OBS_GLOBAL_DIM, OBS_HEX_COUNT, OBS_HEX_DIM, OBS_HOLE_COUNT,
-    OBS_HOLE_DIM, OBS_OPP_ACTIVE_CARDS, OBS_OPP_COUNT, OBS_OPP_DIM, PICK_GROUP_BASE,
-    PLACE_TOKEN_BASE, SCORE_PMF_BINS, SCORE_PMF_MIN, SCORE_PMF_STEP, SETTLE_CUBE_BASE,
-    STORE_SANCTUARY_CUBE_BASE,
+    coord_to_idx, encode_obs_into, encode_obs_into_version, finalize_arena_result, get_card,
+    run_crn_seed, Action, ActiveCard, BoardSide, Bot, Color, GameConfig, GameState, GreedyTurnBot,
+    HarmoniesNet, Hrm1Config, NnOutput, NnPolicyBot, ObsV1, Phase, RandomBot, Rng, SearchBot,
+    SearchConfig, SearchSession, DRAFT_RIVER_BASE, DRAFT_SANCTUARY_BASE, END_TURN_ACTION, NO_COLOR,
+    NUM_ACTIONS, OBS_CARD_DIM, OBS_CARD_SLOTS, OBS_GLOBAL_DIM, OBS_HEX_COUNT, OBS_HEX_DIM,
+    OBS_HOLE_COUNT, OBS_HOLE_DIM, OBS_OPP_ACTIVE_CARDS, OBS_OPP_COUNT, OBS_OPP_DIM, OBS_VERSION_V2,
+    PICK_GROUP_BASE, PLACE_TOKEN_BASE, SCORE_PMF_BINS, SCORE_PMF_MIN, SCORE_PMF_STEP,
+    SETTLE_CUBE_BASE, STORE_SANCTUARY_CUBE_BASE,
 };
 use numpy::{PyArray1, PyArrayMethods};
 use pyo3::exceptions::PyValueError;
@@ -1184,11 +1184,12 @@ pub fn rust_eval_human_replays<'py>(
         let mut va_mae = 0.0f64;
         let mut va_pmf_cnt = 0usize;
 
+        let obs_ver = net.obs_version();
         for rep in &replays {
             n_unmapped += rep.unmapped;
             let np = rep.num_players;
             for &(st, act, _turn_idx) in &rep.decisions {
-                encode_obs_v1_into(&st, false, false, &mut obs);
+                encode_obs_into_version(&st, false, false, obs_ver, &mut obs);
                 net.forward_into(&obs, false, &mut scratch, &mut out);
                 let a_idx = act as usize;
                 let mut max_l = f32::NEG_INFINITY;
@@ -1269,7 +1270,7 @@ pub fn rust_eval_human_replays<'py>(
             }
 
             for &st in &rep.afterstates {
-                encode_obs_v1_into(&st, false, true, &mut obs);
+                encode_obs_into_version(&st, false, true, obs_ver, &mut obs);
                 net.forward_into(&obs, true, &mut scratch, &mut out);
                 n_aft += 1;
                 let ap = st.active_player as usize;
@@ -1433,7 +1434,7 @@ pub fn extract_replay_dataset<'py>(
         for rep in &replays {
             let np = rep.num_players;
             for &(st, act, turn_idx) in &rep.decisions {
-                encode_obs_v1_into(&st, false, false, &mut obs);
+                encode_obs_into(&st, false, false, &mut obs);
                 for h in 0..OBS_HEX_COUNT {
                     hero_hex.extend_from_slice(&obs.hero_hex[h]);
                 }
@@ -1474,7 +1475,7 @@ pub fn extract_replay_dataset<'py>(
             }
 
             for &st in &rep.afterstates {
-                encode_obs_v1_into(&st, false, true, &mut obs);
+                encode_obs_into(&st, false, true, &mut obs);
                 for h in 0..OBS_HEX_COUNT {
                     after_hero_hex.extend_from_slice(&obs.hero_hex[h]);
                 }
@@ -1761,7 +1762,7 @@ fn run_single_reanalyze_game(
     while st.phase != Phase::GameOver {
         if st.phase == Phase::AwaitingRefill {
             let mut a_obs = ObsV1::zeroed();
-            encode_obs_v1_into(&st, true, true, &mut a_obs);
+            encode_obs_into(&st, true, true, &mut a_obs);
             afterstates.push(ReanalyzeAftRec {
                 obs: a_obs,
                 afterstate_seat: st.active_player,
@@ -1789,19 +1790,24 @@ fn run_single_reanalyze_game(
         let step_seed = game_seed ^ step_counter.wrapping_mul(0xBF58_476D_1CE4_E5B9);
         step_counter += 1;
         let mut d_obs = ObsV1::zeroed();
-        encode_obs_v1_into(&st, true, false, &mut d_obs);
+        encode_obs_into(&st, true, false, &mut d_obs);
+        let pre_obs = if net.obs_version() == OBS_VERSION_V2 {
+            Some(&d_obs)
+        } else {
+            None
+        };
 
         let adv = if let Some(ref mut sess) = session {
             if let Some(prev_act) = last_action {
-                sess.advance(prev_act, st, Some(&d_obs), net, step_seed);
+                sess.advance(prev_act, st, pre_obs, net, step_seed);
             } else {
-                sess.reset_to(st, Some(&d_obs), net, step_seed);
+                sess.reset_to(st, pre_obs, net, step_seed);
             }
             sess.finish(net)
         } else {
             let mut sess = SearchSession::new_with_scratch_and_obs(
                 st,
-                Some(&d_obs),
+                pre_obs,
                 net,
                 scfg,
                 step_seed,

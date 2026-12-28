@@ -252,3 +252,73 @@ def test_hrm1_fp16_legal_mask_no_overflow_and_strict_legacy_checkpoint_load() ->
     assert torch.all(logits[illegal] == -1e9)
     assert torch.all(torch.isfinite(out_f16["v_dec_win"]))
     assert torch.all(torch.isfinite(out_f16["v_after_win"]))
+
+
+def test_hrm1_v1_checkpoint_backwards_compat() -> None:
+    """Verify Rust PyO3 bridge loads and evaluates HRM1 v1 checkpoints alongside v2."""
+    import struct
+    import zlib
+
+    # Build a valid synthetic HRM1 v1 base checkpoint (hex=40, card=16, no rev_cross_attn).
+    dh, blocks, dc, layers, heads, dt, dv = 96, 6, 64, 2, 4, 256, 64
+    lin = lambda i, o: i * o + o
+    ln = lambda d: 2 * d
+    trunk_in = 2 * dh + 4 * dc + 64
+    n_params = (
+        lin(12, 32) + lin(32, 2 * dh) + lin(32, 2 * dt)
+        + lin(40, dh) + blocks * (ln(dh) + 7 * dh + lin(2 * dh, dh) + lin(3 * dh, dh) + lin(dh, dh)) + ln(dh)
+        + 73 * dc
+        + lin(dc + 16, dc) + ln(dc) + lin(dc, dc) + ln(dc) + 14 * dc
+        + lin(8, dc) + ln(dc) + lin(dc, dc) + ln(dc) + 5 * dc
+        + lin(dc + 48, dc) + ln(dc) + lin(dc, dc) + ln(dc)
+        + ln(dc) + ln(dh) + lin(dc, dc) + lin(dh, 2 * dc) + lin(dc, dc) + ln(dc) + lin(dc, 2 * dc) + lin(2 * dc, dc)
+        + layers * (ln(dc) + lin(dc, 3 * dc) + lin(dc, dc) + ln(dc) + lin(dc, 2 * dc) + lin(2 * dc, dc))
+        + lin(trunk_in, dt) + ln(dt) + 2 * (ln(dt) + lin(dt, dt) + lin(dt, dt)) + ln(dt)
+        + 4 * lin(dc + dt, 1) + lin(dh, dh) + lin(dt, dh) + lin(dh, 6) + lin(dc, dv) + lin(dh, dv) + 1
+        + lin(dc + dt, 1) + lin(dt, 1) + lin(dc + dt, 1)
+        + lin(dt, dc) + 2 * (lin(dc, dv) + lin(dt, dv) + lin(dv, 1) + lin(dv, 40))
+    )
+    rng = np.random.default_rng(777)
+    payload = rng.uniform(-0.02, 0.02, size=(n_params,)).astype("<f2").tobytes()
+    crc = zlib.crc32(payload) & 0xFFFFFFFF
+    header = struct.pack(
+        "<4s15I",
+        b"HRM1", 1, 0,
+        dh, blocks, dc, layers, heads, dt, dv,
+        40, 16, 48, 64,
+        n_params, crc,
+    )
+    v1_bytes = header + payload
+
+    # Forward batch accepts both v2-shaped (56/24) and v1-shaped (40/16) inputs on a v1 net.
+    batch = _sample_diverse_batch(n=8, seed=55)
+    out_from_v2 = hp.rust_hrm1_forward_batch(
+        v1_bytes,
+        batch["hero_hex"], batch["card_ids"], batch["card_feats"],
+        batch["opp_card_ids"], batch["opp_feats"], batch["holes"],
+        batch["global_feats"], batch["side_idx"], batch["active_seats"],
+        batch["action_mask"], True,
+    )
+    out_from_v1 = hp.rust_hrm1_forward_batch(
+        v1_bytes,
+        np.ascontiguousarray(batch["hero_hex"][:, :, :40]),
+        batch["card_ids"],
+        np.ascontiguousarray(batch["card_feats"][:, :, :16]),
+        batch["opp_card_ids"], batch["opp_feats"], batch["holes"],
+        batch["global_feats"], batch["side_idx"], batch["active_seats"],
+        batch["action_mask"], True,
+    )
+    assert np.allclose(out_from_v2["policy_logits"], out_from_v1["policy_logits"], atol=1e-6)
+    assert np.allclose(out_from_v2["v_dec_win"], out_from_v1["v_dec_win"], atol=1e-6)
+
+    # Head-to-head v2 vs v1 arena via rust_arena_eval
+    v2_bytes, _, _ = export_hrm1_bytes(HarmoniesNet("base").eval())
+    res = hp.rust_arena_eval(
+        "nn:bytes", "nn:bytes",
+        config_name="2p-arena",
+        num_seeds=1,
+        base_seed=99,
+        hero_weights_bytes=v2_bytes,
+        opp_weights_bytes=v1_bytes,
+    )
+    assert res["games_played"] == 2
