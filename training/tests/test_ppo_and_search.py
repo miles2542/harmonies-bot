@@ -16,6 +16,7 @@ from training.train_ppo import (
     AFT_OBS_KEYS,
     TrainConfig,
     _build_static_padded_comb_obs,
+    _cooldown_start_step,
     _eval_pfsp_slot_logits,
     _rotate_abs_to_rel,
     _rotate_rel_to_abs,
@@ -808,3 +809,144 @@ def test_parse_args_horizon_and_sl_anchor_flags() -> None:
     assert cfg_custom.sl_anchor_checkpoint == "best_sl.pt"
     assert math.isclose(cfg_custom.sl_kl_coef, 0.04, rel_tol=1e-6)
     assert cfg_custom.sl_kl_decay_steps == 15_000_000
+
+
+def test_ppo_cooldown_best_metric_reset_and_resume_continuity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 1. Pure helper & CLI defaults.
+    assert _cooldown_start_step(10_000, 0.03, "hold", 2_000) is None
+    assert _cooldown_start_step(10_000, 0.03, "cooldown", 0) is None
+    assert _cooldown_start_step(10_000, 0.03, "cooldown", 2_000) == 8_000
+    assert parse_args([]).best_after_cooldown is True
+    assert parse_args(["--no-best-after-cooldown"]).best_after_cooldown is False
+
+    # 2. End-to-end PPO run crossing WSD cooldown boundary + resume continuity.
+    # batch_size = 4 * 8 = 32; total_steps = 160 (5 updates: 32, 64, 96, 128, 160).
+    # cooldown_steps = 64 -> cooldown_start = 160 - 64 = 96.
+    eval_schedule = {
+        1: (0.99, 150.0),  # step 32 (pre-cooldown noisy spike)
+        2: (0.95, 140.0),  # step 64 (pre-cooldown)
+        3: (0.70, 100.0),  # step 96 (cooldown start -> best_metric resets; 0.70 becomes new best!)
+        4: (0.60, 95.0),   # step 128 (post-resume, lower than 0.70 -> must NOT overwrite best!)
+        5: (0.65, 98.0),   # step 160 (post-resume, lower than 0.70 -> must NOT overwrite best!)
+    }
+    eval_calls = {"greedy_idx": 0}
+
+    def _fake_arena_eval(**kwargs: object) -> dict[str, float]:
+        if kwargs.get("opp_spec") == "greedy":
+            eval_calls["greedy_idx"] += 1
+            wr, sc = eval_schedule[eval_calls["greedy_idx"]]
+            return {"hero_win_rate": wr, "hero_mean_score": sc}
+        return {"hero_win_rate": 0.90, "hero_mean_score": 110.0}
+
+    monkeypatch.setattr("training.train_ppo.hp.rust_arena_eval", _fake_arena_eval)
+
+    # Stop cleanly after update 3 (step 96) to test resume continuity inside cooldown.
+    import time as _time
+
+    real_monotonic = _time.monotonic
+    t0 = real_monotonic()
+    clock_state = {"after_eval_3": False}
+
+    def _fake_monotonic() -> float:
+        if eval_calls["greedy_idx"] >= 3:
+            return t0 + 999.0
+        return t0 + 0.1
+
+    monkeypatch.setattr("training.train_ppo.time.monotonic", _fake_monotonic)
+
+    run_dir = tmp_path / "ppo_cooldown_gate"
+    res1 = train_ppo(
+        TrainConfig(
+            preset="base",
+            device="cpu",
+            amp=False,
+            seed=23,
+            num_envs=4,
+            num_steps=8,
+            total_steps=160,
+            decay_mode="cooldown",
+            cooldown_steps=64,
+            best_after_cooldown=True,
+            update_epochs=1,
+            minibatch_size=16,
+            pfsp=False,
+            eval_interval=1,
+            eval_seeds=2,
+            save_interval_sec=3600.0,
+            max_wall_sec=10.0,
+            out_dir=str(run_dir),
+        )
+    )
+    assert res1["status"] == "wall_limit_clean"
+    assert res1["global_step"] == 96
+    assert (run_dir / "best.hrm1").is_file()
+    assert (run_dir / "best_pre_cooldown.hrm1").is_file()
+
+    ckpt1 = torch.load(run_dir / "latest.pt", map_location="cpu", weights_only=False)
+    assert ckpt1["best_metric_reset_for_cooldown"] is True
+    expected_step96_metric = 0.70 + 1e-4 * 100.0
+    assert math.isclose(float(ckpt1["best_metric"]), expected_step96_metric, rel_tol=1e-6)
+    best_bytes_step96 = (run_dir / "best.hrm1").read_bytes()
+
+    # Resume inside cooldown: best_metric must NOT reset a second time!
+    monkeypatch.setattr("training.train_ppo.time.monotonic", real_monotonic)
+    res2 = train_ppo(
+        TrainConfig(
+            preset="base",
+            device="cpu",
+            amp=False,
+            seed=23,
+            num_envs=4,
+            num_steps=8,
+            total_steps=160,
+            decay_mode="cooldown",
+            cooldown_steps=64,
+            best_after_cooldown=True,
+            update_epochs=1,
+            minibatch_size=16,
+            pfsp=False,
+            eval_interval=1,
+            eval_seeds=2,
+            save_interval_sec=3600.0,
+            max_wall_sec=0.0,
+            resume=str(run_dir),
+            out_dir=str(run_dir),
+        )
+    )
+    assert res2["status"] == "completed"
+    assert res2["global_step"] == 160
+    ckpt2 = torch.load(run_dir / "latest.pt", map_location="cpu", weights_only=False)
+    assert ckpt2["best_metric_reset_for_cooldown"] is True
+    assert math.isclose(float(ckpt2["best_metric"]), expected_step96_metric, rel_tol=1e-6)
+    assert (run_dir / "best.hrm1").read_bytes() == best_bytes_step96
+
+    # 3. Verify best_after_cooldown=False preserves pre-cooldown spike and creates no archive.
+    eval_calls["greedy_idx"] = 0
+    run_disabled = tmp_path / "ppo_cooldown_disabled"
+    res_dis = train_ppo(
+        TrainConfig(
+            preset="base",
+            device="cpu",
+            amp=False,
+            seed=23,
+            num_envs=4,
+            num_steps=8,
+            total_steps=160,
+            decay_mode="cooldown",
+            cooldown_steps=64,
+            best_after_cooldown=False,
+            update_epochs=1,
+            minibatch_size=16,
+            pfsp=False,
+            eval_interval=1,
+            eval_seeds=2,
+            out_dir=str(run_disabled),
+        )
+    )
+    assert res_dis["status"] == "completed"
+    assert not (run_disabled / "best_pre_cooldown.hrm1").exists()
+    ckpt_dis = torch.load(run_disabled / "latest.pt", map_location="cpu", weights_only=False)
+    assert ckpt_dis["best_metric_reset_for_cooldown"] is False
+    assert math.isclose(float(ckpt_dis["best_metric"]), 0.99 + 1e-4 * 150.0, rel_tol=1e-6)

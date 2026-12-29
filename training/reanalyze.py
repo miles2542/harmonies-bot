@@ -7,11 +7,13 @@ import math
 import signal
 import threading
 import time
+import zipfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Sequence
 
 import numpy as np
+from numpy.lib import format as np_format
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -96,6 +98,173 @@ def _concat_dicts(items: list[dict[str, np.ndarray]], keys: tuple[str, ...]) -> 
 
 def _slice_dict(d: dict[str, np.ndarray], mask: np.ndarray) -> dict[str, np.ndarray]:
     return {k: v[mask] for k, v in d.items()}
+
+
+def _strip_orig_mod_prefix(state_dict: dict[str, Any]) -> dict[str, Any]:
+    prefix = "_orig_mod."
+    if not any(k.startswith(prefix) for k in state_dict):
+        return state_dict
+    return {
+        (k[len(prefix) :] if k.startswith(prefix) else k): v
+        for k, v in state_dict.items()
+    }
+
+
+def _read_npy_first_dim(zf: zipfile.ZipFile, member: str) -> int | None:
+    if member not in zf.namelist():
+        return None
+    with zf.open(member, "r") as fh:
+        major, minor = np_format.read_magic(fh)
+        if (major, minor) == (1, 0):
+            shape, _, _ = np_format.read_array_header_1_0(fh)
+        elif (major, minor) == (2, 0):
+            shape, _, _ = np_format.read_array_header_2_0(fh)
+        else:
+            return None
+    return int(shape[0]) if shape else 0
+
+
+def _inspect_npz_counts(path: Path) -> tuple[int, int]:
+    """Read `(n_dec, n_aft)` from `.npz` array headers without decompressing payloads."""
+    try:
+        with zipfile.ZipFile(path, "r") as zf:
+            n_dec = _read_npy_first_dim(zf, "dec_hero_hex.npy")
+            n_aft = _read_npy_first_dim(zf, "aft_hero_hex.npy")
+            if n_dec is not None and n_aft is not None:
+                return n_dec, n_aft
+    except zipfile.BadZipFile:
+        pass
+    with np.load(path, allow_pickle=False) as data:
+        n_dec = int(data["dec_hero_hex"].shape[0])
+        n_aft = int(data["aft_hero_hex"].shape[0]) if "aft_hero_hex" in data.files else 0
+    return n_dec, n_aft
+
+
+@dataclass(frozen=True)
+class ShardSplitPlan:
+    train_paths: tuple[Path, ...]
+    val_paths: tuple[Path, ...]
+    shard_counts: dict[Path, tuple[int, int]]
+    total_train_dec: int
+    total_train_aft: int
+    total_val_dec: int
+    total_val_aft: int
+    shard_level_split: bool
+
+
+def plan_shard_split(
+    shards_dir: str | Path,
+    val_frac: float = 0.05,
+    seed: int = 42,
+) -> ShardSplitPlan:
+    """Deterministically split shard paths with zero cross-shard leakage and header-only counts."""
+    paths = discover_shard_paths(shards_dir)
+    rng = np.random.default_rng(seed)
+
+    n_val_shards = int(round(len(paths) * val_frac)) if len(paths) >= 2 and val_frac > 0.0 else 0
+    if len(paths) >= 2 and val_frac > 0.0:
+        n_val_shards = max(1, min(len(paths) - 1, n_val_shards))
+
+    shard_counts = {p: _inspect_npz_counts(p) for p in paths}
+
+    if n_val_shards > 0:
+        perm = rng.permutation(len(paths))
+        val_set = set(int(i) for i in perm[:n_val_shards])
+        train_paths = tuple(p for idx, p in enumerate(paths) if idx not in val_set)
+        val_paths = tuple(p for idx, p in enumerate(paths) if idx in val_set)
+        shard_level_split = True
+    elif len(paths) >= 2 and val_frac <= 0.0:
+        train_paths = tuple(paths)
+        val_paths = tuple(paths)
+        shard_level_split = True
+    else:
+        train_paths = tuple(paths)
+        val_paths = ()
+        shard_level_split = False
+
+    total_train_dec = sum(shard_counts[p][0] for p in train_paths)
+    total_train_aft = sum(shard_counts[p][1] for p in train_paths)
+    total_val_dec = sum(shard_counts[p][0] for p in val_paths)
+    total_val_aft = sum(shard_counts[p][1] for p in val_paths)
+    return ShardSplitPlan(
+        train_paths=train_paths,
+        val_paths=val_paths,
+        shard_counts=shard_counts,
+        total_train_dec=total_train_dec,
+        total_train_aft=total_train_aft,
+        total_val_dec=total_val_dec,
+        total_val_aft=total_val_aft,
+        shard_level_split=shard_level_split,
+    )
+
+
+def _load_shard_chunk(
+    paths: Sequence[Path],
+    shard_counts: dict[Path, tuple[int, int]] | None = None,
+) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray]]:
+    """Load a small chunk of shards into pre-allocated arrays (avoids 2x concat RAM spike)."""
+    if not paths:
+        return {}, {}
+
+    counts = [
+        shard_counts[p] if (shard_counts is not None and p in shard_counts) else _inspect_npz_counts(p)
+        for p in paths
+    ]
+    total_dec = sum(c[0] for c in counts)
+    total_aft = sum(c[1] for c in counts)
+
+    dec_out: dict[str, np.ndarray] = {}
+    aft_out: dict[str, np.ndarray] = {}
+    dec_off = 0
+    aft_off = 0
+
+    for p, (nd, na) in zip(paths, counts):
+        with np.load(p, allow_pickle=False) as data:
+            if not dec_out:
+                for k in DEC_ARRAY_KEYS:
+                    arr = data[k]
+                    dec_out[k] = np.empty((total_dec, *arr.shape[1:]), dtype=arr.dtype)
+                if total_aft > 0:
+                    for k in AFT_ARRAY_KEYS:
+                        arr = data[k]
+                        aft_out[k] = np.empty((total_aft, *arr.shape[1:]), dtype=arr.dtype)
+            if nd > 0:
+                for k in DEC_ARRAY_KEYS:
+                    dec_out[k][dec_off : dec_off + nd] = data[k]
+                dec_off += nd
+            if na > 0 and aft_out:
+                for k in AFT_ARRAY_KEYS:
+                    aft_out[k][aft_off : aft_off + na] = data[k]
+                aft_off += na
+
+    return dec_out, aft_out
+
+
+def _plan_streaming_epochs(
+    train_paths: Sequence[Path],
+    shard_counts: dict[Path, tuple[int, int]],
+    epochs: int,
+    chunk_shards: int,
+    batch_size: int,
+    seed: int,
+) -> tuple[list[list[tuple[Path, ...]]], list[int]]:
+    """Pre-plan deterministic per-epoch shard chunks and exact optimizer step counts."""
+    cs = max(1, int(chunk_shards))
+    epoch_chunks: list[list[tuple[Path, ...]]] = []
+    epoch_steps: list[int] = []
+    for epoch in range(1, max(1, int(epochs)) + 1):
+        ep_rng = np.random.default_rng(int(seed) + epoch * 10007)
+        perm = ep_rng.permutation(len(train_paths))
+        shuffled = [train_paths[int(i)] for i in perm]
+        chunks = [tuple(shuffled[i : i + cs]) for i in range(0, len(shuffled), cs)]
+        steps = 0
+        for ch in chunks:
+            ch_dec = sum(shard_counts[p][0] for p in ch)
+            if ch_dec > 0:
+                steps += max(1, math.ceil(ch_dec / batch_size))
+        epoch_chunks.append(chunks)
+        epoch_steps.append(max(1, steps))
+    return epoch_chunks, epoch_steps
 
 
 def load_and_split_shards(
@@ -230,31 +399,25 @@ def _blend_value_targets(
     return torch.where(is_mp, mp_norm, blended)
 
 
-def _eval_reanalyze_val(
-    model: HarmoniesNet,
-    prev_model: HarmoniesNet | None,
+def _accum_reanalyze_val_chunk(
+    model: nn.Module,
+    prev_model: nn.Module | None,
     val_dec: dict[str, np.ndarray],
     val_aft: dict[str, np.ndarray],
     cfg: "ReanalyzeConfig",
     device: torch.device,
     amp_enabled: bool,
     amp_dtype: torch.dtype,
-) -> dict[str, float]:
-    model.eval()
-    n_dec = int(val_dec["dec_hero_hex"].shape[0])
+    acc: dict[str, float],
+    use_cudagraphs: bool = False,
+) -> None:
+    n_dec = int(val_dec["dec_hero_hex"].shape[0]) if val_dec else 0
     n_aft = int(val_aft["aft_hero_hex"].shape[0]) if val_aft else 0
-
-    acc_pi_ce = 0.0
-    acc_kl_search = 0.0
-    acc_prev_kl = 0.0
-    acc_vdec = 0.0
-    acc_pmf_dec = 0.0
-    acc_aux = 0.0
-    n_d_b = 0
 
     with torch.no_grad():
         for s0 in range(0, n_dec, cfg.batch_size):
             s1 = min(n_dec, s0 + cfg.batch_size)
+            bn = float(s1 - s0)
             obs = {k: torch.from_numpy(val_dec[f"dec_{k}"][s0:s1]).to(device) for k in DEC_OBS_KEYS}
             pi_s = torch.from_numpy(val_dec["dec_pi_search"][s0:s1]).to(device)
             v_s = torch.from_numpy(val_dec["dec_v_search"][s0:s1]).to(device)
@@ -264,10 +427,14 @@ def _eval_reanalyze_val(
             cb_t = torch.from_numpy(val_dec["dec_final_cubes"][s0:s1]).to(device)
             tr_t = torch.from_numpy(val_dec["dec_turns_left"][s0:s1]).to(device)
 
+            if use_cudagraphs:
+                torch.compiler.cudagraph_mark_step_begin()
             with torch.amp.autocast(device.type, enabled=amp_enabled, dtype=amp_dtype):
                 out = model(**obs, return_aux=True)
                 prev_lp = None
                 if prev_model is not None and cfg.beta_prev_kl > 0.0:
+                    if use_cudagraphs:
+                        torch.compiler.cudagraph_mark_step_begin()
                     p_out = prev_model(**obs, return_aux=False)
                     prev_lp = F.log_softmax(p_out["policy_logits"].to(torch.float32), dim=-1)
 
@@ -279,7 +446,7 @@ def _eval_reanalyze_val(
             v_dec = masked_value_loss(out["v_dec_win"], v_targ, obs["active_seats"], sc_t, all_valid)
             pmf_dec = masked_pmf_loss(out["pmf_dec"], sc_t, obs["active_seats"], all_valid)
 
-            seat_idx = torch.arange(4, device=device).unsqueeze(0)
+            seat_idx = _seat_idx_tensor(device)
             seat_w = (seat_idx < obs["active_seats"].long().unsqueeze(1)).to(torch.float32)
             seat_denom = seat_w.sum().clamp_min(1.0)
             cat_l = ((out["aux_cat_scores"].to(torch.float32) - cat_t / 50.0).pow(2).mean(dim=-1) * seat_w).sum() / seat_denom
@@ -287,42 +454,47 @@ def _eval_reanalyze_val(
             tr_l = (out["aux_turns_left"].to(torch.float32) - tr_t / 40.0).pow(2).mean()
             aux_l = cfg.aux_cat_coef * cat_l + 0.05 * cb_l + 0.05 * tr_l
 
-            acc_pi_ce += float(pi_ce.item())
-            acc_kl_search += float(kl_s.item())
-            acc_prev_kl += float(prev_kl.item())
-            acc_vdec += float(v_dec.item())
-            acc_pmf_dec += float(pmf_dec.item())
-            acc_aux += float(aux_l.item())
-            n_d_b += 1
+            acc["pi_ce"] += float(pi_ce.item()) * bn
+            acc["kl_search"] += float(kl_s.item()) * bn
+            acc["prev_kl"] += float(prev_kl.item()) * bn
+            acc["vdec"] += float(v_dec.item()) * bn
+            acc["pmf_dec"] += float(pmf_dec.item()) * bn
+            acc["aux"] += float(aux_l.item()) * bn
+            acc["n_dec"] += bn
 
-        acc_vaft = 0.0
-        acc_pmf_aft = 0.0
-        n_a_b = 0
         for s0 in range(0, n_aft, cfg.batch_size):
             s1 = min(n_aft, s0 + cfg.batch_size)
+            bn = float(s1 - s0)
             a_obs = {k: torch.from_numpy(val_aft[f"aft_{k}"][s0:s1]).to(device) for k in AFT_OBS_KEYS}
             a_z = torch.from_numpy(val_aft["aft_win_targets"][s0:s1]).to(device)
             a_sc = torch.from_numpy(val_aft["aft_final_scores"][s0:s1]).to(device)
+            if use_cudagraphs:
+                torch.compiler.cudagraph_mark_step_begin()
             with torch.amp.autocast(device.type, enabled=amp_enabled, dtype=amp_dtype):
                 a_out = model(**a_obs, action_mask=None, mask_illegal=False, return_aux=False)
             a_valid = torch.ones((s1 - s0,), device=device, dtype=torch.bool)
-            acc_vaft += float(
-                masked_value_loss(a_out["v_after_win"], a_z, a_obs["active_seats"], a_sc, a_valid).item()
+            acc["vaft"] += (
+                float(masked_value_loss(a_out["v_after_win"], a_z, a_obs["active_seats"], a_sc, a_valid).item())
+                * bn
             )
-            acc_pmf_aft += float(
-                masked_pmf_loss(a_out["pmf_after"], a_sc, a_obs["active_seats"], a_valid).item()
+            acc["pmf_aft"] += (
+                float(masked_pmf_loss(a_out["pmf_after"], a_sc, a_obs["active_seats"], a_valid).item())
+                * bn
             )
-            n_a_b += 1
+            acc["n_aft"] += bn
 
-    inv_d = 1.0 / max(1, n_d_b)
-    inv_a = 1.0 / max(1, n_a_b)
-    val_pi_ce = acc_pi_ce * inv_d
-    val_kl_to_search = acc_kl_search * inv_d
-    val_prev_kl = acc_prev_kl * inv_d
-    val_v_dec = acc_vdec * inv_d
-    val_v_after = acc_vaft * inv_a if n_a_b > 0 else 0.0
-    val_pmf = (acc_pmf_dec * inv_d) + (acc_pmf_aft * inv_a if n_a_b > 0 else 0.0)
-    val_aux = acc_aux * inv_d
+
+def _finalize_val_metrics(acc: dict[str, float], cfg: "ReanalyzeConfig") -> dict[str, float]:
+    inv_d = 1.0 / max(1.0, acc["n_dec"])
+    has_aft = acc["n_aft"] > 0.0
+    inv_a = 1.0 / max(1.0, acc["n_aft"])
+    val_pi_ce = acc["pi_ce"] * inv_d
+    val_kl_to_search = acc["kl_search"] * inv_d
+    val_prev_kl = acc["prev_kl"] * inv_d
+    val_v_dec = acc["vdec"] * inv_d
+    val_v_after = acc["vaft"] * inv_a if has_aft else 0.0
+    val_pmf = (acc["pmf_dec"] * inv_d) + (acc["pmf_aft"] * inv_a if has_aft else 0.0)
+    val_aux = acc["aux"] * inv_d
     val_loss = (
         val_pi_ce
         + cfg.beta_prev_kl * val_prev_kl
@@ -340,6 +512,64 @@ def _eval_reanalyze_val(
         "val_v_after": val_v_after,
         "val_pmf": val_pmf,
     }
+
+
+def _new_val_acc() -> dict[str, float]:
+    return {
+        "pi_ce": 0.0,
+        "kl_search": 0.0,
+        "prev_kl": 0.0,
+        "vdec": 0.0,
+        "pmf_dec": 0.0,
+        "aux": 0.0,
+        "vaft": 0.0,
+        "pmf_aft": 0.0,
+        "n_dec": 0.0,
+        "n_aft": 0.0,
+    }
+
+
+def _eval_reanalyze_val(
+    model: nn.Module,
+    prev_model: nn.Module | None,
+    val_dec: dict[str, np.ndarray],
+    val_aft: dict[str, np.ndarray],
+    cfg: "ReanalyzeConfig",
+    device: torch.device,
+    amp_enabled: bool,
+    amp_dtype: torch.dtype,
+    use_cudagraphs: bool = False,
+) -> dict[str, float]:
+    model.eval()
+    acc = _new_val_acc()
+    _accum_reanalyze_val_chunk(
+        model, prev_model, val_dec, val_aft, cfg, device, amp_enabled, amp_dtype, acc, use_cudagraphs
+    )
+    return _finalize_val_metrics(acc, cfg)
+
+
+def _eval_reanalyze_val_stream(
+    model: nn.Module,
+    prev_model: nn.Module | None,
+    val_paths: Sequence[Path],
+    shard_counts: dict[Path, tuple[int, int]],
+    cfg: "ReanalyzeConfig",
+    device: torch.device,
+    amp_enabled: bool,
+    amp_dtype: torch.dtype,
+    use_cudagraphs: bool = False,
+) -> dict[str, float]:
+    model.eval()
+    acc = _new_val_acc()
+    cs = max(1, int(cfg.chunk_shards))
+    for i in range(0, len(val_paths), cs):
+        ch_paths = val_paths[i : i + cs]
+        ch_dec, ch_aft = _load_shard_chunk(ch_paths, shard_counts)
+        _accum_reanalyze_val_chunk(
+            model, prev_model, ch_dec, ch_aft, cfg, device, amp_enabled, amp_dtype, acc, use_cudagraphs
+        )
+        del ch_dec, ch_aft
+    return _finalize_val_metrics(acc, cfg)
 
 
 @dataclass
@@ -363,6 +593,10 @@ class ReanalyzeConfig:
     max_grad_norm: float = 0.5
     device: str = "auto"
     amp: bool = True
+    compile: bool = False
+    compile_mode: str = "default"
+    chunk_shards: int = 16
+    save_interval_sec: float = 0.0
     seed: int = 42
     max_wall_sec: float = 0.0
 
@@ -387,13 +621,45 @@ def train_reanalyze(cfg: ReanalyzeConfig) -> dict[str, Any]:
     best_hrm1 = out_dir / "best_reanalyze.hrm1"
     run_state_path = out_dir / "run_state.json"
 
-    tr_dec, tr_aft, va_dec, va_aft = load_and_split_shards(
-        cfg.shards_dir, val_frac=cfg.val_frac, seed=cfg.seed
-    )
-    n_dec = int(tr_dec["dec_hero_hex"].shape[0])
-    n_aft = int(tr_aft["aft_hero_hex"].shape[0]) if tr_aft else 0
-    if n_dec == 0:
-        raise ValueError("loaded 0 training decisions from shards")
+    plan = plan_shard_split(cfg.shards_dir, val_frac=cfg.val_frac, seed=cfg.seed)
+    use_streaming = cfg.chunk_shards > 0 and plan.shard_level_split
+
+    tr_dec: dict[str, np.ndarray] = {}
+    tr_aft: dict[str, np.ndarray] = {}
+    va_dec: dict[str, np.ndarray] = {}
+    va_aft: dict[str, np.ndarray] = {}
+    epoch_chunks: list[list[tuple[Path, ...]]] = []
+    epoch_steps: list[int] = []
+
+    if use_streaming:
+        n_dec = plan.total_train_dec
+        n_aft = plan.total_train_aft
+        n_val_dec = plan.total_val_dec
+        n_val_aft = plan.total_val_aft
+        if n_dec == 0:
+            raise ValueError("loaded 0 training decisions from shards")
+        epoch_chunks, epoch_steps = _plan_streaming_epochs(
+            plan.train_paths,
+            plan.shard_counts,
+            epochs=cfg.epochs,
+            chunk_shards=cfg.chunk_shards,
+            batch_size=cfg.batch_size,
+            seed=cfg.seed,
+        )
+        total_opt_steps = max(1, sum(epoch_steps))
+    else:
+        tr_dec, tr_aft, va_dec, va_aft = load_and_split_shards(
+            cfg.shards_dir, val_frac=cfg.val_frac, seed=cfg.seed
+        )
+        n_dec = int(tr_dec["dec_hero_hex"].shape[0])
+        n_aft = int(tr_aft["aft_hero_hex"].shape[0]) if tr_aft else 0
+        n_val_dec = int(va_dec["dec_hero_hex"].shape[0])
+        n_val_aft = int(va_aft["aft_hero_hex"].shape[0]) if va_aft else 0
+        if n_dec == 0:
+            raise ValueError("loaded 0 training decisions from shards")
+        steps_per_epoch = max(1, math.ceil(n_dec / cfg.batch_size))
+        epoch_steps = [steps_per_epoch] * max(1, cfg.epochs)
+        total_opt_steps = steps_per_epoch * max(1, cfg.epochs)
 
     model = HarmoniesNet(cfg.preset).to(device)
     optimizer = _make_adamw(
@@ -401,6 +667,9 @@ def train_reanalyze(cfg: ReanalyzeConfig) -> dict[str, Any]:
     )
 
     start_epoch = 0
+    resume_epoch = 0
+    resume_chunk_idx = 0
+    saved_opt_step: int | None = None
     best_val_loss = float("inf")
     prev_model: HarmoniesNet | None = None
 
@@ -410,16 +679,20 @@ def train_reanalyze(cfg: ReanalyzeConfig) -> dict[str, Any]:
         if not ckpt_path.exists():
             raise FileNotFoundError(f"resume checkpoint not found: {ckpt_path}")
         ckpt = torch.load(ckpt_path, map_location=device, weights_only=False)
-        model.load_state_dict(ckpt["model"])
+        model.load_state_dict(_strip_orig_mod_prefix(ckpt["model"]))
         if "optimizer" in ckpt:
             _load_optimizer_state(optimizer, ckpt["optimizer"], device)
         _load_scaler_state(scaler, ckpt.get("scaler"), use_scaler)
         start_epoch = int(ckpt.get("epoch", 0))
+        resume_epoch = int(ckpt.get("resume_epoch", 0))
+        resume_chunk_idx = int(ckpt.get("resume_chunk_idx", 0))
+        if ckpt.get("opt_step") is not None:
+            saved_opt_step = int(ckpt["opt_step"])
         if ckpt.get("best_val_loss") is not None:
             best_val_loss = float(ckpt["best_val_loss"])
         if "prev_model" in ckpt:
             prev_model = HarmoniesNet(cfg.preset).to(device)
-            prev_model.load_state_dict(ckpt["prev_model"])
+            prev_model.load_state_dict(_strip_orig_mod_prefix(ckpt["prev_model"]))
             prev_model.eval()
             for p in prev_model.parameters():
                 p.requires_grad_(False)
@@ -428,13 +701,22 @@ def train_reanalyze(cfg: ReanalyzeConfig) -> dict[str, Any]:
         if not init_path.exists():
             raise FileNotFoundError(f"init checkpoint not found: {init_path}")
         ckpt = torch.load(init_path, map_location=device, weights_only=False)
-        model.load_state_dict(ckpt["model"])
+        model.load_state_dict(_strip_orig_mod_prefix(ckpt["model"]))
 
     if prev_model is None and cfg.beta_prev_kl > 0.0:
         prev_model = copy.deepcopy(model).to(device)
         prev_model.eval()
         for p in prev_model.parameters():
             p.requires_grad_(False)
+
+    use_compile = bool(cfg.compile and device.type == "cuda")
+    use_cudagraphs = use_compile and cfg.compile_mode == "reduce-overhead"
+    train_model: nn.Module = model
+    prev_eval_model: nn.Module | None = prev_model
+    if use_compile:
+        train_model = torch.compile(model, mode=cfg.compile_mode)
+        if prev_model is not None:
+            prev_eval_model = torch.compile(prev_model, mode=cfg.compile_mode)
 
     stop_requested = False
     stop_reason: str | None = None
@@ -455,13 +737,51 @@ def train_reanalyze(cfg: ReanalyzeConfig) -> dict[str, Any]:
         except (ValueError, OSError):
             signals_installed = False
 
-    steps_per_epoch = max(1, math.ceil(n_dec / cfg.batch_size))
-    total_opt_steps = steps_per_epoch * max(1, cfg.epochs)
-    opt_step = start_epoch * steps_per_epoch
+    opt_step = saved_opt_step if saved_opt_step is not None else sum(epoch_steps[:start_epoch])
     history: list[dict[str, Any]] = []
     final_status = "completed"
     last_metrics: dict[str, Any] = {}
     has_best = best_hrm1.exists()
+    last_save_time = t_start
+
+    def _wall_limit_hit() -> bool:
+        return cfg.max_wall_sec > 0 and (time.monotonic() - t_start) >= cfg.max_wall_sec
+
+    def _clean_state_dict(m: nn.Module) -> dict[str, torch.Tensor]:
+        return {
+            k: v.detach().cpu().clone()
+            for k, v in _strip_orig_mod_prefix(m.state_dict()).items()
+        }
+
+    def _save_latest(
+        epoch_done: int,
+        *,
+        res_epoch: int = 0,
+        res_chunk: int = 0,
+        best_val: float | None = None,
+    ) -> dict[str, torch.Tensor]:
+        nonlocal last_save_time
+        sd_cpu = _clean_state_dict(model)
+        eff_best = best_val_loss if best_val is None else best_val
+        ckpt_payload: dict[str, Any] = {
+            "preset": cfg.preset,
+            "global_step": 0,
+            "update_idx": 0,
+            "epoch": int(epoch_done),
+            "resume_epoch": int(res_epoch),
+            "resume_chunk_idx": int(res_chunk),
+            "opt_step": int(opt_step),
+            "best_val_loss": None if not math.isfinite(eff_best) else float(eff_best),
+            "model": sd_cpu,
+            "ema_model": sd_cpu,
+            "optimizer": optimizer.state_dict(),
+            "scaler": scaler.state_dict(),
+        }
+        if prev_model is not None:
+            ckpt_payload["prev_model"] = _clean_state_dict(prev_model)
+        _atomic_torch_save(ckpt_payload, latest_pt)
+        last_save_time = time.monotonic()
+        return sd_cpu
 
     def _write_state(status: str, epoch_num: int, error: str | None = None) -> None:
         _atomic_write_json(
@@ -470,6 +790,10 @@ def train_reanalyze(cfg: ReanalyzeConfig) -> dict[str, Any]:
                 "preset": cfg.preset,
                 "epoch": int(epoch_num),
                 "total_epochs": int(cfg.epochs),
+                "opt_step": int(opt_step),
+                "total_opt_steps": int(total_opt_steps),
+                "streaming": bool(use_streaming),
+                "chunk_shards": int(cfg.chunk_shards),
                 "best_val_loss": None if not math.isfinite(best_val_loss) else best_val_loss,
                 "latest_pt": "latest.pt" if latest_pt.exists() else None,
                 "best_reanalyze_pt": "best_reanalyze.pt" if best_pt.exists() else None,
@@ -481,11 +805,137 @@ def train_reanalyze(cfg: ReanalyzeConfig) -> dict[str, Any]:
             run_state_path,
         )
 
+    def _run_chunk_batches(
+        chunk_dec: dict[str, np.ndarray],
+        chunk_aft: dict[str, np.ndarray],
+        chunk_rng: np.random.Generator,
+        acc_loss: torch.Tensor,
+    ) -> tuple[int, float]:
+        nonlocal opt_step
+        c_dec = int(chunk_dec["dec_hero_hex"].shape[0])
+        c_aft = int(chunk_aft["aft_hero_hex"].shape[0]) if chunk_aft else 0
+        if c_dec == 0:
+            return 0, cfg.lr
+
+        c_steps = max(1, math.ceil(c_dec / cfg.batch_size))
+        perm = chunk_rng.permutation(c_dec)
+        aft_perm = chunk_rng.permutation(c_aft) if c_aft > 0 else None
+        aft_mb_size = max(1, math.ceil(c_aft / c_steps)) if c_aft > 0 else 0
+        aft_cursor = 0
+        n_b = 0
+        lr_local = cfg.lr
+
+        for s0 in range(0, c_dec, cfg.batch_size):
+            idx = perm[s0 : s0 + cfg.batch_size]
+            lr_local = _compute_reanalyze_lr(opt_step, total_opt_steps, cfg.lr)
+            for pg in optimizer.param_groups:
+                pg["lr"] = lr_local
+            opt_step += 1
+
+            obs = {k: torch.from_numpy(chunk_dec[f"dec_{k}"][idx]).to(device) for k in DEC_OBS_KEYS}
+            pi_s = torch.from_numpy(chunk_dec["dec_pi_search"][idx]).to(device)
+            v_s = torch.from_numpy(chunk_dec["dec_v_search"][idx]).to(device)
+            z_t = torch.from_numpy(chunk_dec["dec_win_targets"][idx]).to(device)
+            sc_t = torch.from_numpy(chunk_dec["dec_final_scores"][idx]).to(device)
+            cat_t = torch.from_numpy(chunk_dec["dec_final_cat_scores"][idx]).to(device)
+            cb_t = torch.from_numpy(chunk_dec["dec_final_cubes"][idx]).to(device)
+            tr_t = torch.from_numpy(chunk_dec["dec_turns_left"][idx]).to(device)
+
+            optimizer.zero_grad(set_to_none=True)
+            if use_cudagraphs:
+                torch.compiler.cudagraph_mark_step_begin()
+            with torch.amp.autocast(device.type, enabled=amp_enabled, dtype=amp_dtype):
+                out = train_model(**obs, return_aux=True)
+                prev_lp = None
+                if prev_eval_model is not None and cfg.beta_prev_kl > 0.0:
+                    with torch.no_grad():
+                        if use_cudagraphs:
+                            torch.compiler.cudagraph_mark_step_begin()
+                        p_out = prev_eval_model(**obs, return_aux=False)
+                    prev_lp = F.log_softmax(p_out["policy_logits"].to(torch.float32), dim=-1)
+
+            pi_ce, _kl_s, prev_kl = _policy_distill_metrics(
+                out["policy_logits"], pi_s, obs["action_mask"], prev_lp
+            )
+            v_targ = _blend_value_targets(z_t, v_s, obs["active_seats"], cfg.alpha_z)
+            all_valid = torch.ones((idx.shape[0],), device=device, dtype=torch.bool)
+            v_dec_loss = masked_value_loss(
+                out["v_dec_win"], v_targ, obs["active_seats"], sc_t, all_valid
+            )
+            pmf_dec_loss = masked_pmf_loss(
+                out["pmf_dec"], sc_t, obs["active_seats"], all_valid
+            )
+
+            if c_aft > 0 and aft_perm is not None and aft_cursor < c_aft:
+                a_idx = aft_perm[aft_cursor : aft_cursor + aft_mb_size]
+                aft_cursor += aft_mb_size
+                a_obs = {
+                    k: torch.from_numpy(chunk_aft[f"aft_{k}"][a_idx]).to(device)
+                    for k in AFT_OBS_KEYS
+                }
+                a_z = torch.from_numpy(chunk_aft["aft_win_targets"][a_idx]).to(device)
+                a_sc = torch.from_numpy(chunk_aft["aft_final_scores"][a_idx]).to(device)
+                if use_cudagraphs:
+                    torch.compiler.cudagraph_mark_step_begin()
+                with torch.amp.autocast(device.type, enabled=amp_enabled, dtype=amp_dtype):
+                    a_out = train_model(**a_obs, action_mask=None, mask_illegal=False, return_aux=False)
+                a_valid = torch.ones((a_idx.shape[0],), device=device, dtype=torch.bool)
+                v_aft_loss = masked_value_loss(
+                    a_out["v_after_win"], a_z, a_obs["active_seats"], a_sc, a_valid
+                )
+                pmf_aft_loss = masked_pmf_loss(
+                    a_out["pmf_after"], a_sc, a_obs["active_seats"], a_valid
+                )
+            else:
+                v_aft_loss = torch.zeros((), device=device)
+                pmf_aft_loss = torch.zeros((), device=device)
+
+            seat_idx = _seat_idx_tensor(device)
+            seat_w = (seat_idx < obs["active_seats"].long().unsqueeze(1)).to(torch.float32)
+            seat_denom = seat_w.sum().clamp_min(1.0)
+            cat_l = (
+                (out["aux_cat_scores"].to(torch.float32) - cat_t / 50.0).pow(2).mean(dim=-1)
+                * seat_w
+            ).sum() / seat_denom
+            cb_l = (
+                (out["aux_final_cubes"].to(torch.float32) - cb_t / 20.0).pow(2) * seat_w
+            ).sum() / seat_denom
+            tr_l = (out["aux_turns_left"].to(torch.float32) - tr_t / 40.0).pow(2).mean()
+            aux_total = cfg.aux_cat_coef * cat_l + 0.05 * cb_l + 0.05 * tr_l
+            pmf_total = pmf_dec_loss + pmf_aft_loss
+
+            loss = (
+                pi_ce
+                + cfg.beta_prev_kl * prev_kl
+                + cfg.vf_dec_coef * v_dec_loss
+                + cfg.vf_after_coef * v_aft_loss
+                + cfg.pmf_coef * pmf_total
+                + aux_total
+            )
+
+            if use_scaler:
+                scaler.scale(loss).backward()
+                scaler.unscale_(optimizer)
+                nn.utils.clip_grad_norm_(model.parameters(), cfg.max_grad_norm)
+                scaler.step(optimizer)
+                scaler.update()
+            else:
+                loss.backward()
+                nn.utils.clip_grad_norm_(model.parameters(), cfg.max_grad_norm)
+                optimizer.step()
+
+            with torch.no_grad():
+                acc_loss += loss.detach()
+            n_b += 1
+
+        return n_b, lr_local
+
     print(
-        f"[reanalyze init] preset={cfg.preset} device={device} "
-        f"train_dec={n_dec} train_aft={n_aft} "
-        f"val_dec={int(va_dec['dec_hero_hex'].shape[0])} "
-        f"val_aft={int(va_aft['aft_hero_hex'].shape[0]) if va_aft else 0}",
+        f"[reanalyze init] preset={cfg.preset} device={device} streaming={use_streaming} "
+        f"chunk_shards={cfg.chunk_shards} compile={use_compile} "
+        f"train_shards={len(plan.train_paths)} val_shards={len(plan.val_paths)} "
+        f"train_dec={n_dec} train_aft={n_aft} val_dec={n_val_dec} val_aft={n_val_aft} "
+        f"total_opt_steps={total_opt_steps}",
         flush=True,
     )
     _write_state("running", start_epoch)
@@ -496,128 +946,92 @@ def train_reanalyze(cfg: ReanalyzeConfig) -> dict[str, Any]:
             if stop_requested:
                 final_status = stop_reason or "sigterm_clean"
                 break
-            if cfg.max_wall_sec > 0 and (time.monotonic() - t_start) >= cfg.max_wall_sec:
+            if _wall_limit_hit():
                 final_status = "wall_limit_clean"
                 break
 
-            cur_epoch = epoch
-            model.train()
-            perm = np.random.permutation(n_dec)
-            aft_perm = np.random.permutation(n_aft) if n_aft > 0 else None
-            aft_mb_size = max(1, math.ceil(n_aft / steps_per_epoch)) if n_aft > 0 else 0
-            aft_cursor = 0
-
+            train_model.train()
             acc_loss = torch.zeros((), device=device)
             n_batches = 0
             lr_now = cfg.lr
+            interrupted_mid_epoch = False
 
-            for s0 in range(0, n_dec, cfg.batch_size):
-                idx = perm[s0 : s0 + cfg.batch_size]
-                lr_now = _compute_reanalyze_lr(opt_step, total_opt_steps, cfg.lr)
-                for pg in optimizer.param_groups:
-                    pg["lr"] = lr_now
-                opt_step += 1
+            if use_streaming:
+                chunks = epoch_chunks[epoch - 1]
+                c_start = resume_chunk_idx if (resume_epoch == epoch and resume_chunk_idx > 0) else 0
+                for ci in range(c_start, len(chunks)):
+                    ch_paths = chunks[ci]
+                    ch_dec, ch_aft = _load_shard_chunk(ch_paths, plan.shard_counts)
+                    ch_rng = np.random.default_rng(int(cfg.seed) + epoch * 100003 + ci * 1009)
+                    nb, lr_now = _run_chunk_batches(ch_dec, ch_aft, ch_rng, acc_loss)
+                    n_batches += nb
+                    del ch_dec, ch_aft
 
-                obs = {k: torch.from_numpy(tr_dec[f"dec_{k}"][idx]).to(device) for k in DEC_OBS_KEYS}
-                pi_s = torch.from_numpy(tr_dec["dec_pi_search"][idx]).to(device)
-                v_s = torch.from_numpy(tr_dec["dec_v_search"][idx]).to(device)
-                z_t = torch.from_numpy(tr_dec["dec_win_targets"][idx]).to(device)
-                sc_t = torch.from_numpy(tr_dec["dec_final_scores"][idx]).to(device)
-                cat_t = torch.from_numpy(tr_dec["dec_final_cat_scores"][idx]).to(device)
-                cb_t = torch.from_numpy(tr_dec["dec_final_cubes"][idx]).to(device)
-                tr_t = torch.from_numpy(tr_dec["dec_turns_left"][idx]).to(device)
+                    if not _weights_are_finite(model):
+                        final_status = "failed_nonfinite"
+                        _write_state("failed_nonfinite", cur_epoch, error="non-finite model parameters detected")
+                        interrupted_mid_epoch = True
+                        break
 
-                optimizer.zero_grad(set_to_none=True)
-                with torch.amp.autocast(device.type, enabled=amp_enabled, dtype=amp_dtype):
-                    out = model(**obs, return_aux=True)
-                    prev_lp = None
-                    if prev_model is not None and cfg.beta_prev_kl > 0.0:
-                        with torch.no_grad():
-                            p_out = prev_model(**obs, return_aux=False)
-                        prev_lp = F.log_softmax(p_out["policy_logits"].to(torch.float32), dim=-1)
+                    next_ci = ci + 1
+                    has_more_chunks = next_ci < len(chunks)
+                    if has_more_chunks and (stop_requested or _wall_limit_hit()):
+                        final_status = (stop_reason or "sigterm_clean") if stop_requested else "wall_limit_clean"
+                        _save_latest(cur_epoch, res_epoch=epoch, res_chunk=next_ci)
+                        _write_state(final_status, cur_epoch)
+                        interrupted_mid_epoch = True
+                        break
+                    if (
+                        has_more_chunks
+                        and cfg.save_interval_sec > 0
+                        and (time.monotonic() - last_save_time) >= cfg.save_interval_sec
+                    ):
+                        _save_latest(cur_epoch, res_epoch=epoch, res_chunk=next_ci)
+                        _write_state("running", cur_epoch)
+                resume_epoch = 0
+                resume_chunk_idx = 0
+            else:
+                ep_rng = np.random.default_rng(int(cfg.seed) + epoch * 100003)
+                nb, lr_now = _run_chunk_batches(tr_dec, tr_aft, ep_rng, acc_loss)
+                n_batches += nb
 
-                pi_ce, _kl_s, prev_kl = _policy_distill_metrics(
-                    out["policy_logits"], pi_s, obs["action_mask"], prev_lp
-                )
-                v_targ = _blend_value_targets(z_t, v_s, obs["active_seats"], cfg.alpha_z)
-                all_valid = torch.ones((idx.shape[0],), device=device, dtype=torch.bool)
-                v_dec_loss = masked_value_loss(
-                    out["v_dec_win"], v_targ, obs["active_seats"], sc_t, all_valid
-                )
-                pmf_dec_loss = masked_pmf_loss(
-                    out["pmf_dec"], sc_t, obs["active_seats"], all_valid
-                )
+            if interrupted_mid_epoch:
+                break
 
-                if n_aft > 0 and aft_perm is not None and aft_cursor < n_aft:
-                    a_idx = aft_perm[aft_cursor : aft_cursor + aft_mb_size]
-                    aft_cursor += aft_mb_size
-                    a_obs = {
-                        k: torch.from_numpy(tr_aft[f"aft_{k}"][a_idx]).to(device)
-                        for k in AFT_OBS_KEYS
-                    }
-                    a_z = torch.from_numpy(tr_aft["aft_win_targets"][a_idx]).to(device)
-                    a_sc = torch.from_numpy(tr_aft["aft_final_scores"][a_idx]).to(device)
-                    with torch.amp.autocast(device.type, enabled=amp_enabled, dtype=amp_dtype):
-                        a_out = model(**a_obs, action_mask=None, mask_illegal=False, return_aux=False)
-                    a_valid = torch.ones((a_idx.shape[0],), device=device, dtype=torch.bool)
-                    v_aft_loss = masked_value_loss(
-                        a_out["v_after_win"], a_z, a_obs["active_seats"], a_sc, a_valid
-                    )
-                    pmf_aft_loss = masked_pmf_loss(
-                        a_out["pmf_after"], a_sc, a_obs["active_seats"], a_valid
-                    )
-                else:
-                    v_aft_loss = torch.zeros((), device=device)
-                    pmf_aft_loss = torch.zeros((), device=device)
-
-                seat_idx = _seat_idx_tensor(device)
-                seat_w = (seat_idx < obs["active_seats"].long().unsqueeze(1)).to(torch.float32)
-                seat_denom = seat_w.sum().clamp_min(1.0)
-                cat_l = (
-                    (out["aux_cat_scores"].to(torch.float32) - cat_t / 50.0).pow(2).mean(dim=-1)
-                    * seat_w
-                ).sum() / seat_denom
-                cb_l = (
-                    (out["aux_final_cubes"].to(torch.float32) - cb_t / 20.0).pow(2) * seat_w
-                ).sum() / seat_denom
-                tr_l = (out["aux_turns_left"].to(torch.float32) - tr_t / 40.0).pow(2).mean()
-                aux_total = cfg.aux_cat_coef * cat_l + 0.05 * cb_l + 0.05 * tr_l
-                pmf_total = pmf_dec_loss + pmf_aft_loss
-
-                loss = (
-                    pi_ce
-                    + cfg.beta_prev_kl * prev_kl
-                    + cfg.vf_dec_coef * v_dec_loss
-                    + cfg.vf_after_coef * v_aft_loss
-                    + cfg.pmf_coef * pmf_total
-                    + aux_total
-                )
-
-                if use_scaler:
-                    scaler.scale(loss).backward()
-                    scaler.unscale_(optimizer)
-                    nn.utils.clip_grad_norm_(model.parameters(), cfg.max_grad_norm)
-                    scaler.step(optimizer)
-                    scaler.update()
-                else:
-                    loss.backward()
-                    nn.utils.clip_grad_norm_(model.parameters(), cfg.max_grad_norm)
-                    optimizer.step()
-
-                with torch.no_grad():
-                    acc_loss += loss.detach()
-                n_batches += 1
-
+            cur_epoch = epoch
             if not _weights_are_finite(model):
                 final_status = "failed_nonfinite"
                 _write_state("failed_nonfinite", epoch, error="non-finite model parameters detected")
                 break
 
-            val_stats = _eval_reanalyze_val(
-                model, prev_model, va_dec, va_aft, cfg, device, amp_enabled, amp_dtype
-            )
+            if use_streaming:
+                val_stats = _eval_reanalyze_val_stream(
+                    train_model,
+                    prev_eval_model,
+                    plan.val_paths,
+                    plan.shard_counts,
+                    cfg,
+                    device,
+                    amp_enabled,
+                    amp_dtype,
+                    use_cudagraphs=use_cudagraphs,
+                )
+            else:
+                val_stats = _eval_reanalyze_val(
+                    train_model,
+                    prev_eval_model,
+                    va_dec,
+                    va_aft,
+                    cfg,
+                    device,
+                    amp_enabled,
+                    amp_dtype,
+                    use_cudagraphs=use_cudagraphs,
+                )
+
             row: dict[str, Any] = {
                 "epoch": epoch,
+                "opt_step": int(opt_step),
                 "lr": lr_now,
                 "train_loss": float((acc_loss / max(1, n_batches)).item()),
                 **val_stats,
@@ -628,23 +1042,8 @@ def train_reanalyze(cfg: ReanalyzeConfig) -> dict[str, Any]:
             history.append(row)
             last_metrics = row
 
-            sd_cpu = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
-            ckpt_payload: dict[str, Any] = {
-                "preset": cfg.preset,
-                "global_step": 0,
-                "update_idx": 0,
-                "epoch": epoch,
-                "best_val_loss": min(best_val_loss, val_stats["val_loss"]),
-                "model": sd_cpu,
-                "ema_model": sd_cpu,
-                "optimizer": optimizer.state_dict(),
-                "scaler": scaler.state_dict(),
-            }
-            if prev_model is not None:
-                ckpt_payload["prev_model"] = {
-                    k: v.detach().cpu().clone() for k, v in prev_model.state_dict().items()
-                }
-            _atomic_torch_save(ckpt_payload, latest_pt)
+            new_best = min(best_val_loss, float(val_stats["val_loss"]))
+            sd_cpu = _save_latest(epoch, res_epoch=0, res_chunk=0, best_val=new_best)
 
             if val_stats["val_loss"] < best_val_loss:
                 best_val_loss = float(val_stats["val_loss"])
@@ -654,6 +1053,7 @@ def train_reanalyze(cfg: ReanalyzeConfig) -> dict[str, Any]:
                         "global_step": 0,
                         "update_idx": 0,
                         "epoch": epoch,
+                        "opt_step": int(opt_step),
                         "val_loss": best_val_loss,
                         "model": sd_cpu,
                         "ema_model": sd_cpu,
@@ -675,7 +1075,7 @@ def train_reanalyze(cfg: ReanalyzeConfig) -> dict[str, Any]:
             if stop_requested:
                 final_status = stop_reason or "sigterm_clean"
                 break
-            if cfg.max_wall_sec > 0 and (time.monotonic() - t_start) >= cfg.max_wall_sec:
+            if _wall_limit_hit():
                 final_status = "wall_limit_clean"
                 break
 
@@ -695,6 +1095,10 @@ def train_reanalyze(cfg: ReanalyzeConfig) -> dict[str, Any]:
     return {
         "status": final_status,
         "epoch": cur_epoch,
+        "opt_step": int(opt_step),
+        "total_opt_steps": int(total_opt_steps),
+        "streaming": bool(use_streaming),
+        "chunk_shards": int(cfg.chunk_shards),
         "best_val_loss": best_val_loss,
         "latest_pt": str(latest_pt),
         "best_reanalyze_pt": str(best_pt),
@@ -728,6 +1132,14 @@ def parse_args(argv: Sequence[str] | None = None) -> ReanalyzeConfig:
     p.add_argument("--max-grad-norm", type=float, default=0.5)
     p.add_argument("--device", default="auto")
     p.add_argument("--amp", action=argparse.BooleanOptionalAction, default=True)
+    p.add_argument("--compile", action="store_true", default=False)
+    p.add_argument(
+        "--compile-mode",
+        choices=["default", "reduce-overhead", "max-autotune-no-cudagraphs"],
+        default="default",
+    )
+    p.add_argument("--chunk-shards", type=int, default=16)
+    p.add_argument("--save-interval-sec", type=float, default=0.0)
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--max-wall-sec", type=float, default=0.0)
     a = p.parse_args(argv)
@@ -751,6 +1163,10 @@ def parse_args(argv: Sequence[str] | None = None) -> ReanalyzeConfig:
         max_grad_norm=a.max_grad_norm,
         device=a.device,
         amp=a.amp,
+        compile=a.compile,
+        compile_mode=a.compile_mode,
+        chunk_shards=a.chunk_shards,
+        save_interval_sec=a.save_interval_sec,
         seed=a.seed,
         max_wall_sec=a.max_wall_sec,
     )

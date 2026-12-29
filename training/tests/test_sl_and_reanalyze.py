@@ -13,7 +13,17 @@ import torch
 import harmonies_py as hp
 from training.generate_reanalyze_shards import ShardGenConfig, generate_reanalyze_shards
 from training.model import HarmoniesNet
-from training.reanalyze import ReanalyzeConfig, train_reanalyze
+from training.reanalyze import (
+    ReanalyzeConfig,
+    _eval_reanalyze_val,
+    _eval_reanalyze_val_stream,
+    _inspect_npz_counts,
+    _load_shard_chunk,
+    _strip_orig_mod_prefix,
+    parse_args as parse_reanalyze_args,
+    plan_shard_split,
+    train_reanalyze,
+)
 from training.train_ppo import (
     TrainConfig,
     _atomic_export_hrm1,
@@ -602,3 +612,230 @@ def test_macro_search_arena_and_reanalyze_schema_parity(tmp_path: Path) -> None:
     assert re_res["status"] == "completed"
     assert len(re_res["history"]) == 1
     assert math.isfinite(float(re_res["history"][0]["val_kl_to_search"]))
+
+
+def test_reanalyze_streaming_multishard_parity_resume_and_compile_strip(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 1. Generate 6 independent shards (1 game each, fast CPU search).
+    model = HarmoniesNet("base")
+    w_hrm1 = tmp_path / "seed.hrm1"
+    w_pt = tmp_path / "seed.pt"
+    _atomic_export_hrm1(model, w_hrm1)
+    torch.save({"preset": "base", "model": model.state_dict()}, w_pt)
+
+    shards_dir = tmp_path / "multi_shards"
+    gen = generate_reanalyze_shards(
+        ShardGenConfig(
+            weights=str(w_hrm1),
+            output_dir=str(shards_dir),
+            num_games=6,
+            num_shards=6,
+            seed=505,
+            sims=8,
+            num_worlds=1,
+            threads=2,
+            tag="stream_t",
+            resume=False,
+        )
+    )
+    assert gen["status"] == "completed"
+    assert gen["completed_shards"] == 6
+
+    # 2. Verify header-only metadata scan and zero-leakage shard split.
+    plan = plan_shard_split(shards_dir, val_frac=0.2, seed=42)
+    assert plan.shard_level_split is True
+    assert len(plan.train_paths) == 5
+    assert len(plan.val_paths) == 1
+    assert set(plan.train_paths).isdisjoint(set(plan.val_paths))
+    for p, (nd, na) in plan.shard_counts.items():
+        with np.load(p, allow_pickle=False) as d:
+            assert nd == int(d["dec_hero_hex"].shape[0])
+            assert na == int(d["aft_hero_hex"].shape[0])
+        assert _inspect_npz_counts(p) == (nd, na)
+
+    plan_noval = plan_shard_split(shards_dir, val_frac=0.0, seed=42)
+    assert plan_noval.shard_level_split is True
+    assert plan_noval.train_paths == plan_noval.val_paths
+
+    # Verify chunk-size-invariant streamed validation matches full-RAM validation.
+    plan_2val = plan_shard_split(shards_dir, val_frac=0.34, seed=42)
+    assert len(plan_2val.val_paths) == 2
+    val_dec_full, val_aft_full = _load_shard_chunk(plan_2val.val_paths, plan_2val.shard_counts)
+    val_cfg = ReanalyzeConfig(shards_dir=str(shards_dir), batch_size=16, chunk_shards=1, device="cpu", amp=False)
+    v_full = _eval_reanalyze_val(
+        model, None, val_dec_full, val_aft_full, val_cfg, torch.device("cpu"), False, torch.float32
+    )
+    v_stream = _eval_reanalyze_val_stream(
+        model, None, plan_2val.val_paths, plan_2val.shard_counts, val_cfg, torch.device("cpu"), False, torch.float32
+    )
+    for key in ("val_pi_ce", "val_kl_to_search", "val_prev_kl"):
+        assert math.isclose(v_full[key], v_stream[key], rel_tol=1e-5, abs_tol=1e-5), f"mismatch on {key}"
+    for key in ("val_loss", "val_v_dec", "val_v_after", "val_pmf"):
+        assert math.isclose(v_full[key], v_stream[key], rel_tol=1e-2, abs_tol=1e-3), f"mismatch on {key}"
+
+    # 3. Streaming (chunk_shards=2) vs legacy full-RAM (chunk_shards=0) parity.
+    out_stream = tmp_path / "run_stream"
+    res_stream = train_reanalyze(
+        ReanalyzeConfig(
+            shards_dir=str(shards_dir),
+            init_checkpoint=str(w_pt),
+            preset="base",
+            out_dir=str(out_stream),
+            epochs=2,
+            batch_size=16,
+            lr=1e-4,
+            val_frac=0.2,
+            chunk_shards=2,
+            device="cpu",
+            amp=False,
+            seed=42,
+        )
+    )
+    assert res_stream["status"] == "completed"
+    assert res_stream["streaming"] is True
+    assert res_stream["opt_step"] == res_stream["total_opt_steps"]
+    assert len(res_stream["history"]) == 2
+    assert math.isfinite(float(res_stream["best_val_loss"]))
+    assert (out_stream / "best_reanalyze.hrm1").is_file()
+
+    out_full = tmp_path / "run_full"
+    res_full = train_reanalyze(
+        ReanalyzeConfig(
+            shards_dir=str(shards_dir),
+            init_checkpoint=str(w_pt),
+            preset="base",
+            out_dir=str(out_full),
+            epochs=2,
+            batch_size=16,
+            lr=1e-4,
+            val_frac=0.2,
+            chunk_shards=0,
+            device="cpu",
+            amp=False,
+            seed=42,
+        )
+    )
+    assert res_full["status"] == "completed"
+    assert res_full["streaming"] is False
+    assert res_full["opt_step"] == res_full["total_opt_steps"]
+    assert math.isfinite(float(res_full["best_val_loss"]))
+
+    # Verify exported streaming .hrm1 loads and executes in Rust Arena.
+    stream_bytes = (out_stream / "best_reanalyze.hrm1").read_bytes()
+    arena = hp.rust_arena_eval(
+        hero_spec="nn:bytes",
+        opp_spec="greedy",
+        config_name="2p-arena",
+        num_seeds=1,
+        base_seed=71,
+        hero_weights_bytes=stream_bytes,
+    )
+    assert math.isfinite(float(arena["hero_win_rate"]))
+
+    # 4. Mid-epoch wall-limit clean exit + exact chunk resume continuity.
+    real_monotonic = time.monotonic
+    t0 = real_monotonic()
+    clock = {"n": 0}
+
+    def _fake_monotonic() -> float:
+        clock["n"] += 1
+        # Allow init + epoch 1 chunk 0, then trip max_wall_sec right after chunk 0.
+        if clock["n"] <= 3:
+            return t0 + 0.1 * clock["n"]
+        return t0 + 999.0
+
+    monkeypatch.setattr("training.reanalyze.time.monotonic", _fake_monotonic)
+    out_resume = tmp_path / "run_resume"
+    res_part1 = train_reanalyze(
+        ReanalyzeConfig(
+            shards_dir=str(shards_dir),
+            init_checkpoint=str(w_pt),
+            preset="base",
+            out_dir=str(out_resume),
+            epochs=2,
+            batch_size=16,
+            lr=1e-4,
+            val_frac=0.2,
+            chunk_shards=2,
+            max_wall_sec=10.0,
+            device="cpu",
+            amp=False,
+            seed=42,
+        )
+    )
+    assert res_part1["status"] == "wall_limit_clean"
+    assert res_part1["epoch"] == 0
+    ckpt_mid = torch.load(out_resume / "latest.pt", map_location="cpu", weights_only=False)
+    assert ckpt_mid["resume_epoch"] == 1
+    assert ckpt_mid["resume_chunk_idx"] == 1
+    assert ckpt_mid["opt_step"] == res_part1["opt_step"] and ckpt_mid["opt_step"] > 0
+
+    monkeypatch.setattr("training.reanalyze.time.monotonic", real_monotonic)
+    res_part2 = train_reanalyze(
+        ReanalyzeConfig(
+            shards_dir=str(shards_dir),
+            resume=str(out_resume),
+            preset="base",
+            out_dir=str(out_resume),
+            epochs=2,
+            batch_size=16,
+            lr=1e-4,
+            val_frac=0.2,
+            chunk_shards=2,
+            max_wall_sec=0.0,
+            device="cpu",
+            amp=False,
+            seed=42,
+        )
+    )
+    assert res_part2["status"] == "completed"
+    assert res_part2["epoch"] == 2
+    assert res_part2["opt_step"] == res_stream["total_opt_steps"]
+    assert (out_resume / "best_reanalyze.hrm1").is_file()
+
+    # 5. Verify _orig_mod. prefix stripping and CLI flags (--chunk-shards, --compile, --compile-mode).
+    prefixed_sd = {f"_orig_mod.{k}": v for k, v in model.state_dict().items()}
+    assert all(k.startswith("_orig_mod.") for k in prefixed_sd)
+    assert not any(k.startswith("_orig_mod.") for k in _strip_orig_mod_prefix(prefixed_sd))
+    w_prefixed = tmp_path / "prefixed.pt"
+    torch.save({"preset": "base", "model": prefixed_sd}, w_prefixed)
+    out_strip = tmp_path / "run_strip"
+    res_strip = train_reanalyze(
+        ReanalyzeConfig(
+            shards_dir=str(shards_dir),
+            init_checkpoint=str(w_prefixed),
+            preset="base",
+            out_dir=str(out_strip),
+            epochs=1,
+            batch_size=32,
+            val_frac=0.2,
+            chunk_shards=3,
+            compile=True,  # safely ignored on CPU
+            compile_mode="default",
+            device="cpu",
+            amp=False,
+            seed=42,
+        )
+    )
+    assert res_strip["status"] == "completed"
+    best_ckpt = torch.load(out_strip / "best_reanalyze.pt", map_location="cpu", weights_only=False)
+    assert not any(k.startswith("_orig_mod.") for k in best_ckpt["model"])
+
+    parsed = parse_reanalyze_args(
+        [
+            "--shards-dir",
+            str(shards_dir),
+            "--chunk-shards",
+            "8",
+            "--compile",
+            "--compile-mode",
+            "reduce-overhead",
+            "--save-interval-sec",
+            "300",
+        ]
+    )
+    assert parsed.chunk_shards == 8
+    assert parsed.compile is True
+    assert parsed.compile_mode == "reduce-overhead"
+    assert math.isclose(parsed.save_interval_sec, 300.0)
