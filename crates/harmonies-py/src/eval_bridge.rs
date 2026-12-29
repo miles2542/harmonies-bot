@@ -2154,14 +2154,14 @@ fn run_single_macro_reanalyze_game(
     min_new_sims = 0,
     use_int8 = true,
     search_mode = "micro",
-    macro_eval_budget = 350,
+    macro_eval_budget = 450,
     macro_w_root = 8,
-    macro_k_root = 24,
+    macro_k_root = 18,
     macro_w_d1 = 2,
-    macro_k_d1 = 6,
+    macro_k_d1 = 5,
     macro_w_deep = 2,
     macro_k_deep = 4,
-    macro_r_max = 3,
+    macro_r_max = 2,
 ))]
 #[allow(clippy::too_many_arguments)]
 pub fn rust_generate_reanalyze_batch<'py>(

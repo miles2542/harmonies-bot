@@ -148,13 +148,13 @@ impl MacroSearchConfig {
 
     pub const fn reanalyze_std() -> Self {
         Self {
-            eval_budget: 350,
-            max_sims: 700,
+            eval_budget: 450,
+            max_sims: 900,
             num_worlds: 1,
             w_root: 8,
-            k_root: 24,
+            k_root: 18,
             w_int_d1: 2,
-            k_int_d1: 6,
+            k_int_d1: 5,
             w_int_deep: 2,
             k_int_deep: 4,
             conf_prune_d1: 0.90,
@@ -162,8 +162,8 @@ impl MacroSearchConfig {
             tau_macro: 1.5,
             c_puct: 1.5,
             c_scale: 50.0,
-            max_refill_children: 3,
-            refill_pw_c: 0.65,
+            max_refill_children: 2,
+            refill_pw_c: 0.50,
             refill_pw_alpha: 0.45,
             stratify_holes_ply1: 0,
             add_gumbel_noise: false,
@@ -173,8 +173,8 @@ impl MacroSearchConfig {
 
     pub const fn live_fast_2s() -> Self {
         Self {
-            eval_budget: 2800,
-            max_sims: 5600,
+            eval_budget: 2500,
+            max_sims: 5000,
             num_worlds: 1,
             w_root: 12,
             k_root: 24,
@@ -188,7 +188,7 @@ impl MacroSearchConfig {
             c_puct: 1.5,
             c_scale: 50.0,
             max_refill_children: 4,
-            refill_pw_c: 0.65,
+            refill_pw_c: 0.55,
             refill_pw_alpha: 0.45,
             stratify_holes_ply1: 0,
             add_gumbel_noise: false,
@@ -1346,6 +1346,7 @@ impl MacroSearchSession {
         let mut turn_depth = 0u8;
 
         let leaf_v = loop {
+            turn_depth = turn_depth.max(self.nodes[cur as usize].depth_turns);
             let kind = self.nodes[cur as usize].kind;
             match kind {
                 MacroNodeKind::Terminal => {
@@ -1428,9 +1429,6 @@ impl MacroSearchSession {
                     cur = self.materialize_edge_child(cur, ei);
                 }
                 MacroNodeKind::TurnStart => {
-                    if cur != 0 {
-                        turn_depth = self.nodes[cur as usize].depth_turns;
-                    }
                     if !self.nodes[cur as usize].evaluated {
                         let st = self.nodes[cur as usize].state;
                         let (v, _) = self.eval_decision_cached(&st, net, false);

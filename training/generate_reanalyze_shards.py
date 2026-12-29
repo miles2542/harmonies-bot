@@ -122,14 +122,14 @@ class ShardGenConfig:
     mode_mix: dict[str, Any] | None = None
     threads: int = 0
     search_mode: str = "micro"
-    macro_eval_budget: int = 350
+    macro_eval_budget: int = 450
     macro_w_root: int = 8
-    macro_k_root: int = 24
+    macro_k_root: int = 18
     macro_w_d1: int = 2
-    macro_k_d1: int = 6
+    macro_k_d1: int = 5
     macro_w_deep: int = 2
     macro_k_deep: int = 4
-    macro_r_max: int = 3
+    macro_r_max: int = 2
     tag: str = "reanalyze"
     max_wall_sec: float = 39600.0
     resume: bool = False
@@ -363,14 +363,14 @@ def parse_args(argv: Sequence[str] | None = None) -> ShardGenConfig:
     p.add_argument("--temperature", type=float, default=1.0)
     p.add_argument("--temp-drop-turn", type=int, default=12)
     p.add_argument("--search-mode", choices=("micro", "macro"), default="micro")
-    p.add_argument("--macro-eval-budget", type=int, default=350)
+    p.add_argument("--macro-eval-budget", type=int, default=450)
     p.add_argument("--macro-w-root", type=int, default=8)
-    p.add_argument("--macro-k-root", type=int, default=24)
+    p.add_argument("--macro-k-root", type=int, default=18)
     p.add_argument("--macro-w-d1", type=int, default=2)
-    p.add_argument("--macro-k-d1", type=int, default=6)
+    p.add_argument("--macro-k-d1", type=int, default=5)
     p.add_argument("--macro-w-deep", type=int, default=2)
     p.add_argument("--macro-k-deep", type=int, default=4)
-    p.add_argument("--macro-r-max", type=int, default=3)
+    p.add_argument("--macro-r-max", type=int, default=2)
     p.add_argument("--mode-mix-json", default="")
     p.add_argument("--threads", type=int, default=0)
     p.add_argument("--tag", default="reanalyze")
