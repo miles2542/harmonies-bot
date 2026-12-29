@@ -6,6 +6,7 @@ import json
 import math
 import os
 import random
+import shutil
 import signal
 import threading
 import time
@@ -192,6 +193,19 @@ def compute_wsd_lr(
         cosine = 0.5 * (1.0 + math.cos(math.pi * progress))
         return base_lr * (min_lr_frac + (1.0 - min_lr_frac) * cosine)
     raise ValueError(f"unknown decay_mode '{decay_mode}' (expected 'hold' or 'cooldown')")
+
+
+def _cooldown_start_step(
+    total_steps: int,
+    warmup_frac: float,
+    decay_mode: str,
+    cooldown_steps: int,
+) -> int | None:
+    if decay_mode != "cooldown" or int(cooldown_steps) <= 0:
+        return None
+    total = max(1, int(total_steps))
+    warmup_steps = max(1, int(round(total * warmup_frac)))
+    return max(warmup_steps, total - int(cooldown_steps))
 
 
 def compute_masked_ppo_policy_loss(
@@ -837,6 +851,7 @@ class TrainConfig:
     decay_mode: str = "hold"
     cooldown_steps: int = 0
     min_lr_frac: float = 0.05
+    best_after_cooldown: bool = True
     gamma: float = 1.0
     gae_lambda: float = 0.95
     lambda_refill: float = 0.65
@@ -1114,6 +1129,10 @@ def train_ppo(cfg: TrainConfig) -> dict[str, Any]:
     global_step = 0
     update_idx = 0
     best_metric: float | None = None
+    best_metric_reset_for_cooldown = False
+    cooldown_start = _cooldown_start_step(
+        cfg.total_steps, cfg.warmup_frac, cfg.decay_mode, cfg.cooldown_steps
+    )
     pool = PfspPool()
     pool_loaded = False
     pool_dirty = False
@@ -1138,6 +1157,7 @@ def train_ppo(cfg: TrainConfig) -> dict[str, Any]:
         update_idx = int(ckpt.get("update_idx", 0))
         if ckpt.get("best_metric") is not None:
             best_metric = float(ckpt["best_metric"])
+        best_metric_reset_for_cooldown = bool(ckpt.get("best_metric_reset_for_cooldown", False))
         if cfg.pfsp and resume_pfsp_path.exists():
             pool_data = torch.load(resume_pfsp_path, map_location="cpu", weights_only=False)
             pool.load_state_dict_f16(pool_data)
@@ -1391,6 +1411,7 @@ def train_ppo(cfg: TrainConfig) -> dict[str, Any]:
                 "scaler": scaler.state_dict(),
                 "seed": int(cfg.seed),
                 "best_metric": best_metric,
+                "best_metric_reset_for_cooldown": bool(best_metric_reset_for_cooldown),
             },
             latest_pt,
         )
@@ -2254,6 +2275,25 @@ def train_ppo(cfg: TrainConfig) -> dict[str, Any]:
                     next_milestone_step += cfg.milestone_interval_steps
 
             stopping_now = stop_requested or _wall_limit_hit()
+            if (
+                cfg.best_after_cooldown
+                and cooldown_start is not None
+                and not best_metric_reset_for_cooldown
+                and global_step >= cooldown_start
+            ):
+                prev_best = best_metric
+                best_metric_reset_for_cooldown = True
+                if best_hrm1.exists():
+                    pre_cool_path = out_dir / "best_pre_cooldown.hrm1"
+                    tmp_pre = pre_cool_path.with_suffix(".hrm1.tmp")
+                    shutil.copy2(best_hrm1, tmp_pre)
+                    os.replace(tmp_pre, pre_cool_path)
+                best_metric = None
+                print(
+                    f"[cooldown step={global_step}] entered WSD cooldown (start={cooldown_start}); "
+                    f"reset best_metric (prev={prev_best}) so best.hrm1 selects from post-cooldown checkpoints.",
+                    flush=True,
+                )
             did_eval = False
             if (
                 not stopping_now
@@ -2400,6 +2440,7 @@ def parse_args(argv: list[str] | None = None) -> TrainConfig:
     p.add_argument("--decay-mode", choices=["hold", "cooldown"], default="hold")
     p.add_argument("--cooldown-steps", type=int, default=0)
     p.add_argument("--min-lr-frac", type=float, default=0.05)
+    p.add_argument("--best-after-cooldown", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--lambda-refill", type=float, default=0.65)
     p.add_argument("--lambda-round", type=float, default=0.85)
     p.add_argument("--sl-anchor-checkpoint", default="")
@@ -2440,6 +2481,7 @@ def parse_args(argv: list[str] | None = None) -> TrainConfig:
         decay_mode=a.decay_mode,
         cooldown_steps=a.cooldown_steps,
         min_lr_frac=a.min_lr_frac,
+        best_after_cooldown=a.best_after_cooldown,
         lambda_refill=a.lambda_refill,
         lambda_round=a.lambda_round,
         sl_anchor_checkpoint=a.sl_anchor_checkpoint,
