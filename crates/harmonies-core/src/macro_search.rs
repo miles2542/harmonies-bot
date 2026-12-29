@@ -173,8 +173,8 @@ impl MacroSearchConfig {
 
     pub const fn live_fast_2s() -> Self {
         Self {
-            eval_budget: 2500,
-            max_sims: 5000,
+            eval_budget: 2250,
+            max_sims: 4500,
             num_worlds: 1,
             w_root: 12,
             k_root: 24,
@@ -1248,8 +1248,17 @@ impl MacroSearchSession {
             }
             MacroNodeKind::TurnStart => {
                 let st = self.nodes[0].state;
-                let w = (self.cfg.w_root as usize).max(1);
-                let k = (self.cfg.k_root as usize).max(1);
+                let (w, k) = if st.config.num_players >= 3 {
+                    (
+                        (self.cfg.w_root as usize).max(10),
+                        (self.cfg.k_root as usize).max(24),
+                    )
+                } else {
+                    (
+                        (self.cfg.w_root as usize).max(1),
+                        (self.cfg.k_root as usize).max(1),
+                    )
+                };
                 let strat = self.cfg.stratify_holes_ply1;
                 let root_v = self.run_turn_beam(st, w, k, 1.1, strat, true, net);
                 self.commit_edges_to_node(0, root_v, true);
@@ -1376,9 +1385,14 @@ impl MacroSearchSession {
                     }
 
                     let visits = self.nodes[cur as usize].visits;
+                    let max_refill = if self.root_state.config.num_players >= 3 {
+                        self.cfg.max_refill_children.max(3)
+                    } else {
+                        self.cfg.max_refill_children
+                    };
                     let k_allowed = refill_k_allowed(
                         visits,
-                        self.cfg.max_refill_children,
+                        max_refill,
                         self.cfg.refill_pw_c,
                         self.cfg.refill_pw_alpha,
                     )
@@ -1443,7 +1457,11 @@ impl MacroSearchSession {
                     if !self.nodes[cur as usize].expanded {
                         let st = self.nodes[cur as usize].state;
                         let depth = self.nodes[cur as usize].depth_turns;
-                        let (w, k, cp) = if depth <= 1 {
+                        let (w, k, cp) = if self.root_state.config.num_players >= 3
+                            && self.cfg.eval_budget <= 1000
+                        {
+                            (1usize, 1usize, self.cfg.conf_prune_deep)
+                        } else if depth <= 1 {
                             (
                                 (self.cfg.w_int_d1 as usize).max(1),
                                 (self.cfg.k_int_d1 as usize).max(1),
