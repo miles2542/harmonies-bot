@@ -121,6 +121,15 @@ class ShardGenConfig:
     temp_drop_turn: int = 12
     mode_mix: dict[str, Any] | None = None
     threads: int = 0
+    search_mode: str = "micro"
+    macro_eval_budget: int = 350
+    macro_w_root: int = 8
+    macro_k_root: int = 24
+    macro_w_d1: int = 2
+    macro_k_d1: int = 6
+    macro_w_deep: int = 2
+    macro_k_deep: int = 4
+    macro_r_max: int = 3
     tag: str = "reanalyze"
     max_wall_sec: float = 39600.0
     resume: bool = False
@@ -178,6 +187,15 @@ def generate_reanalyze_shards(cfg: ShardGenConfig) -> dict[str, Any]:
                 "c_scale": float(cfg.c_scale),
                 "temperature": float(cfg.temperature),
                 "temp_drop_turn": int(cfg.temp_drop_turn),
+                "search_mode": cfg.search_mode,
+                "macro_eval_budget": int(cfg.macro_eval_budget),
+                "macro_w_root": int(cfg.macro_w_root),
+                "macro_k_root": int(cfg.macro_k_root),
+                "macro_w_d1": int(cfg.macro_w_d1),
+                "macro_k_d1": int(cfg.macro_k_d1),
+                "macro_w_deep": int(cfg.macro_w_deep),
+                "macro_k_deep": int(cfg.macro_k_deep),
+                "macro_r_max": int(cfg.macro_r_max),
                 "target_shards": len(shard_counts),
                 "completed_shards": len(completed_shards),
                 "generated_shards": generated_shards,
@@ -240,6 +258,15 @@ def generate_reanalyze_shards(cfg: ShardGenConfig) -> dict[str, Any]:
                 temperature=cfg.temperature,
                 temp_drop_turn=cfg.temp_drop_turn,
                 num_threads=cfg.threads,
+                search_mode=cfg.search_mode,
+                macro_eval_budget=cfg.macro_eval_budget,
+                macro_w_root=cfg.macro_w_root,
+                macro_k_root=cfg.macro_k_root,
+                macro_w_d1=cfg.macro_w_d1,
+                macro_k_d1=cfg.macro_k_d1,
+                macro_w_deep=cfg.macro_w_deep,
+                macro_k_deep=cfg.macro_k_deep,
+                macro_r_max=cfg.macro_r_max,
             )
             dt = max(1e-6, time.monotonic() - t0)
 
@@ -335,6 +362,15 @@ def parse_args(argv: Sequence[str] | None = None) -> ShardGenConfig:
     )
     p.add_argument("--temperature", type=float, default=1.0)
     p.add_argument("--temp-drop-turn", type=int, default=12)
+    p.add_argument("--search-mode", choices=("micro", "macro"), default="micro")
+    p.add_argument("--macro-eval-budget", type=int, default=350)
+    p.add_argument("--macro-w-root", type=int, default=8)
+    p.add_argument("--macro-k-root", type=int, default=24)
+    p.add_argument("--macro-w-d1", type=int, default=2)
+    p.add_argument("--macro-k-d1", type=int, default=6)
+    p.add_argument("--macro-w-deep", type=int, default=2)
+    p.add_argument("--macro-k-deep", type=int, default=4)
+    p.add_argument("--macro-r-max", type=int, default=3)
     p.add_argument("--mode-mix-json", default="")
     p.add_argument("--threads", type=int, default=0)
     p.add_argument("--tag", default="reanalyze")
@@ -358,6 +394,15 @@ def parse_args(argv: Sequence[str] | None = None) -> ShardGenConfig:
         add_gumbel_noise=a.add_gumbel_noise,
         temperature=a.temperature,
         temp_drop_turn=a.temp_drop_turn,
+        search_mode=a.search_mode,
+        macro_eval_budget=a.macro_eval_budget,
+        macro_w_root=a.macro_w_root,
+        macro_k_root=a.macro_k_root,
+        macro_w_d1=a.macro_w_d1,
+        macro_k_d1=a.macro_k_d1,
+        macro_w_deep=a.macro_w_deep,
+        macro_k_deep=a.macro_k_deep,
+        macro_r_max=a.macro_r_max,
         mode_mix=mode_mix,
         threads=a.threads,
         tag=a.tag,
