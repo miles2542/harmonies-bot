@@ -10,9 +10,9 @@ use std::time::Instant;
 use harmonies_core::{
     coord_to_idx, encode_obs_into, encode_obs_v1_into, run_crn_arena, ActiveCard, ArenaConfig,
     Board, BoardSide,
-    Bot, GameConfig, GameState, GreedyTurnBot, HarmoniesNet, Hrm1Config, NnOutput, NnPolicyBot,
-    ObsV1, Phase, RandomBot, Rng, SearchBot, SearchConfig, SearchSession, StackState, CARDS,
-    NUM_CARDS,
+    Bot, GameConfig, GameState, GreedyTurnBot, HarmoniesNet, Hrm1Config, MacroSearchBot,
+    MacroSearchConfig, NnOutput, NnPolicyBot, ObsV1, Phase, RandomBot, Rng, SearchBot,
+    SearchConfig, SearchSession, StackState, CARDS, NUM_CARDS,
 };
 use serde::Deserialize;
 
@@ -582,6 +582,7 @@ enum ParsedBotSpec {
     Greedy,
     Nn(HarmoniesNet),
     Search(HarmoniesNet, SearchConfig),
+    Macro(HarmoniesNet, MacroSearchConfig),
 }
 
 fn parse_bot_spec(spec: &str) -> Result<ParsedBotSpec, String> {
@@ -651,8 +652,81 @@ fn parse_bot_spec(spec: &str) -> Result<ParsedBotSpec, String> {
             cfg,
         ));
     }
+    if let Some(rest) = spec.strip_prefix("macro:") {
+        let mut cfg = MacroSearchConfig::reanalyze_std();
+        let mut use_int8 = false;
+        let mut path_parts: Vec<&str> = Vec::new();
+        for part in rest.split(':') {
+            if let Some(v) = part.strip_prefix("preset=") {
+                cfg = match v {
+                    "reanalyze_fast" => MacroSearchConfig::reanalyze_fast(),
+                    "reanalyze_std" => MacroSearchConfig::reanalyze_std(),
+                    "live_2s" | "live_fast_2s" => MacroSearchConfig::live_fast_2s(),
+                    "live_5s" | "live_fast_5s" => MacroSearchConfig::live_fast_5s(),
+                    "live_15s" | "live_deep_15s" => MacroSearchConfig::live_deep_15s(),
+                    "live_45s" | "live_deep_45s" => MacroSearchConfig::live_deep_45s(),
+                    _ => return Err(format!("invalid preset='{v}' in '{spec}'")),
+                };
+            } else if let Some(v) = part.strip_prefix("evals=") {
+                let evals = v
+                    .parse::<u32>()
+                    .map_err(|_| format!("invalid evals='{v}' in '{spec}'"))?;
+                cfg.eval_budget = evals;
+                cfg.max_sims = evals.saturating_mul(2);
+            } else if let Some(v) = part.strip_prefix("w_root=") {
+                cfg.w_root = v
+                    .parse::<u8>()
+                    .map_err(|_| format!("invalid w_root='{v}' in '{spec}'"))?;
+            } else if let Some(v) = part.strip_prefix("k_root=") {
+                cfg.k_root = v
+                    .parse::<u8>()
+                    .map_err(|_| format!("invalid k_root='{v}' in '{spec}'"))?;
+            } else if let Some(v) = part.strip_prefix("w_d1=") {
+                cfg.w_int_d1 = v
+                    .parse::<u8>()
+                    .map_err(|_| format!("invalid w_d1='{v}' in '{spec}'"))?;
+            } else if let Some(v) = part.strip_prefix("k_d1=") {
+                cfg.k_int_d1 = v
+                    .parse::<u8>()
+                    .map_err(|_| format!("invalid k_d1='{v}' in '{spec}'"))?;
+            } else if let Some(v) = part.strip_prefix("w_deep=") {
+                cfg.w_int_deep = v
+                    .parse::<u8>()
+                    .map_err(|_| format!("invalid w_deep='{v}' in '{spec}'"))?;
+            } else if let Some(v) = part.strip_prefix("k_deep=") {
+                cfg.k_int_deep = v
+                    .parse::<u8>()
+                    .map_err(|_| format!("invalid k_deep='{v}' in '{spec}'"))?;
+            } else if let Some(v) = part.strip_prefix("tau=") {
+                cfg.tau_macro = v
+                    .parse::<f32>()
+                    .map_err(|_| format!("invalid tau='{v}' in '{spec}'"))?;
+            } else if let Some(v) = part.strip_prefix("r_max=") {
+                cfg.max_refill_children = v
+                    .parse::<u8>()
+                    .map_err(|_| format!("invalid r_max='{v}' in '{spec}'"))?;
+            } else if let Some(v) = part.strip_prefix("strat=") {
+                cfg.stratify_holes_ply1 = v
+                    .parse::<u8>()
+                    .map_err(|_| format!("invalid strat='{v}' in '{spec}'"))?;
+            } else if let Some(v) = part.strip_prefix("int8=") {
+                use_int8 = match v {
+                    "1" | "true" => true,
+                    "0" | "false" => false,
+                    _ => return Err(format!("invalid int8='{v}' in '{spec}'")),
+                };
+            } else {
+                path_parts.push(part);
+            }
+        }
+        let model_path = path_parts.join(":");
+        return Ok(ParsedBotSpec::Macro(
+            load_model_spec(&model_path)?.with_int8(use_int8),
+            cfg,
+        ));
+    }
     Err(format!(
-        "unknown bot spec '{spec}' (expected random | greedy | nn:<path> | search:<path>[:sims=64][:worlds=1][:c_puct=1.5])"
+        "unknown bot spec '{spec}' (expected random | greedy | nn:<path> | search:<path>[:sims=64] | macro:<path>[:evals=350])"
     ))
 }
 
@@ -679,6 +753,9 @@ fn instantiate_bot<'a>(spec: &'a ParsedBotSpec) -> OwnedBot<'a> {
         },
         ParsedBotSpec::Search(net, cfg) => OwnedBot {
             inner: Box::new(SearchBot::new(net, *cfg)),
+        },
+        ParsedBotSpec::Macro(net, cfg) => OwnedBot {
+            inner: Box::new(MacroSearchBot::new(net, *cfg)),
         },
     }
 }

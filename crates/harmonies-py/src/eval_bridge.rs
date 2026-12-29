@@ -6,7 +6,8 @@ use crate::vec_env::{write_cat_row, ModeMix};
 use harmonies_core::{
     coord_to_idx, encode_obs_into, encode_obs_into_version, finalize_arena_result, get_card,
     run_crn_seed, Action, ActiveCard, BoardSide, Bot, Color, GameConfig, GameState, GreedyTurnBot,
-    HarmoniesNet, Hrm1Config, NnOutput, NnPolicyBot, ObsV1, Phase, RandomBot, Rng, SearchBot,
+    HarmoniesNet, Hrm1Config, MacroSearchBot, MacroSearchConfig, MacroSearchSession, NnOutput,
+    NnPolicyBot, ObsV1, Phase, RandomBot, Rng, SearchBot,
     SearchConfig, SearchSession, DRAFT_RIVER_BASE, DRAFT_SANCTUARY_BASE, END_TURN_ACTION, NO_COLOR,
     NUM_ACTIONS, OBS_CARD_DIM, OBS_CARD_SLOTS, OBS_GLOBAL_DIM, OBS_HEX_COUNT, OBS_HEX_DIM,
     OBS_HOLE_COUNT, OBS_HOLE_DIM, OBS_OPP_ACTIVE_CARDS, OBS_OPP_COUNT, OBS_OPP_DIM, OBS_VERSION_V2,
@@ -60,6 +61,7 @@ enum ArenaBotKind {
     Greedy,
     Nn(HarmoniesNet),
     Search(HarmoniesNet, SearchConfig),
+    Macro(HarmoniesNet, MacroSearchConfig),
 }
 
 fn parse_bot_spec(spec: &str, inline_bytes: Option<&[u8]>) -> PyResult<ArenaBotKind> {
@@ -131,8 +133,81 @@ fn parse_bot_spec(spec: &str, inline_bytes: Option<&[u8]>) -> PyResult<ArenaBotK
             cfg,
         ));
     }
+    if let Some(rest) = spec.strip_prefix("macro:") {
+        let mut cfg = MacroSearchConfig::reanalyze_std();
+        let mut use_int8 = false;
+        let mut path_parts: Vec<&str> = Vec::new();
+        for part in rest.split(':') {
+            if let Some(v) = part.strip_prefix("preset=") {
+                cfg = match v {
+                    "reanalyze_fast" => MacroSearchConfig::reanalyze_fast(),
+                    "reanalyze_std" => MacroSearchConfig::reanalyze_std(),
+                    "live_2s" | "live_fast_2s" => MacroSearchConfig::live_fast_2s(),
+                    "live_5s" | "live_fast_5s" => MacroSearchConfig::live_fast_5s(),
+                    "live_15s" | "live_deep_15s" => MacroSearchConfig::live_deep_15s(),
+                    "live_45s" | "live_deep_45s" => MacroSearchConfig::live_deep_45s(),
+                    _ => return Err(PyValueError::new_err(format!("invalid preset='{v}'"))),
+                };
+            } else if let Some(v) = part.strip_prefix("evals=") {
+                let evals = v
+                    .parse::<u32>()
+                    .map_err(|_| PyValueError::new_err(format!("invalid evals='{v}'")))?;
+                cfg.eval_budget = evals;
+                cfg.max_sims = evals.saturating_mul(2);
+            } else if let Some(v) = part.strip_prefix("w_root=") {
+                cfg.w_root = v
+                    .parse::<u8>()
+                    .map_err(|_| PyValueError::new_err(format!("invalid w_root='{v}'")))?;
+            } else if let Some(v) = part.strip_prefix("k_root=") {
+                cfg.k_root = v
+                    .parse::<u8>()
+                    .map_err(|_| PyValueError::new_err(format!("invalid k_root='{v}'")))?;
+            } else if let Some(v) = part.strip_prefix("w_d1=") {
+                cfg.w_int_d1 = v
+                    .parse::<u8>()
+                    .map_err(|_| PyValueError::new_err(format!("invalid w_d1='{v}'")))?;
+            } else if let Some(v) = part.strip_prefix("k_d1=") {
+                cfg.k_int_d1 = v
+                    .parse::<u8>()
+                    .map_err(|_| PyValueError::new_err(format!("invalid k_d1='{v}'")))?;
+            } else if let Some(v) = part.strip_prefix("w_deep=") {
+                cfg.w_int_deep = v
+                    .parse::<u8>()
+                    .map_err(|_| PyValueError::new_err(format!("invalid w_deep='{v}'")))?;
+            } else if let Some(v) = part.strip_prefix("k_deep=") {
+                cfg.k_int_deep = v
+                    .parse::<u8>()
+                    .map_err(|_| PyValueError::new_err(format!("invalid k_deep='{v}'")))?;
+            } else if let Some(v) = part.strip_prefix("tau=") {
+                cfg.tau_macro = v
+                    .parse::<f32>()
+                    .map_err(|_| PyValueError::new_err(format!("invalid tau='{v}'")))?;
+            } else if let Some(v) = part.strip_prefix("r_max=") {
+                cfg.max_refill_children = v
+                    .parse::<u8>()
+                    .map_err(|_| PyValueError::new_err(format!("invalid r_max='{v}'")))?;
+            } else if let Some(v) = part.strip_prefix("strat=") {
+                cfg.stratify_holes_ply1 = v
+                    .parse::<u8>()
+                    .map_err(|_| PyValueError::new_err(format!("invalid strat='{v}'")))?;
+            } else if let Some(v) = part.strip_prefix("int8=") {
+                use_int8 = match v {
+                    "1" | "true" => true,
+                    "0" | "false" => false,
+                    _ => return Err(PyValueError::new_err(format!("invalid int8='{v}'"))),
+                };
+            } else {
+                path_parts.push(part);
+            }
+        }
+        let model_spec = path_parts.join(":");
+        return Ok(ArenaBotKind::Macro(
+            load_net_from_spec(&model_spec, inline_bytes)?.with_int8(use_int8),
+            cfg,
+        ));
+    }
     Err(PyValueError::new_err(format!(
-        "unknown bot spec '{spec}' (expected random | greedy | nn:<path|bytes> | search:<path|bytes>[:sims=N][:worlds=W])"
+        "unknown bot spec '{spec}' (expected random | greedy | nn:<path|bytes> | search:<path|bytes> | macro:<path|bytes>)"
     )))
 }
 
@@ -159,6 +234,9 @@ fn make_bot<'a>(kind: &'a ArenaBotKind) -> DynBot<'a> {
         },
         ArenaBotKind::Search(net, cfg) => DynBot {
             inner: Box::new(SearchBot::new(net, *cfg)),
+        },
+        ArenaBotKind::Macro(net, cfg) => DynBot {
+            inner: Box::new(MacroSearchBot::new(net, *cfg)),
         },
     }
 }
@@ -1901,6 +1979,159 @@ fn run_single_reanalyze_game(
     }
 }
 
+fn run_single_macro_reanalyze_game(
+    game_idx: usize,
+    base_seed: u64,
+    net: &HarmoniesNet,
+    mix: &ModeMix,
+    mcfg: MacroSearchConfig,
+    temperature: f32,
+    temp_drop_turn: u32,
+) -> ReanalyzeGameOut {
+    let game_seed = base_seed
+        .wrapping_add((game_idx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15))
+        ^ 0x517C_C1B7_2722_0A95;
+    let mut rng = Rng::new(game_seed);
+    let gcfg = mix.sample(&mut rng);
+    let np = gcfg.num_players as usize;
+    let mut st = GameState::new_game(gcfg, &mut rng);
+
+    let mut turn_idx: u32 = 0;
+    let mut step_counter: u64 = 0;
+    let mut decisions: Vec<ReanalyzeDecRec> = Vec::with_capacity(96);
+    let mut afterstates: Vec<ReanalyzeAftRec> = Vec::with_capacity(32);
+    let mut pi_entropy_sum = 0.0f64;
+    let mut session: Option<MacroSearchSession> = None;
+
+    while st.phase != Phase::GameOver {
+        if st.phase == Phase::AwaitingRefill {
+            let mut a_obs = ObsV1::zeroed();
+            encode_obs_into(&st, true, true, &mut a_obs);
+            afterstates.push(ReanalyzeAftRec {
+                obs: a_obs,
+                afterstate_seat: st.active_player,
+            });
+            turn_idx += 1;
+            st.apply_refill(&mut rng);
+            continue;
+        }
+
+        let legal = st.canonical_actions();
+        let legal_cnt = legal.count();
+        if legal_cnt == 0 {
+            break;
+        }
+        if legal_cnt == 1 {
+            if let Some(sole) = legal.iter().next() {
+                st.apply_action(sole);
+                continue;
+            }
+            break;
+        }
+
+        let turn_seed = game_seed ^ step_counter.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        step_counter += 1;
+
+        let sess = if let Some(ref mut s) = session {
+            s.reset_to(st, None, net, turn_seed);
+            s
+        } else {
+            session = Some(MacroSearchSession::new(st, net, mcfg, turn_seed));
+            session.as_mut().unwrap()
+        };
+        let _adv = sess.finish(net);
+
+        let greedy = turn_idx >= temp_drop_turn || temperature <= 1e-4;
+        let chosen_k = sess.sample_root_turn(temperature, greedy, &mut rng);
+        let chosen_seq = sess.edge_seq(chosen_k);
+        if chosen_seq.is_empty() {
+            let fallback = legal.iter().next().unwrap();
+            st.apply_action(fallback);
+            continue;
+        }
+
+        for &act in chosen_seq.as_slice() {
+            if st.phase == Phase::GameOver || st.phase == Phase::AwaitingRefill {
+                break;
+            }
+            let step_legal = st.canonical_actions();
+            if step_legal.count() <= 1 || !step_legal.contains(act) {
+                if let Some(sole) = step_legal.iter().next() {
+                    st.apply_action(if step_legal.contains(act) { act } else { sole });
+                }
+                continue;
+            }
+
+            let mut d_obs = ObsV1::zeroed();
+            encode_obs_into(&st, true, false, &mut d_obs);
+            let (pi_dag, v_rel) = sess.marginalize_step(&st, net);
+
+            let mut ent = 0.0f64;
+            for a in 0..NUM_ACTIONS {
+                let p = pi_dag[a] as f64;
+                if p > 1e-12 {
+                    ent -= p * p.ln();
+                }
+            }
+            pi_entropy_sum += ent;
+
+            decisions.push(ReanalyzeDecRec {
+                obs: d_obs,
+                pi_search: pi_dag,
+                v_search_rel: v_rel,
+                active_player: st.active_player,
+                turn_idx,
+            });
+            st.apply_action(act);
+        }
+    }
+
+    let mut win_targets_abs = [0.0f32; 4];
+    let mut final_scores_abs = [0.0f32; 4];
+    let mut final_cat_scores_abs = [[0.0f32; 9]; 4];
+    let mut final_cubes_abs = [0.0f32; 4];
+
+    if np == 1 {
+        let sb = st.score_player(0);
+        win_targets_abs[0] = sb.total as f32 / 150.0;
+        final_scores_abs[0] = sb.total as f32;
+        final_cubes_abs[0] = sb.cubes_placed as f32;
+        write_cat_row(&mut final_cat_scores_abs[0], &sb);
+    } else {
+        let wmask = st.winners_mask();
+        let wcnt = wmask.count_ones().max(1) as f32;
+        let share = 1.0f32 / wcnt;
+        for p in 0..np {
+            let sb = st.score_player(p);
+            if (wmask & (1u8 << p)) != 0 {
+                win_targets_abs[p] = share;
+            }
+            final_scores_abs[p] = sb.total as f32;
+            final_cubes_abs[p] = sb.cubes_placed as f32;
+            write_cat_row(&mut final_cat_scores_abs[p], &sb);
+        }
+    }
+
+    let mut score_sum = 0.0f64;
+    for p in 0..np {
+        score_sum += final_scores_abs[p] as f64;
+    }
+
+    ReanalyzeGameOut {
+        game_id: game_idx as i32,
+        num_players: np,
+        total_turns: turn_idx,
+        decisions,
+        afterstates,
+        win_targets_abs,
+        final_scores_abs,
+        final_cat_scores_abs,
+        final_cubes_abs,
+        pi_entropy_sum,
+        mean_player_score: score_sum / (np.max(1) as f64),
+    }
+}
+
 /// Runs `num_games` independent Completed-Q Gumbel-PUCT self-play games in parallel across Rayon threads.
 #[pyfunction]
 #[pyo3(signature = (
@@ -1922,6 +2153,15 @@ fn run_single_reanalyze_game(
     reuse_subtree = true,
     min_new_sims = 0,
     use_int8 = true,
+    search_mode = "micro",
+    macro_eval_budget = 450,
+    macro_w_root = 8,
+    macro_k_root = 18,
+    macro_w_d1 = 2,
+    macro_k_d1 = 5,
+    macro_w_deep = 2,
+    macro_k_deep = 4,
+    macro_r_max = 2,
 ))]
 #[allow(clippy::too_many_arguments)]
 pub fn rust_generate_reanalyze_batch<'py>(
@@ -1944,7 +2184,25 @@ pub fn rust_generate_reanalyze_batch<'py>(
     reuse_subtree: bool,
     min_new_sims: u32,
     use_int8: bool,
+    search_mode: &str,
+    macro_eval_budget: u32,
+    macro_w_root: u8,
+    macro_k_root: u8,
+    macro_w_d1: u8,
+    macro_k_d1: u8,
+    macro_w_deep: u8,
+    macro_k_deep: u8,
+    macro_r_max: u8,
 ) -> PyResult<Py<PyDict>> {
+    let use_macro = match search_mode {
+        "micro" => false,
+        "macro" => true,
+        other => {
+            return Err(PyValueError::new_err(format!(
+                "invalid search_mode='{other}' (expected 'micro' | 'macro')"
+            )))
+        }
+    };
     let net = HarmoniesNet::from_hrm1_bytes(weights_bytes)
         .map_err(|e| PyValueError::new_err(format!("invalid HRM1 weights: {e:?}")))?
         .with_int8(use_int8);
@@ -1965,6 +2223,22 @@ pub fn rust_generate_reanalyze_batch<'py>(
         reuse_subtree,
         min_new_sims,
         ..SearchConfig::default()
+    };
+    let mcfg = MacroSearchConfig {
+        eval_budget: macro_eval_budget,
+        max_sims: macro_eval_budget.saturating_mul(2),
+        num_worlds: num_worlds.max(1),
+        w_root: macro_w_root,
+        k_root: macro_k_root,
+        w_int_d1: macro_w_d1,
+        k_int_d1: macro_k_d1,
+        w_int_deep: macro_w_deep,
+        k_int_deep: macro_k_deep,
+        c_puct,
+        c_scale,
+        max_refill_children: macro_r_max,
+        add_gumbel_noise,
+        ..MacroSearchConfig::reanalyze_std()
     };
 
     struct ReanalyzeFlat {
@@ -2009,15 +2283,27 @@ pub fn rust_generate_reanalyze_batch<'py>(
             (0..num_games)
                 .into_par_iter()
                 .map(|g| {
-                    run_single_reanalyze_game(
-                        g,
-                        base_seed,
-                        &net,
-                        &mix,
-                        scfg,
-                        temperature,
-                        temp_drop_turn,
-                    )
+                    if use_macro {
+                        run_single_macro_reanalyze_game(
+                            g,
+                            base_seed,
+                            &net,
+                            &mix,
+                            mcfg,
+                            temperature,
+                            temp_drop_turn,
+                        )
+                    } else {
+                        run_single_reanalyze_game(
+                            g,
+                            base_seed,
+                            &net,
+                            &mix,
+                            scfg,
+                            temperature,
+                            temp_drop_turn,
+                        )
+                    }
                 })
                 .collect()
         };

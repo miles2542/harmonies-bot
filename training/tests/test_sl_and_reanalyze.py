@@ -524,3 +524,81 @@ def test_empty_scaler_resume_and_perf_profile_logging(tmp_path: Path) -> None:
     for row in rows:
         assert row["sps_pure_train"] > 0.0
         assert "t_ppo_update_ms" in row and "t_rollout_total_ms" in row
+
+
+def test_macro_search_arena_and_reanalyze_schema_parity(tmp_path: Path) -> None:
+    model = HarmoniesNet("base")
+    w_path = tmp_path / "base_macro.hrm1"
+    _atomic_export_hrm1(model, w_path)
+    w_bytes = w_path.read_bytes()
+
+    # 1. Verify macro: vs search: works end-to-end in rust_arena_eval.
+    arena = hp.rust_arena_eval(
+        hero_spec="macro:bytes:evals=48:w_root=4:k_root=8:w_d1=2:k_d1=4:w_deep=1:k_deep=1:r_max=2",
+        opp_spec="search:bytes:sims=16:reuse=1",
+        config_name="2p-arena",
+        num_seeds=1,
+        base_seed=77,
+        hero_weights_bytes=w_bytes,
+        opp_weights_bytes=w_bytes,
+    )
+    assert arena["games_played"] == 2
+    assert math.isfinite(float(arena["hero_win_rate"]))
+    assert math.isfinite(float(arena["mean_score_margin"]))
+
+    # 2. Verify macro Reanalyze shard generation matches micro schema identically.
+    shard_dir = tmp_path / "macro_shards"
+    res = generate_reanalyze_shards(
+        ShardGenConfig(
+            weights=str(w_path),
+            output_dir=str(shard_dir),
+            num_games=2,
+            num_shards=1,
+            seed=99,
+            search_mode="macro",
+            macro_eval_budget=48,
+            macro_w_root=4,
+            macro_k_root=8,
+            macro_w_d1=2,
+            macro_k_d1=4,
+            macro_w_deep=1,
+            macro_k_deep=1,
+            macro_r_max=2,
+            threads=2,
+            tag="macro_smoke",
+        )
+    )
+    assert res["status"] == "completed"
+    assert res["total_decisions"] > 0
+    assert res["total_afterstates"] > 0
+
+    shard_file = shard_dir / "macro_smoke_shard_0000.npz"
+    with np.load(shard_file, allow_pickle=False) as data:
+        pi = data["dec_pi_search"]
+        mask = data["dec_action_mask"]
+        assert np.isfinite(pi).all()
+        assert np.allclose(pi.sum(axis=-1), 1.0, atol=1e-4)
+        assert np.all(pi[mask == 0] == 0.0)
+        assert np.isfinite(data["dec_v_search"]).all()
+
+    # 3. Verify reanalyze.py distills cleanly from macro-generated shards.
+    w_pt = tmp_path / "base_macro.pt"
+    torch.save({"preset": "base", "model": model.state_dict()}, w_pt)
+    re_out = tmp_path / "macro_reanalyze_out"
+    re_res = train_reanalyze(
+        ReanalyzeConfig(
+            shards_dir=str(shard_dir),
+            init_checkpoint=str(w_pt),
+            out_dir=str(re_out),
+            preset="base",
+            device="cpu",
+            amp=False,
+            epochs=1,
+            batch_size=32,
+            val_frac=0.2,
+            seed=13,
+        )
+    )
+    assert re_res["status"] == "completed"
+    assert len(re_res["history"]) == 1
+    assert math.isfinite(float(re_res["history"][0]["val_kl_to_search"]))

@@ -7,6 +7,7 @@ mod card_tables;
 pub mod cards;
 pub mod eval;
 pub mod geometry;
+pub mod macro_search;
 pub mod nn;
 #[cfg(target_arch = "x86_64")]
 mod nn_simd;
@@ -41,6 +42,10 @@ pub use geometry::{
     NO_HEX, NUM_SIDES, SIDE_A_ACTIVE_MASK, SIDE_A_HEX_COUNT, SIDE_B_ACTIVE_MASK, SIDE_B_HEX_COUNT,
     SIDE_C_ACTIVE_MASK, SIDE_C_HEX_COUNT, SIDE_D_ACTIVE_MASK, SIDE_D_HEX_COUNT,
     SIDE_D_NON_ARID_MASK,
+};
+pub use macro_search::{
+    MacroSearchAdvice, MacroSearchBot, MacroSearchConfig, MacroSearchSession, MacroSeq,
+    MacroTurnCandidate, MAX_MACRO_SEQ, MAX_REFILL_CHILDREN,
 };
 pub use nn::{
     crc32_ieee, f16_bits_to_f32, f32_to_f16_bits, EvalMode, HarmoniesNet, Hrm1Config, NnOutput,
