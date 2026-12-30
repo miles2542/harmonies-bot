@@ -1,6 +1,6 @@
 use crate::action::{ActionMask, DRAFT_RIVER_BASE, NUM_ACTIONS, PICK_GROUP_BASE};
 use crate::bot::Bot;
-use crate::nn::{EvalMode, HarmoniesNet, NnOutput, NnScratch};
+use crate::nn::{BeamBatch, EvalMode, HarmoniesNet, NnOutput, NnScratch};
 use crate::obs::{encode_obs_into_version, ObsV1};
 use crate::search::{eval_value_vec, terminal_value_vec};
 use crate::state::{GameState, Phase, Rng, MAX_PLAYERS};
@@ -609,6 +609,7 @@ pub struct MacroSearchSession {
     dec_cache: DecCache,
     aft_cache: AftCache,
     scratch: NnScratch,
+    beam_batch: Option<BeamBatch>,
     obs: ObsV1,
     out: NnOutput,
     rng: Rng,
@@ -666,6 +667,7 @@ impl MacroSearchSession {
             dec_cache: DecCache::new(),
             aft_cache: AftCache::new(),
             scratch,
+            beam_batch: None,
             obs: ObsV1::zeroed(),
             out: NnOutput::zeroed(),
             rng: Rng::new(seed ^ 0x9E37_79B9_7F4A_7C15),
@@ -949,6 +951,40 @@ impl MacroSearchSession {
         }
     }
 
+    // Stop at a direct-mapped cache collision so insertion order and budget stay identical.
+    fn prefetch_ply(&mut self, start: usize, net: &HarmoniesNet) -> usize {
+        let mut keys = [(0u64, 0u64); 4];
+        let mut n = 0;
+        for item in self.beam_cur.iter().skip(start).take(4) {
+            let key = item.state.obs_hash_128();
+            if item.seq.len as usize >= MAX_MACRO_SEQ
+                || self.dec_cache.get(key.0, key.1).is_some()
+                || keys[..n].iter().any(|k| (k.0 ^ key.0) as usize & (DEC_CACHE_CAP - 1) == 0)
+                || item.state.canonical_actions().count() == 0
+            {
+                break;
+            }
+            keys[n] = key;
+            n += 1;
+        }
+        if n < 2 {
+            return start + 1;
+        }
+        let batch = self.beam_batch.get_or_insert_with(|| BeamBatch::new(net.config()));
+        let items = &self.beam_cur[start..start + n];
+        for (item, obs) in items.iter().zip(&mut batch.obs) {
+            encode_obs_into_version(&item.state, true, false, net.obs_version(), obs);
+        }
+        net.beam_decisions(batch, n, items[0].state.config.num_players == 1);
+        for (i, item) in items.iter().enumerate() {
+            let (h1, h2) = keys[i];
+            let v = eval_value_vec(&item.state, &batch.out[i], false);
+            self.dec_cache.put(h1, h2, v, &batch.out[i].policy_logits);
+        }
+        self.nn_evals += n as u32;
+        start + n
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn run_turn_beam(
         &mut self,
@@ -995,7 +1031,11 @@ impl MacroSearchSession {
             self.beam_candidates.clear();
             self.beam_dedup.clear();
 
+            let mut prefetched = 0;
             for bi in 0..self.beam_cur.len() {
+                if bi == prefetched && self.beam_cur.len() - bi >= 2 {
+                    prefetched = self.prefetch_ply(bi, net);
+                }
                 let item = self.beam_cur[bi];
                 if (item.seq.len as usize) >= MAX_MACRO_SEQ {
                     continue;
@@ -2055,6 +2095,34 @@ mod tests {
 
     fn tiny_net_v1() -> HarmoniesNet {
         HarmoniesNet::init_random(Hrm1Config::base(), 54321)
+    }
+
+    #[test]
+    fn beam_rows_match_individual_decisions() {
+        for int8 in [false, true] {
+            let net = tiny_net().with_int8(int8);
+            let mut batch = BeamBatch::new(net.config());
+            let mut scratch = net.make_scratch();
+            let mut rng = Rng::new(53);
+            for obs in &mut batch.obs {
+                let state = GameState::new_game(GameConfig::new(2, BoardSide::SideA, false), &mut rng);
+                encode_obs_into_version(&state, true, false, net.obs_version(), obs);
+            }
+            for n in 2..=4 {
+                net.beam_decisions(&mut batch, n, true);
+                for i in 0..n {
+                    let mut expected = NnOutput::zeroed();
+                    net.forward_into_mode(&batch.obs[i], false, EvalMode::Decision { need_pmf: true },
+                                          &mut scratch, &mut expected);
+                    let got = &batch.out[i];
+                    for (a, b) in got.policy_logits.iter().chain(&got.v_dec_win).chain(got.pmf_dec.as_flattened())
+                        .zip(expected.policy_logits.iter().chain(&expected.v_dec_win).chain(expected.pmf_dec.as_flattened()))
+                    {
+                        assert!((a - b).abs() < 1e-5, "{a} vs {b}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]

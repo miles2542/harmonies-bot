@@ -1273,6 +1273,34 @@ pub struct NnScratch {
     q_mins: [f32; 32],
 }
 
+pub(crate) struct BeamBatch {
+    pub obs: Vec<ObsV1>,
+    pub out: Vec<NnOutput>,
+    scratch: Vec<NnScratch>,
+    input: Vec<f32>,
+    g: Vec<f32>,
+    norm: Vec<f32>,
+    h: Vec<f32>,
+    q: Vec<u8>,
+}
+
+impl BeamBatch {
+    pub fn new(cfg: Hrm1Config) -> Self {
+        let dt = cfg.d_trunk;
+        let input = cfg.trunk_in_dim();
+        Self {
+            obs: vec![ObsV1::zeroed(); 4],
+            out: vec![NnOutput::zeroed(); 4],
+            scratch: (0..4).map(|_| NnScratch::new(cfg)).collect(),
+            input: vec![0.; 4 * input],
+            g: vec![0.; 4 * dt],
+            norm: vec![0.; 4 * dt],
+            h: vec![0.; 4 * dt],
+            q: vec![0; 4 * ((input.max(dt) + 3) & !3)],
+        }
+    }
+}
+
 impl NnScratch {
     pub fn new(cfg: Hrm1Config) -> Self {
         let dh = cfg.d_hex;
@@ -2048,13 +2076,37 @@ impl HarmoniesNet {
         s: &mut NnScratch,
         out: &mut NnOutput,
     ) {
+        self.features(obs, mode, s);
+        let avx2 = self.use_avx2_fma;
+        let int8 = self.use_int8 && avx2;
+        let dt = self.cfg.d_trunk;
+        self.trunk_in
+            .forward_one_maybe_q8(&s.trunk_in, &mut s.trunk_g, avx2, int8, &mut s.q_x);
+        self.trunk_in_ln.forward_inplace(&mut s.trunk_g, avx2);
+        for c in 0..dt {
+            s.trunk_g[c] = (1.0 + s.film_trunk[c]) * s.trunk_g[c] + s.film_trunk[dt + c];
+        }
+        silu_inplace(&mut s.trunk_g, avx2);
+
+        for blk in &self.trunk_blocks {
+            blk.ln.forward_one(&s.trunk_g, &mut s.trunk_norm, avx2);
+            blk.fc1
+                .forward_one_maybe_q8(&s.trunk_norm, &mut s.trunk_h1, avx2, int8, &mut s.q_x);
+            silu_inplace(&mut s.trunk_h1, avx2);
+            blk.fc2
+                .forward_one_maybe_q8(&s.trunk_h1, &mut s.trunk_h2, avx2, int8, &mut s.q_x);
+            add_inplace(&mut s.trunk_g, &s.trunk_h2, avx2);
+        }
+        self.trunk_final_ln.forward_inplace(&mut s.trunk_g, avx2);
+        self.heads(obs, mask_illegal, mode, s, out);
+    }
+
+    fn features(&self, obs: &ObsV1, mode: EvalMode, s: &mut NnScratch) {
         assert_eq!(s.cfg, self.cfg, "NnScratch config mismatch");
         let avx2 = self.use_avx2_fma;
         let int8 = self.use_int8 && avx2;
         let dh = self.cfg.d_hex;
         let dc = self.cfg.d_card;
-        let dt = self.cfg.d_trunk;
-        let dv = self.cfg.d_v;
         let n_heads = self.cfg.attn_heads;
         let d_head = self.cfg.d_head();
         let inv_sqrt_d_head = 1.0f32 / (d_head as f32).sqrt();
@@ -2741,24 +2793,59 @@ impl HarmoniesNet {
         off += dc;
         s.trunk_in[off..off + OBS_GLOBAL_DIM].copy_from_slice(&obs.global_feats);
 
-        self.trunk_in
-            .forward_one_maybe_q8(&s.trunk_in, &mut s.trunk_g, avx2, int8, &mut s.q_x);
-        self.trunk_in_ln.forward_inplace(&mut s.trunk_g, avx2);
-        for c in 0..dt {
-            s.trunk_g[c] = (1.0 + s.film_trunk[c]) * s.trunk_g[c] + s.film_trunk[dt + c];
-        }
-        silu_inplace(&mut s.trunk_g, avx2);
+    }
 
-        for blk in &self.trunk_blocks {
-            blk.ln.forward_one(&s.trunk_g, &mut s.trunk_norm, avx2);
-            blk.fc1
-                .forward_one_maybe_q8(&s.trunk_norm, &mut s.trunk_h1, avx2, int8, &mut s.q_x);
-            silu_inplace(&mut s.trunk_h1, avx2);
-            blk.fc2
-                .forward_one_maybe_q8(&s.trunk_h1, &mut s.trunk_h2, avx2, int8, &mut s.q_x);
-            add_inplace(&mut s.trunk_g, &s.trunk_h2, avx2);
+    pub(crate) fn beam_decisions(&self, batch: &mut BeamBatch, n: usize, need_pmf: bool) {
+        let mode = EvalMode::Decision { need_pmf };
+        let avx2 = self.use_avx2_fma;
+        let int8 = self.use_int8 && avx2;
+        let dt = self.cfg.d_trunk;
+        let input = self.cfg.trunk_in_dim();
+        for i in 0..n {
+            let s = &mut batch.scratch[i];
+            self.features(&batch.obs[i], mode, s);
+            batch.input[i * input..(i + 1) * input].copy_from_slice(&s.trunk_in);
         }
-        self.trunk_final_ln.forward_inplace(&mut s.trunk_g, avx2);
+        let BeamBatch { input, g, norm, h, q, .. } = batch;
+        let mut run = |layer: &Linear, x: &[f32], y: &mut [f32]| {
+            layer.forward_rows_maybe_q8(x, y, n, avx2, int8, q, &mut [0.; 4], &mut [0.; 4]);
+        };
+        let g = &mut g[..n * dt];
+        let h = &mut h[..n * dt];
+        let norm = &mut norm[..n * dt];
+        run(&self.trunk_in, input, g);
+        for (row, s) in g.chunks_exact_mut(dt).zip(&batch.scratch) {
+            self.trunk_in_ln.forward_inplace(row, avx2);
+            for c in 0..dt {
+                row[c] = (1.0 + s.film_trunk[c]) * row[c] + s.film_trunk[dt + c];
+            }
+        }
+        silu_inplace(g, avx2);
+        for blk in &self.trunk_blocks {
+            for (row, dst) in g.chunks_exact(dt).zip(norm.chunks_exact_mut(dt)) {
+                blk.ln.forward_one(row, dst, avx2);
+            }
+            run(&blk.fc1, norm, h);
+            silu_inplace(h, avx2);
+            run(&blk.fc2, h, norm);
+            add_inplace(g, norm, avx2);
+        }
+        for (i, row) in g.chunks_exact(dt).enumerate() {
+            let s = &mut batch.scratch[i];
+            s.trunk_g.copy_from_slice(row);
+            self.trunk_final_ln.forward_inplace(&mut s.trunk_g, avx2);
+            self.heads(&batch.obs[i], false, mode, s, &mut batch.out[i]);
+        }
+    }
+
+    fn heads(&self, obs: &ObsV1, mask_illegal: bool, mode: EvalMode, s: &mut NnScratch, out: &mut NnOutput) {
+        let avx2 = self.use_avx2_fma;
+        let dh = self.cfg.d_hex;
+        let dc = self.cfg.d_card;
+        let dv = self.cfg.d_v;
+        let hex_count = HEX_COUNT[(obs.side_idx as usize).min(3)];
+        let compact_inactive = !matches!(mode, EvalMode::Full);
+        let opp_off = (OBS_CARD_SLOTS + OBS_HOLE_COUNT) * dc;
         let g_emb = &s.trunk_g;
 
         let need_policy = !matches!(mode, EvalMode::Afterstate { .. });
