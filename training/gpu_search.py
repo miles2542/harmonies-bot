@@ -53,26 +53,42 @@ class _BatchGraph:
 class MacroSearchBatchRunner:
     """Rust fills each pinned slot only after its previous D2H event completes."""
 
-    def __init__(self, weights: bytes, capacity: int):
+    def __init__(
+        self,
+        weights: bytes,
+        capacity: int,
+        device: int | str | torch.device | None = None,
+    ):
         if not 1 <= capacity <= 512:
             raise ValueError("GPU batch size must be between 1 and 512")
         self.capacity = capacity
-        self.device = torch.device("cuda", torch.cuda.current_device())
-        _, dtype, _ = _select_amp_dtype(self.device, True)
-        self.dtype = dtype
-        kernels(self.device, dtype)
-        self.model = native_copy(load_hrm1_model(weights).to(self.device), dtype)
-        self.graphs = {}
-        self.streams = [torch.cuda.Stream(device=self.device) for _ in range(2)]
-        for stream in self.streams:
-            stream.wait_stream(torch.cuda.current_stream(self.device))
-        self.slots = []
-        for _ in range(2):
-            x = torch.zeros((capacity, _WIDTH), dtype=torch.float16, pin_memory=True)
-            ids = torch.zeros((capacity, _IDS), dtype=torch.uint8, pin_memory=True)
-            ids[:, -1] = 2
-            out = torch.zeros((capacity, _RESULT), dtype=torch.float32, pin_memory=True)
-            self.slots.append((x, ids, out, torch.cuda.Event()))
+        if device is None:
+            self.device = torch.device("cuda", torch.cuda.current_device())
+        elif isinstance(device, int):
+            self.device = torch.device("cuda", device)
+        else:
+            dev = torch.device(device)
+            self.device = (
+                torch.device("cuda", torch.cuda.current_device())
+                if dev.type == "cuda" and dev.index is None
+                else dev
+            )
+        with torch.cuda.device(self.device):
+            _, dtype, _ = _select_amp_dtype(self.device, True)
+            self.dtype = dtype
+            kernels(self.device, dtype)
+            self.model = native_copy(load_hrm1_model(weights).to(self.device), dtype)
+            self.graphs = {}
+            self.streams = [torch.cuda.Stream(device=self.device) for _ in range(2)]
+            for stream in self.streams:
+                stream.wait_stream(torch.cuda.current_stream(self.device))
+            self.slots = []
+            for _ in range(2):
+                x = torch.zeros((capacity, _WIDTH), dtype=torch.float16, pin_memory=True)
+                ids = torch.zeros((capacity, _IDS), dtype=torch.uint8, pin_memory=True)
+                ids[:, -1] = 2
+                out = torch.zeros((capacity, _RESULT), dtype=torch.float32, pin_memory=True)
+                self.slots.append((x, ids, out, torch.cuda.Event()))
 
     def acquire(self, index):
         x, ids, out, ready = self.slots[index]
@@ -84,7 +100,7 @@ class MacroSearchBatchRunner:
         x, ids, out, ready = self.slots[index]
         size = min(self.capacity, max(32, (count + 63) // 64 * 64))
         key = index, size
-        with torch.cuda.stream(self.streams[index]):
+        with torch.cuda.device(self.device), torch.cuda.stream(self.streams[index]):
             if key not in self.graphs:
                 self.graphs[key] = _BatchGraph(self.model, size, self.device, self.dtype)
             batch = self.graphs[key]

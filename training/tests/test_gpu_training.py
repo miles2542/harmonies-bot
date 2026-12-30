@@ -226,3 +226,19 @@ def test_macro_batch_scheduler_preserves_games():
     assert actual["num_decisions"] > 0 and actual["num_afterstates"] > 0
     for k, v in baseline.items():
         np.testing.assert_array_equal(actual[k], v)
+
+
+def test_resolve_gpu_devices(monkeypatch):
+    from training.generate_reanalyze_shards import _resolve_gpu_devices
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 2)
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    assert _resolve_gpu_devices(0, 4) == ["0", "1"]
+    assert _resolve_gpu_devices(1, 4) == []
+    assert _resolve_gpu_devices(0, 1) == []
+    assert _resolve_gpu_devices(4, 4) == ["0", "1"]
+
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "2, 3")
+    assert _resolve_gpu_devices(0, 4) == ["2", "3"]
+    assert _resolve_gpu_devices(2, 4) == ["2", "3"]
