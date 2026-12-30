@@ -698,6 +698,12 @@ def test_sl_kl_anchor_schedule_training_skip_and_resume_continuity(tmp_path: Pat
     assert math.isclose(compute_sl_kl_coef(500, 0.05, 1000), 0.025, rel_tol=1e-6)
     assert compute_sl_kl_coef(1000, 0.05, 1000) == 0.0
     assert compute_sl_kl_coef(5000, 0.05, 1000) == 0.0
+    assert math.isclose(compute_sl_kl_coef(0, 0.03, 1000, 0.008), 0.03, rel_tol=1e-6)
+    assert math.isclose(compute_sl_kl_coef(500, 0.03, 1000, 0.008), 0.019, rel_tol=1e-6)
+    assert math.isclose(compute_sl_kl_coef(1000, 0.03, 1000, 0.008), 0.008, rel_tol=1e-6)
+    assert math.isclose(compute_sl_kl_coef(5000, 0.03, 1000, 0.008), 0.008, rel_tol=1e-6)
+    assert math.isclose(compute_sl_kl_coef(2000, 0.03, 1000, 0.05), 0.03, rel_tol=1e-6)
+    assert compute_sl_kl_coef(2000, 0.03, 1000, -0.01) == 0.0
 
     # Create a distinct frozen SL checkpoint.
     torch.manual_seed(999)
@@ -779,6 +785,37 @@ def test_sl_kl_anchor_schedule_training_skip_and_resume_continuity(tmp_path: Pat
     assert rows2[2]["eff_sl_kl_coef"] == 0.0
     assert rows2[2]["kl_sl"] == 0.0
 
+    # Resume with non-zero floor (global_step=384 >= sl_kl_decay_steps=256 -> holds floor).
+    cfg3 = TrainConfig(
+        preset="base",
+        device="cpu",
+        amp=False,
+        seed=42,
+        num_envs=8,
+        num_steps=16,
+        total_steps=512,
+        lambda_refill=0.92,
+        lambda_round=0.95,
+        sl_anchor_checkpoint=str(sl_ckpt_path),
+        sl_kl_coef=0.05,
+        sl_kl_floor=0.008,
+        sl_kl_decay_steps=256,
+        update_epochs=1,
+        minibatch_size=64,
+        pfsp=False,
+        eval_interval=0,
+        resume=str(run_dir),
+        out_dir=str(run_dir),
+    )
+    train_ppo(cfg3)
+    rows3 = [
+        json.loads(line)
+        for line in (run_dir / "metrics.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
+    assert len(rows3) == 4
+    assert math.isclose(rows3[3]["eff_sl_kl_coef"], 0.008, abs_tol=1e-6)
+    assert rows3[3]["kl_sl"] > 0.0 and math.isfinite(rows3[3]["kl_sl"])
+
 
 def test_parse_args_horizon_and_sl_anchor_flags() -> None:
     cfg_default = parse_args([])
@@ -786,6 +823,7 @@ def test_parse_args_horizon_and_sl_anchor_flags() -> None:
     assert math.isclose(cfg_default.lambda_round, 0.85, rel_tol=1e-6)
     assert cfg_default.sl_anchor_checkpoint == ""
     assert cfg_default.sl_kl_coef == 0.0
+    assert cfg_default.sl_kl_floor == 0.0
     assert cfg_default.sl_kl_decay_steps == 20_000_000
 
     cfg_custom = parse_args(
@@ -800,6 +838,8 @@ def test_parse_args_horizon_and_sl_anchor_flags() -> None:
             "best_sl.pt",
             "--sl-kl-coef",
             "0.04",
+            "--sl-kl-floor",
+            "0.008",
             "--sl-kl-decay-steps",
             "15000000",
         ]
@@ -809,6 +849,7 @@ def test_parse_args_horizon_and_sl_anchor_flags() -> None:
     assert cfg_custom.num_steps == 128
     assert cfg_custom.sl_anchor_checkpoint == "best_sl.pt"
     assert math.isclose(cfg_custom.sl_kl_coef, 0.04, rel_tol=1e-6)
+    assert math.isclose(cfg_custom.sl_kl_floor, 0.008, rel_tol=1e-6)
     assert cfg_custom.sl_kl_decay_steps == 15_000_000
 
 

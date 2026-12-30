@@ -155,16 +155,18 @@ def compute_sl_kl_coef(
     global_step: int,
     sl_kl_coef: float,
     sl_kl_decay_steps: int,
+    sl_kl_floor: float = 0.0,
 ) -> float:
-    """Linearly decays fixed-SL KL anchor weight from `sl_kl_coef` to 0 over `sl_kl_decay_steps`."""
+    """Linearly decays fixed-SL KL anchor weight from `sl_kl_coef` to `sl_kl_floor`."""
     if sl_kl_coef <= 0.0:
         return 0.0
+    floor = max(0.0, min(float(sl_kl_floor), float(sl_kl_coef)))
     if sl_kl_decay_steps <= 0:
         return float(sl_kl_coef)
     if global_step >= sl_kl_decay_steps:
-        return 0.0
+        return floor
     progress = max(0.0, float(global_step) / float(sl_kl_decay_steps))
-    return float(sl_kl_coef) * (1.0 - progress)
+    return floor + (float(sl_kl_coef) - floor) * (1.0 - progress)
 
 
 def compute_wsd_lr(
@@ -906,6 +908,7 @@ class TrainConfig:
     ema_decay: float = 0.995
     sl_anchor_checkpoint: str = ""
     sl_kl_coef: float = 0.0
+    sl_kl_floor: float = 0.0
     sl_kl_decay_steps: int = 20_000_000
     update_epochs: int = 3
     minibatch_size: int = 512
@@ -1622,7 +1625,7 @@ def train_ppo(cfg: TrainConfig) -> dict[str, Any]:
                     if prof_on:
                         ts0 = time.perf_counter()
                     if is_pfsp_turn.any() and opp_exec_eval is not None:
-                        assigned = slot_map[env_opp_slot_np]
+                        assigned = slot_map[np.maximum(env_opp_slot_np, 0)]
                         for slot in representatives.values():
                             slot_idxs = np.flatnonzero(is_pfsp_turn & (assigned == slot))
                             if slot_idxs.size == 0:
@@ -1920,7 +1923,9 @@ def train_ppo(cfg: TrainConfig) -> dict[str, Any]:
             if prof_on:
                 ts0 = time.perf_counter()
             eff_sl_kl = (
-                compute_sl_kl_coef(global_step, cfg.sl_kl_coef, cfg.sl_kl_decay_steps)
+                compute_sl_kl_coef(
+                    global_step, cfg.sl_kl_coef, cfg.sl_kl_decay_steps, cfg.sl_kl_floor
+                )
                 if has_sl_anchor
                 else 0.0
             )
@@ -2557,6 +2562,7 @@ def parse_args(argv: list[str] | None = None) -> TrainConfig:
     p.add_argument("--lambda-round", type=float, default=0.85)
     p.add_argument("--sl-anchor-checkpoint", default="")
     p.add_argument("--sl-kl-coef", type=float, default=0.0)
+    p.add_argument("--sl-kl-floor", type=float, default=0.0)
     p.add_argument("--sl-kl-decay-steps", type=int, default=20_000_000)
     p.add_argument("--update-epochs", type=int, default=3)
     p.add_argument("--minibatch-size", type=int, default=512)
@@ -2599,6 +2605,7 @@ def parse_args(argv: list[str] | None = None) -> TrainConfig:
         lambda_round=a.lambda_round,
         sl_anchor_checkpoint=a.sl_anchor_checkpoint,
         sl_kl_coef=a.sl_kl_coef,
+        sl_kl_floor=a.sl_kl_floor,
         sl_kl_decay_steps=a.sl_kl_decay_steps,
         update_epochs=a.update_epochs,
         minibatch_size=a.minibatch_size,
