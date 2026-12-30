@@ -8,6 +8,7 @@ import os
 import random
 import shutil
 import signal
+import sys
 import threading
 import time
 from dataclasses import dataclass, field
@@ -745,6 +746,11 @@ def _select_device(requested: str) -> torch.device:
 def _select_amp_dtype(device: torch.device, use_amp: bool) -> tuple[bool, torch.dtype, bool]:
     if not use_amp or device.type != "cuda":
         return (False, torch.float32, False)
+    if torch.version.hip is not None:
+        arch = torch.cuda.get_device_properties(device).gcnArchName.split(":")[0]
+        # RDNA 2 reports native BF16 even when it is emulated.
+        if not arch.startswith(("gfx90a", "gfx94", "gfx95", "gfx11", "gfx12")):
+            return True, torch.float16, True
     major, _minor = torch.cuda.get_device_capability(device)
     if major >= 8:
         try:
@@ -754,6 +760,15 @@ def _select_amp_dtype(device: torch.device, use_amp: bool) -> tuple[bool, torch.
         if native_bf16:
             return (True, torch.bfloat16, False)
     return (True, torch.float16, True)
+
+
+def _can_compile(device: torch.device, requested: bool) -> bool:
+    if not requested or device.type != "cuda":
+        return False
+    if sys.platform == "win32" and torch.version.hip is not None:
+        print("Disabling torch.compile on Windows ROCm", flush=True)
+        return False
+    return True
 
 
 def _atomic_torch_save(payload: dict[str, Any], path: Path) -> None:
@@ -1198,7 +1213,7 @@ def train_ppo(cfg: TrainConfig) -> dict[str, Any]:
             p.requires_grad_(False)
         eval_exec_params = list(eval_exec_model.parameters())
 
-    use_static_compile = bool(cfg.compile and device.type == "cuda")
+    use_static_compile = _can_compile(device, cfg.compile)
     train_model: nn.Module = model
     hero_eval_model: nn.Module = model
     ema_eval_model: nn.Module = eval_exec_model if eval_exec_model is not None else ema_model

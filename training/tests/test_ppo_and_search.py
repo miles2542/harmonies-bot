@@ -227,6 +227,7 @@ def test_select_amp_dtype_gates_native_bf16_by_compute_capability(
 ) -> None:
     cuda_dev = torch.device("cuda", 0)
 
+    monkeypatch.setattr(torch.version, "hip", None)
     # Turing T4 (SM 7.5): PyTorch may report emulated BF16 as True when called without
     # including_emulation=False; selector must choose native FP16 + GradScaler.
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _d: (7, 5))

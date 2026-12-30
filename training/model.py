@@ -547,7 +547,7 @@ class HarmoniesNet(nn.Module):
         )
 
         # 3a. Card tokens (14)
-        c_ids = card_ids.long()
+        c_ids = card_ids.long().clamp(0, OBS_CARD_VOCAB - 1)
         c_emb = F.embedding(c_ids, card_table)  # [B, 14, dc]
         c_tok = F.silu(self.card_ln1(self.card_fc1(torch.cat([c_emb, card_feats], dim=-1))))
         c_tok = self.card_ln2(self.card_fc2(c_tok)) + self.card_pos.unsqueeze(0)
@@ -557,7 +557,7 @@ class HarmoniesNet(nn.Module):
         h_tok = self.hole_ln2(self.hole_fc2(h_tok)) + self.hole_pos.unsqueeze(0)
 
         # 3c. Opponent tokens (3)
-        o_ids = opp_card_ids.long()  # [B, 3, 4]
+        o_ids = opp_card_ids.long().clamp(0, OBS_CARD_VOCAB - 1)  # [B, 3, 4]
         o_emb_all = F.embedding(o_ids, card_table)  # [B, 3, 4, dc]
         o_valid = (o_ids != 0).to(o_emb_all.dtype).unsqueeze(-1)  # [B, 3, 4, 1]
         o_emb = (o_emb_all * o_valid).sum(dim=2) / o_valid.sum(dim=2).clamp(min=1.0)
