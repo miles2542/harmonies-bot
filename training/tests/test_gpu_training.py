@@ -169,3 +169,60 @@ def test_native_training(preset):
         expected = master.cpu()(**obs)
     for key, value in expected.items():
         torch.testing.assert_close(torch.from_numpy(rust[key]), value, atol=.002, rtol=0)
+
+@torch.no_grad()
+def test_hrm1_inference_loader():
+    from training.export_weights import export_hrm1_bytes, load_hrm1_model, make_f16_dequantized_copy
+
+    model = HarmoniesNet("medium")
+    blob, *_ = export_hrm1_bytes(model)
+    loaded = load_hrm1_model(blob)
+    rounded, table = make_f16_dequantized_copy(model)
+    obs = {k: torch.from_numpy(v) for k, v in _sample_diverse_batch(8).items()}
+    actual = loaded(**obs)
+    expected = rounded(**obs, fused_card_embed_override=table)
+    for k in expected:
+        torch.testing.assert_close(actual[k], expected[k], atol=0, rtol=0)
+    with pytest.raises(ValueError):
+        load_hrm1_model(blob[:-1])
+
+
+@torch.no_grad()
+def test_macro_batch_scheduler_preserves_games():
+    from training.export_weights import export_hrm1_bytes
+    from training.gpu_search import _BYTES, _IDS, _RESULT, _WIDTH, _views
+
+    class ZeroEvaluator:
+        capacity = 2
+
+        def __init__(self):
+            self.slots = [(np.zeros((2, _WIDTH), np.uint16), np.zeros((2, _IDS), np.uint8),
+                           np.zeros((2, _RESULT), np.float32)) for _ in range(2)]
+            self.evals = 0
+
+        def acquire(self, index):
+            return self.slots[index]
+
+        def submit(self, index, count):
+            self.evals += count
+            features, ids, _ = self.slots[index]
+            assert np.isfinite(features[:count].view(np.float16)).all()
+            obs = _views(torch.from_numpy(ids[:count]), _BYTES)
+            assert torch.all((obs["active_seats"] >= 1) & (obs["active_seats"] <= 4))
+            assert torch.all(obs["side_idx"] < 4)
+            assert torch.all(obs["card_ids"] < 73)
+            assert torch.all(obs["opp_card_ids"] < 73)
+
+    model = HarmoniesNet()
+    for param in model.parameters():
+        param.zero_()
+    blob, *_ = export_hrm1_bytes(model)
+    opts = dict(weights_bytes=blob, search_mode="macro", macro_eval_budget=8,
+                macro_w_root=2, macro_k_root=3, num_games=5, num_threads=2, use_int8=False)
+    baseline = hp.rust_generate_reanalyze_batch(**opts)
+    runner = ZeroEvaluator()
+    actual = hp.rust_generate_reanalyze_batch(**opts, gpu_eval=runner)
+    assert actual["gpu_evals"] == runner.evals > 0
+    assert actual["num_decisions"] > 0 and actual["num_afterstates"] > 0
+    for k, v in baseline.items():
+        np.testing.assert_array_equal(actual[k], v)
