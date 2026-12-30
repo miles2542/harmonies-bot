@@ -5,6 +5,7 @@ import os
 import signal
 import threading
 import time
+import zipfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Sequence
@@ -122,6 +123,7 @@ class ShardGenConfig:
     mode_mix: dict[str, Any] | None = None
     threads: int = 0
     search_mode: str = "micro"
+    gpu_batch_size: int = 0
     macro_eval_budget: int = 450
     macro_w_root: int = 8
     macro_k_root: int = 18
@@ -141,6 +143,13 @@ def generate_reanalyze_shards(cfg: ShardGenConfig) -> dict[str, Any]:
     if not weights_path.is_file():
         raise FileNotFoundError(f"weights file not found: {weights_path}")
     weights_bytes = weights_path.read_bytes()
+    gpu_kwargs = {}
+    if cfg.gpu_batch_size:
+        if cfg.search_mode != "macro":
+            raise ValueError("--gpu-batch-size requires --search-mode macro")
+        from training.gpu_search import MacroSearchBatchRunner
+
+        gpu_kwargs["gpu_eval"] = MacroSearchBatchRunner(weights_bytes, cfg.gpu_batch_size)
 
     out_dir = Path(cfg.output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -267,6 +276,7 @@ def generate_reanalyze_shards(cfg: ShardGenConfig) -> dict[str, Any]:
                 macro_w_deep=cfg.macro_w_deep,
                 macro_k_deep=cfg.macro_k_deep,
                 macro_r_max=cfg.macro_r_max,
+                **gpu_kwargs,
             )
             dt = max(1e-6, time.monotonic() - t0)
 
@@ -274,7 +284,13 @@ def generate_reanalyze_shards(cfg: ShardGenConfig) -> dict[str, Any]:
             _check_arrays_finite(arrays)
 
             tmp_path = out_dir / f"{cfg.tag}_shard_{shard_idx:04d}.tmp.npz"
-            np.savez_compressed(tmp_path, **arrays)
+            if gpu_kwargs:
+                with zipfile.ZipFile(tmp_path, "w", zipfile.ZIP_DEFLATED, compresslevel=1) as archive:
+                    for name, array in arrays.items():
+                        with archive.open(f"{name}.npy", "w", force_zip64=True) as member:
+                            np.lib.format.write_array(member, array, allow_pickle=False)
+            else:
+                np.savez_compressed(tmp_path, **arrays)
             os.replace(tmp_path, shard_path)
 
             n_dec = int(raw["num_decisions"])
@@ -296,6 +312,10 @@ def generate_reanalyze_shards(cfg: ShardGenConfig) -> dict[str, Any]:
                 "elapsed_sec": round(dt, 3),
                 "resumed": False,
             }
+            if gpu_kwargs:
+                entry["gpu_evals"] = int(raw["gpu_evals"])
+                entry["gpu_evals_per_sec"] = entry["gpu_evals"] / dt
+                entry["gpu_batch_size"] = cfg.gpu_batch_size
             completed_shards.append(entry)
             generated_shards += 1
             total_games += n_games
@@ -363,6 +383,7 @@ def parse_args(argv: Sequence[str] | None = None) -> ShardGenConfig:
     p.add_argument("--temperature", type=float, default=1.0)
     p.add_argument("--temp-drop-turn", type=int, default=12)
     p.add_argument("--search-mode", choices=("micro", "macro"), default="micro")
+    p.add_argument("--gpu-batch-size", type=int, default=0, help="Games per GPU buffer (0 for CPU)")
     p.add_argument("--macro-eval-budget", type=int, default=450)
     p.add_argument("--macro-w-root", type=int, default=8)
     p.add_argument("--macro-k-root", type=int, default=18)
@@ -395,6 +416,7 @@ def parse_args(argv: Sequence[str] | None = None) -> ShardGenConfig:
         temperature=a.temperature,
         temp_drop_turn=a.temp_drop_turn,
         search_mode=a.search_mode,
+        gpu_batch_size=a.gpu_batch_size,
         macro_eval_budget=a.macro_eval_budget,
         macro_w_root=a.macro_w_root,
         macro_k_root=a.macro_k_root,
