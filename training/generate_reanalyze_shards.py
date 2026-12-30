@@ -1,10 +1,13 @@
 from __future__ import annotations
 
 import argparse
+import multiprocessing as mp
 import os
+import queue
 import signal
 import threading
 import time
+import zipfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Sequence
@@ -122,6 +125,8 @@ class ShardGenConfig:
     mode_mix: dict[str, Any] | None = None
     threads: int = 0
     search_mode: str = "micro"
+    gpu_batch_size: int = 0
+    gpu_workers: int = 0
     macro_eval_budget: int = 450
     macro_w_root: int = 8
     macro_k_root: int = 18
@@ -135,12 +140,163 @@ class ShardGenConfig:
     resume: bool = False
 
 
+def _resolve_gpu_devices(requested_workers: int, pending_shards: int) -> list[str]:
+    """Return per-worker CUDA_VISIBLE_DEVICES tokens (empty => single-process GPU 0)."""
+    if pending_shards <= 1 or requested_workers == 1:
+        return []
+    import torch
+
+    n_devices = int(torch.cuda.device_count()) if torch.cuda.is_available() else 0
+    if n_devices <= 1:
+        return []
+    target = n_devices if requested_workers <= 0 else min(requested_workers, n_devices)
+    target = min(target, pending_shards)
+    if target <= 1:
+        return []
+    env_vis = os.environ.get("CUDA_VISIBLE_DEVICES", "").strip()
+    if env_vis:
+        tokens = [tok.strip() for tok in env_vis.split(",") if tok.strip()]
+        if len(tokens) >= target:
+            return tokens[:target]
+    return [str(i) for i in range(target)]
+
+
+def _run_one_shard(
+    cfg: ShardGenConfig,
+    weights_bytes: bytes,
+    out_dir: Path,
+    shard_idx: int,
+    n_games: int,
+    shard_seed: int,
+    gpu_kwargs: dict[str, Any],
+    threads: int,
+    gpu_index: int | None = None,
+) -> dict[str, Any]:
+    shard_name = f"{cfg.tag}_shard_{shard_idx:04d}.npz"
+    shard_path = out_dir / shard_name
+    t0 = time.monotonic()
+    raw = hp.rust_generate_reanalyze_batch(
+        weights_bytes=weights_bytes,
+        num_games=n_games,
+        base_seed=shard_seed,
+        mode_mix=cfg.mode_mix,
+        sims=cfg.sims,
+        num_worlds=cfg.num_worlds,
+        c_puct=cfg.c_puct,
+        c_scale=cfg.c_scale,
+        max_root_children=cfg.max_root_children,
+        max_internal_children=cfg.max_internal_children,
+        cross_turn_lookahead=cfg.cross_turn_lookahead,
+        add_gumbel_noise=cfg.add_gumbel_noise,
+        temperature=cfg.temperature,
+        temp_drop_turn=cfg.temp_drop_turn,
+        num_threads=threads,
+        search_mode=cfg.search_mode,
+        macro_eval_budget=cfg.macro_eval_budget,
+        macro_w_root=cfg.macro_w_root,
+        macro_k_root=cfg.macro_k_root,
+        macro_w_d1=cfg.macro_w_d1,
+        macro_k_d1=cfg.macro_k_d1,
+        macro_w_deep=cfg.macro_w_deep,
+        macro_k_deep=cfg.macro_k_deep,
+        macro_r_max=cfg.macro_r_max,
+        **gpu_kwargs,
+    )
+    dt = max(1e-6, time.monotonic() - t0)
+
+    arrays = {k: v for k, v in raw.items() if isinstance(v, np.ndarray)}
+    _check_arrays_finite(arrays)
+
+    tmp_path = out_dir / f"{cfg.tag}_shard_{shard_idx:04d}.tmp.npz"
+    if gpu_kwargs:
+        with zipfile.ZipFile(tmp_path, "w", zipfile.ZIP_DEFLATED, compresslevel=1) as archive:
+            for name, array in arrays.items():
+                with archive.open(f"{name}.npy", "w", force_zip64=True) as member:
+                    np.lib.format.write_array(member, array, allow_pickle=False)
+    else:
+        np.savez_compressed(tmp_path, **arrays)
+    os.replace(tmp_path, shard_path)
+
+    n_dec = int(raw["num_decisions"])
+    n_aft = int(raw["num_afterstates"])
+    mean_ent = float(raw["mean_pi_entropy"])
+    mean_score = float(raw["mean_score"])
+    size_bytes = int(shard_path.stat().st_size)
+
+    entry: dict[str, Any] = {
+        "shard_idx": shard_idx,
+        "file": shard_name,
+        "seed": shard_seed,
+        "num_games": n_games,
+        "num_decisions": n_dec,
+        "num_afterstates": n_aft,
+        "mean_pi_entropy": mean_ent,
+        "mean_score": mean_score,
+        "size_bytes": size_bytes,
+        "elapsed_sec": round(dt, 3),
+        "resumed": False,
+    }
+    if gpu_kwargs:
+        entry["gpu_evals"] = int(raw["gpu_evals"])
+        entry["gpu_evals_per_sec"] = entry["gpu_evals"] / dt
+        entry["gpu_batch_size"] = cfg.gpu_batch_size
+        if gpu_index is not None:
+            entry["gpu_index"] = gpu_index
+    return entry
+
+
+def _gpu_shard_worker(
+    worker_idx: int,
+    cuda_visible: str,
+    cfg: ShardGenConfig,
+    worker_threads: int,
+    task_queue: Any,
+    result_queue: Any,
+    stop_event: Any,
+) -> None:
+    os.environ["CUDA_VISIBLE_DEVICES"] = cuda_visible
+    try:
+        # Import torch / MacroSearchBatchRunner only after pinning CUDA_VISIBLE_DEVICES.
+        from training.gpu_search import MacroSearchBatchRunner
+
+        weights_bytes = Path(cfg.weights).read_bytes()
+        out_dir = Path(cfg.output_dir)
+        gpu_kwargs = {"gpu_eval": MacroSearchBatchRunner(weights_bytes, cfg.gpu_batch_size)}
+        while not stop_event.is_set():
+            try:
+                task = task_queue.get_nowait()
+            except queue.Empty:
+                break
+            shard_idx, n_games, shard_seed = task
+            entry = _run_one_shard(
+                cfg=cfg,
+                weights_bytes=weights_bytes,
+                out_dir=out_dir,
+                shard_idx=shard_idx,
+                n_games=n_games,
+                shard_seed=shard_seed,
+                gpu_kwargs=gpu_kwargs,
+                threads=worker_threads,
+                gpu_index=worker_idx,
+            )
+            result_queue.put(("ok", entry))
+    except BaseException as exc:
+        import traceback
+
+        result_queue.put(("err", worker_idx, f"{type(exc).__name__}: {exc}\n{traceback.format_exc()}"))
+    finally:
+        result_queue.put(("done", worker_idx))
+
+
 def generate_reanalyze_shards(cfg: ShardGenConfig) -> dict[str, Any]:
     t_start = time.monotonic()
     weights_path = Path(cfg.weights)
     if not weights_path.is_file():
         raise FileNotFoundError(f"weights file not found: {weights_path}")
-    weights_bytes = weights_path.read_bytes()
+    if cfg.gpu_batch_size and cfg.search_mode != "macro":
+        raise ValueError("--gpu-batch-size requires --search-mode macro")
+    if cfg.gpu_workers < 0:
+        raise ValueError(f"--gpu-workers must be >= 0, got {cfg.gpu_workers}")
 
     out_dir = Path(cfg.output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -173,54 +329,72 @@ def generate_reanalyze_shards(cfg: ShardGenConfig) -> dict[str, Any]:
     total_decisions = 0
     total_afterstates = 0
     final_status = "completed"
+    active_gpu_workers = 0
 
     def _flush_manifest(status: str) -> None:
-        _atomic_write_json(
-            {
-                "status": status,
-                "tag": cfg.tag,
-                "weights_file": weights_path.name,
-                "seed": int(cfg.seed),
-                "sims": int(cfg.sims),
-                "num_worlds": int(cfg.num_worlds),
-                "c_puct": float(cfg.c_puct),
-                "c_scale": float(cfg.c_scale),
-                "temperature": float(cfg.temperature),
-                "temp_drop_turn": int(cfg.temp_drop_turn),
-                "search_mode": cfg.search_mode,
-                "macro_eval_budget": int(cfg.macro_eval_budget),
-                "macro_w_root": int(cfg.macro_w_root),
-                "macro_k_root": int(cfg.macro_k_root),
-                "macro_w_d1": int(cfg.macro_w_d1),
-                "macro_k_d1": int(cfg.macro_k_d1),
-                "macro_w_deep": int(cfg.macro_w_deep),
-                "macro_k_deep": int(cfg.macro_k_deep),
-                "macro_r_max": int(cfg.macro_r_max),
-                "target_shards": len(shard_counts),
-                "completed_shards": len(completed_shards),
-                "generated_shards": generated_shards,
-                "skipped_shards": skipped_shards,
-                "total_games": total_games,
-                "total_decisions": total_decisions,
-                "total_afterstates": total_afterstates,
-                "elapsed_sec": round(time.monotonic() - t_start, 3),
-                "shards": completed_shards,
-            },
-            manifest_path,
+        ordered = sorted(completed_shards, key=lambda e: int(e.get("shard_idx", 0)))
+        payload: dict[str, Any] = {
+            "status": status,
+            "tag": cfg.tag,
+            "weights_file": weights_path.name,
+            "seed": int(cfg.seed),
+            "sims": int(cfg.sims),
+            "num_worlds": int(cfg.num_worlds),
+            "c_puct": float(cfg.c_puct),
+            "c_scale": float(cfg.c_scale),
+            "temperature": float(cfg.temperature),
+            "temp_drop_turn": int(cfg.temp_drop_turn),
+            "search_mode": cfg.search_mode,
+            "macro_eval_budget": int(cfg.macro_eval_budget),
+            "macro_w_root": int(cfg.macro_w_root),
+            "macro_k_root": int(cfg.macro_k_root),
+            "macro_w_d1": int(cfg.macro_w_d1),
+            "macro_k_d1": int(cfg.macro_k_d1),
+            "macro_w_deep": int(cfg.macro_w_deep),
+            "macro_k_deep": int(cfg.macro_k_deep),
+            "macro_r_max": int(cfg.macro_r_max),
+            "target_shards": len(shard_counts),
+            "completed_shards": len(ordered),
+            "generated_shards": generated_shards,
+            "skipped_shards": skipped_shards,
+            "total_games": total_games,
+            "total_decisions": total_decisions,
+            "total_afterstates": total_afterstates,
+            "elapsed_sec": round(time.monotonic() - t_start, 3),
+            "shards": ordered,
+        }
+        if cfg.gpu_batch_size:
+            payload["gpu_batch_size"] = int(cfg.gpu_batch_size)
+            payload["gpu_workers"] = int(max(1, active_gpu_workers))
+        _atomic_write_json(payload, manifest_path)
+
+    def _record_entry(entry: dict[str, Any]) -> None:
+        nonlocal generated_shards, total_games, total_decisions, total_afterstates
+        completed_shards.append(entry)
+        generated_shards += 1
+        total_games += int(entry["num_games"])
+        total_decisions += int(entry["num_decisions"])
+        total_afterstates += int(entry["num_afterstates"])
+        _flush_manifest("running")
+
+        dt = max(1e-6, float(entry["elapsed_sec"]))
+        elapsed_min = (time.monotonic() - t_start) / 60.0
+        gpu_tag = f" gpu={entry['gpu_index']}" if "gpu_index" in entry else ""
+        print(
+            f"[shard {int(entry['shard_idx']) + 1}/{len(shard_counts)}{gpu_tag}] {entry['file']} "
+            f"games={entry['num_games']} ({entry['num_games'] / dt:.2f} g/s) "
+            f"dec={entry['num_decisions']} ({entry['num_decisions'] / dt:.1f} d/s) "
+            f"aft={entry['num_afterstates']} pi_ent={entry['mean_pi_entropy']:.3f} "
+            f"score={entry['mean_score']:.1f} "
+            f"size={entry['size_bytes'] / (1024 * 1024):.2f}MB elapsed={elapsed_min:.2f}m",
+            flush=True,
         )
 
     try:
+        pending_tasks: list[tuple[int, int, int]] = []
         for shard_idx, n_games in enumerate(shard_counts):
-            if stop_requested:
-                final_status = stop_reason or "sigterm_clean"
-                break
-            if cfg.max_wall_sec > 0 and (time.monotonic() - t_start) >= cfg.max_wall_sec:
-                final_status = "wall_limit_clean"
-                break
-
             shard_name = f"{cfg.tag}_shard_{shard_idx:04d}.npz"
             shard_path = out_dir / shard_name
-
             if cfg.resume:
                 existing = _inspect_existing_shard(shard_path)
                 if existing is not None:
@@ -239,79 +413,119 @@ def generate_reanalyze_shards(cfg: ShardGenConfig) -> dict[str, Any]:
                         flush=True,
                     )
                     continue
-
             shard_seed = int((cfg.seed + shard_idx * 1_000_003) & 0xFFFFFFFFFFFFFFFF)
-            t0 = time.monotonic()
-            raw = hp.rust_generate_reanalyze_batch(
-                weights_bytes=weights_bytes,
-                num_games=n_games,
-                base_seed=shard_seed,
-                mode_mix=cfg.mode_mix,
-                sims=cfg.sims,
-                num_worlds=cfg.num_worlds,
-                c_puct=cfg.c_puct,
-                c_scale=cfg.c_scale,
-                max_root_children=cfg.max_root_children,
-                max_internal_children=cfg.max_internal_children,
-                cross_turn_lookahead=cfg.cross_turn_lookahead,
-                add_gumbel_noise=cfg.add_gumbel_noise,
-                temperature=cfg.temperature,
-                temp_drop_turn=cfg.temp_drop_turn,
-                num_threads=cfg.threads,
-                search_mode=cfg.search_mode,
-                macro_eval_budget=cfg.macro_eval_budget,
-                macro_w_root=cfg.macro_w_root,
-                macro_k_root=cfg.macro_k_root,
-                macro_w_d1=cfg.macro_w_d1,
-                macro_k_d1=cfg.macro_k_d1,
-                macro_w_deep=cfg.macro_w_deep,
-                macro_k_deep=cfg.macro_k_deep,
-                macro_r_max=cfg.macro_r_max,
-            )
-            dt = max(1e-6, time.monotonic() - t0)
+            pending_tasks.append((shard_idx, n_games, shard_seed))
 
-            arrays = {k: v for k, v in raw.items() if isinstance(v, np.ndarray)}
-            _check_arrays_finite(arrays)
+        gpu_devices = (
+            _resolve_gpu_devices(cfg.gpu_workers, len(pending_tasks))
+            if cfg.gpu_batch_size
+            else []
+        )
 
-            tmp_path = out_dir / f"{cfg.tag}_shard_{shard_idx:04d}.tmp.npz"
-            np.savez_compressed(tmp_path, **arrays)
-            os.replace(tmp_path, shard_path)
-
-            n_dec = int(raw["num_decisions"])
-            n_aft = int(raw["num_afterstates"])
-            mean_ent = float(raw["mean_pi_entropy"])
-            mean_score = float(raw["mean_score"])
-            size_bytes = int(shard_path.stat().st_size)
-
-            entry = {
-                "shard_idx": shard_idx,
-                "file": shard_name,
-                "seed": shard_seed,
-                "num_games": n_games,
-                "num_decisions": n_dec,
-                "num_afterstates": n_aft,
-                "mean_pi_entropy": mean_ent,
-                "mean_score": mean_score,
-                "size_bytes": size_bytes,
-                "elapsed_sec": round(dt, 3),
-                "resumed": False,
-            }
-            completed_shards.append(entry)
-            generated_shards += 1
-            total_games += n_games
-            total_decisions += n_dec
-            total_afterstates += n_aft
-            _flush_manifest("running")
-
-            elapsed_min = (time.monotonic() - t_start) / 60.0
+        if gpu_devices:
+            active_gpu_workers = len(gpu_devices)
+            total_cpus = cfg.threads if cfg.threads > 0 else (os.cpu_count() or 1)
+            worker_threads = max(1, total_cpus // active_gpu_workers)
             print(
-                f"[shard {shard_idx + 1}/{len(shard_counts)}] {shard_name} "
-                f"games={n_games} ({n_games / dt:.2f} g/s) "
-                f"dec={n_dec} ({n_dec / dt:.1f} d/s) aft={n_aft} "
-                f"pi_ent={mean_ent:.3f} score={mean_score:.1f} "
-                f"size={size_bytes / (1024 * 1024):.2f}MB elapsed={elapsed_min:.2f}m",
+                f"[gpu-pool] launching {active_gpu_workers} GPU workers "
+                f"(devices={gpu_devices}, threads_per_worker={worker_threads}, "
+                f"pending_shards={len(pending_tasks)})",
                 flush=True,
             )
+            ctx = mp.get_context("spawn")
+            task_queue = ctx.Queue()
+            result_queue = ctx.Queue()
+            stop_event = ctx.Event()
+            for task in pending_tasks:
+                task_queue.put(task)
+
+            procs = [
+                ctx.Process(
+                    target=_gpu_shard_worker,
+                    args=(
+                        worker_idx,
+                        cuda_vis,
+                        cfg,
+                        worker_threads,
+                        task_queue,
+                        result_queue,
+                        stop_event,
+                    ),
+                )
+                for worker_idx, cuda_vis in enumerate(gpu_devices)
+            ]
+            for p in procs:
+                p.start()
+
+            workers_done = 0
+            worker_error: str | None = None
+            try:
+                while workers_done < len(procs):
+                    if stop_requested:
+                        final_status = stop_reason or "sigterm_clean"
+                        stop_event.set()
+                    elif cfg.max_wall_sec > 0 and (time.monotonic() - t_start) >= cfg.max_wall_sec:
+                        final_status = "wall_limit_clean"
+                        stop_event.set()
+
+                    try:
+                        msg = result_queue.get(timeout=0.5)
+                    except queue.Empty:
+                        if all(not p.is_alive() for p in procs) and result_queue.empty():
+                            break
+                        continue
+
+                    kind = msg[0]
+                    if kind == "ok":
+                        _record_entry(msg[1])
+                    elif kind == "err":
+                        _, w_idx, tb = msg
+                        worker_error = f"GPU worker {w_idx} failed:\n{tb}"
+                        stop_event.set()
+                    elif kind == "done":
+                        workers_done += 1
+            finally:
+                for p in procs:
+                    p.join(timeout=30.0)
+                    if p.is_alive():
+                        p.terminate()
+                        p.join(timeout=5.0)
+                if worker_error is None:
+                    bad = [(i, p.exitcode) for i, p in enumerate(procs) if p.exitcode not in (0, None)]
+                    if bad:
+                        worker_error = f"GPU worker(s) exited abnormally: {bad}"
+
+            if worker_error is not None:
+                _flush_manifest("failed")
+                raise RuntimeError(worker_error)
+        elif pending_tasks:
+            weights_bytes = weights_path.read_bytes()
+            gpu_kwargs: dict[str, Any] = {}
+            if cfg.gpu_batch_size:
+                from training.gpu_search import MacroSearchBatchRunner
+
+                active_gpu_workers = 1
+                gpu_kwargs["gpu_eval"] = MacroSearchBatchRunner(weights_bytes, cfg.gpu_batch_size)
+
+            for shard_idx, n_games, shard_seed in pending_tasks:
+                if stop_requested:
+                    final_status = stop_reason or "sigterm_clean"
+                    break
+                if cfg.max_wall_sec > 0 and (time.monotonic() - t_start) >= cfg.max_wall_sec:
+                    final_status = "wall_limit_clean"
+                    break
+                entry = _run_one_shard(
+                    cfg=cfg,
+                    weights_bytes=weights_bytes,
+                    out_dir=out_dir,
+                    shard_idx=shard_idx,
+                    n_games=n_games,
+                    shard_seed=shard_seed,
+                    gpu_kwargs=gpu_kwargs,
+                    threads=cfg.threads,
+                    gpu_index=0 if gpu_kwargs else None,
+                )
+                _record_entry(entry)
 
         _flush_manifest(final_status)
     finally:
@@ -322,16 +536,18 @@ def generate_reanalyze_shards(cfg: ShardGenConfig) -> dict[str, Any]:
             except (ValueError, OSError):
                 pass
 
+    ordered_shards = sorted(completed_shards, key=lambda e: int(e.get("shard_idx", 0)))
     return {
         "status": final_status,
         "manifest_path": str(manifest_path),
-        "completed_shards": len(completed_shards),
+        "completed_shards": len(ordered_shards),
         "generated_shards": generated_shards,
         "skipped_shards": skipped_shards,
         "total_games": total_games,
         "total_decisions": total_decisions,
         "total_afterstates": total_afterstates,
-        "shards": completed_shards,
+        "gpu_workers": max(1, active_gpu_workers) if cfg.gpu_batch_size else 0,
+        "shards": ordered_shards,
     }
 
 
@@ -363,6 +579,13 @@ def parse_args(argv: Sequence[str] | None = None) -> ShardGenConfig:
     p.add_argument("--temperature", type=float, default=1.0)
     p.add_argument("--temp-drop-turn", type=int, default=12)
     p.add_argument("--search-mode", choices=("micro", "macro"), default="micro")
+    p.add_argument("--gpu-batch-size", type=int, default=0, help="Games per GPU buffer (0 for CPU)")
+    p.add_argument(
+        "--gpu-workers",
+        type=int,
+        default=0,
+        help="Parallel GPU shard workers when --gpu-batch-size > 0 (0 = auto across visible GPUs)",
+    )
     p.add_argument("--macro-eval-budget", type=int, default=450)
     p.add_argument("--macro-w-root", type=int, default=8)
     p.add_argument("--macro-k-root", type=int, default=18)
@@ -395,6 +618,8 @@ def parse_args(argv: Sequence[str] | None = None) -> ShardGenConfig:
         temperature=a.temperature,
         temp_drop_turn=a.temp_drop_turn,
         search_mode=a.search_mode,
+        gpu_batch_size=a.gpu_batch_size,
+        gpu_workers=a.gpu_workers,
         macro_eval_budget=a.macro_eval_budget,
         macro_w_root=a.macro_w_root,
         macro_k_root=a.macro_k_root,

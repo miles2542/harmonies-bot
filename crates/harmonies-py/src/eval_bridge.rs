@@ -1,5 +1,12 @@
 use std::collections::HashMap;
 use std::fs;
+use std::future::{poll_fn, Future};
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll, Waker};
+use harmonies_core::macro_search::MacroEvaluator;
+use harmonies_core::nn::{f32_to_f16_bits, EvalMode, NnScratch};
+use numpy::{PyReadonlyArray2, PyReadwriteArray2};
 use std::path::Path;
 
 use crate::vec_env::{write_cat_row, ModeMix};
@@ -1979,10 +1986,10 @@ fn run_single_reanalyze_game(
     }
 }
 
-fn run_single_macro_reanalyze_game(
+async fn run_single_macro_reanalyze_game(
     game_idx: usize,
     base_seed: u64,
-    net: &HarmoniesNet,
+    net: &impl MacroEvaluator,
     mix: &ModeMix,
     mcfg: MacroSearchConfig,
     temperature: f32,
@@ -2033,13 +2040,13 @@ fn run_single_macro_reanalyze_game(
         step_counter += 1;
 
         let sess = if let Some(ref mut s) = session {
-            s.reset_to(st, None, net, turn_seed);
+            s.reset_to(st, None, net.network(), turn_seed);
             s
         } else {
-            session = Some(MacroSearchSession::new(st, net, mcfg, turn_seed));
+            session = Some(MacroSearchSession::new(st, net.network(), mcfg, turn_seed));
             session.as_mut().unwrap()
         };
-        let _adv = sess.finish(net);
+        sess.step_with(net, mcfg.eval_budget).await;
 
         let greedy = turn_idx >= temp_drop_turn || temperature <= 1e-4;
         let chosen_k = sess.sample_root_turn(temperature, greedy, &mut rng);
@@ -2064,7 +2071,7 @@ fn run_single_macro_reanalyze_game(
 
             let mut d_obs = ObsV1::zeroed();
             encode_obs_into(&st, true, false, &mut d_obs);
-            let (pi_dag, v_rel) = sess.marginalize_step(&st, net);
+            let (pi_dag, v_rel) = sess.marginalize_with(&st, net).await;
 
             let mut ent = 0.0f64;
             for a in 0..NUM_ACTIONS {
@@ -2132,6 +2139,218 @@ fn run_single_macro_reanalyze_game(
     }
 }
 
+const FLOATS: usize = OBS_HEX_COUNT * OBS_HEX_DIM + OBS_CARD_SLOTS * OBS_CARD_DIM
+    + OBS_OPP_COUNT * OBS_OPP_DIM + OBS_HOLE_COUNT * OBS_HOLE_DIM + OBS_GLOBAL_DIM;
+const BYTES: usize = OBS_CARD_SLOTS + OBS_OPP_COUNT * OBS_OPP_ACTIVE_CARDS + 2;
+// Only solo (seat zero) consumes score PMFs in search.
+const OUTPUTS: usize = NUM_ACTIONS + 8 + 2 * SCORE_PMF_BINS;
+
+#[cfg(target_arch = "x86_64")]
+#[allow(unsafe_code)]
+#[target_feature(enable = "f16c,avx")]
+unsafe fn pack_avx(dst: &mut [u16], src: &[f32]) {
+    use std::arch::x86_64::*;
+    for (output, input) in dst.chunks_exact_mut(8).zip(src.chunks_exact(8)) {
+        // Both unaligned accesses span exactly one eight-element chunk.
+        unsafe {
+            let x = _mm256_loadu_ps(input.as_ptr());
+            _mm_storeu_si128(output.as_mut_ptr().cast(), _mm256_cvtps_ph::<0>(x));
+        }
+    }
+}
+
+#[allow(unsafe_code)]
+fn pack_half(dst: &mut [u16], src: &[f32]) {
+    #[cfg(target_arch = "x86_64")]
+    if src.len() % 8 == 0 && is_x86_feature_detected!("f16c") && is_x86_feature_detected!("avx") {
+        unsafe { pack_avx(dst, src) };
+        return;
+    }
+    for (v, &x) in dst.iter_mut().zip(src) {
+        *v = f32_to_f16_bits(x);
+    }
+}
+
+#[derive(Default)]
+struct Exchange {
+    obs: ObsV1,
+    out: NnOutput,
+}
+
+struct Remote<'a> {
+    net: &'a HarmoniesNet,
+    slot: Arc<Mutex<Exchange>>,
+}
+
+impl MacroEvaluator for Remote<'_> {
+    fn network(&self) -> &HarmoniesNet { self.net }
+
+    async fn evaluate(&self, obs: &ObsV1, _: EvalMode, _: &mut NnScratch, out: &mut NnOutput) {
+        let mut submitted = false;
+        poll_fn(|_| {
+            let mut slot = self.slot.lock().unwrap();
+            if submitted {
+                out.clone_from(&slot.out);
+                Poll::Ready(())
+            } else {
+                slot.obs.clone_from(obs);
+                submitted = true;
+                Poll::Pending
+            }
+        }).await
+    }
+}
+
+struct Lane<'a> {
+    game: Pin<Box<dyn Future<Output = ReanalyzeGameOut> + Send + 'a>>,
+    slot: Arc<Mutex<Exchange>>,
+    pending: bool,
+    completed: Option<ReanalyzeGameOut>,
+}
+
+impl Lane<'_> {
+    fn advance(&mut self, floats: &mut [u16], bytes: &mut [u8], result: &[f32]) -> Result<(), String> {
+        if self.pending {
+            if !result.iter().all(|v| v.is_finite()) {
+                return Err("non-finite GPU search evaluation".into());
+            }
+            let out = &mut self.slot.lock().unwrap().out;
+            let mut rest = result;
+            for field in [out.policy_logits.as_mut_slice(), &mut out.v_dec_win, &mut out.v_after_win,
+                          &mut out.pmf_dec[0], &mut out.pmf_after[0]] {
+                let (src, tail) = rest.split_at(field.len());
+                field.copy_from_slice(src);
+                rest = tail;
+            }
+        }
+        match self.game.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
+            Poll::Ready(game) => self.completed = Some(game),
+            Poll::Pending => {
+                self.pending = true;
+                let obs = &self.slot.lock().unwrap().obs;
+                let mut rest = floats;
+                for field in [obs.hero_hex.as_flattened(), obs.card_feats.as_flattened(),
+                              obs.opp_feats.as_flattened(), obs.holes.as_flattened(), &obs.global_feats] {
+                    let (dst, tail) = rest.split_at_mut(field.len());
+                    pack_half(dst, field);
+                    rest = tail;
+                }
+                bytes[..OBS_CARD_SLOTS].copy_from_slice(&obs.card_ids);
+                bytes[OBS_CARD_SLOTS..BYTES - 2].copy_from_slice(obs.opp_card_ids.as_flattened());
+                bytes[BYTES - 2] = obs.side_idx;
+                bytes[BYTES - 1] = obs.active_seats;
+            }
+        }
+        Ok(())
+    }
+}
+
+struct MacroSearchBatchRunner<'a> {
+    net: &'a HarmoniesNet,
+    mix: &'a ModeMix,
+    mcfg: MacroSearchConfig,
+    base_seed: u64,
+    temperature: f32,
+    temp_drop_turn: u32,
+}
+
+impl MacroSearchBatchRunner<'_> {
+    fn lane(&self, index: usize) -> Lane<'_> {
+        let slot = Arc::new(Mutex::new(Exchange::default()));
+        let remote = Remote { net: self.net, slot: slot.clone() };
+        let game = Box::pin(async move {
+            run_single_macro_reanalyze_game(index, self.base_seed, &remote, self.mix,
+                self.mcfg, self.temperature, self.temp_drop_turn).await
+        });
+        Lane { game, slot, pending: false, completed: None }
+    }
+
+    fn run(&self, py: Python<'_>, callback: &Bound<'_, PyAny>, count: usize, threads: usize)
+        -> PyResult<(Vec<ReanalyzeGameOut>, u64)>
+    {
+        let capacity: usize = callback.getattr("capacity")?.extract()?;
+        if !(1..=512).contains(&capacity) {
+            return Err(PyValueError::new_err("invalid GPU batch capacity"));
+        }
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build()
+            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        // Schedule longer multi-player games first (LPT) so shorter games backfill
+        // completed slots instead of leaving 4P stragglers draining half-empty batches.
+        let mut order: Vec<(u8, usize)> = (0..count)
+            .map(|i| {
+                let seed = self
+                    .base_seed
+                    .wrapping_add((i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15))
+                    ^ 0x517C_C1B7_2722_0A95;
+                let mut rng = Rng::new(seed);
+                let np = self.mix.sample(&mut rng).num_players;
+                (np, i)
+            })
+            .collect();
+        order.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        let total_players: usize = order.iter().map(|&(np, _)| np as usize).sum();
+        let max_players = order.first().map_or(1, |&(np, _)| (np as usize).max(1));
+        let ideal_slot = (total_players / max_players).div_ceil(2);
+        let slot_cap = if count >= 128 {
+            ideal_slot.div_ceil(64).saturating_mul(64).clamp(64, capacity)
+        } else {
+            capacity
+        };
+        let mut indices = order.into_iter().map(|(_, i)| i);
+        let mut batches = [Vec::new(), Vec::new()];
+        for lanes in &mut batches {
+            lanes.extend(indices.by_ref().take(slot_cap).map(|i| self.lane(i)));
+        }
+        let mut games = Vec::with_capacity(count);
+        let mut evals = 0;
+        while games.len() < count {
+            for (index, lanes) in batches.iter_mut().enumerate() {
+                if lanes.is_empty() { continue; }
+                {
+                    // The event for this buffer has completed. The other buffer can still be in flight.
+                    let buffers = callback.call_method1("acquire", (index,))?;
+                    let (mut f, mut b, r): (PyReadwriteArray2<u16>, PyReadwriteArray2<u8>,
+                                            PyReadonlyArray2<f32>) = buffers.extract()?;
+                    let f = f.as_slice_mut()?;
+                    let b = b.as_slice_mut()?;
+                    let r = r.as_slice()?;
+                    if f.len() != capacity * FLOATS || b.len() != capacity * BYTES || r.len() != capacity * OUTPUTS {
+                        return Err(PyValueError::new_err("packed search buffer size mismatch"));
+                    }
+                    py.allow_threads(|| pool.install(|| {
+                        lanes.par_iter_mut().zip(f.par_chunks_mut(FLOATS)).zip(b.par_chunks_mut(BYTES))
+                            .zip(r.par_chunks(OUTPUTS)).try_for_each(|(((lane, x), y), z)| lane.advance(x, y, z))
+                    })).map_err(PyValueError::new_err)?;
+                    let mut i = 0;
+                    while i < lanes.len() {
+                        if let Some(game) = lanes[i].completed.take() {
+                            games.push(game);
+                            if let Some(next) = indices.next() {
+                                lanes[i] = self.lane(next);
+                                lanes[i].advance(&mut f[i*FLOATS..(i+1)*FLOATS],
+                                    &mut b[i*BYTES..(i+1)*BYTES], &[]).map_err(PyValueError::new_err)?;
+                                continue;
+                            }
+                            lanes.swap_remove(i);
+                            let last = lanes.len();
+                            f.copy_within(last*FLOATS..(last+1)*FLOATS, i*FLOATS);
+                            b.copy_within(last*BYTES..(last+1)*BYTES, i*BYTES);
+                        } else {
+                            i += 1;
+                        }
+                    }
+                }
+                if !lanes.is_empty() {
+                    callback.call_method1("submit", (index, lanes.len()))?;
+                    evals += lanes.len() as u64;
+                }
+            }
+        }
+        games.sort_unstable_by_key(|g| g.game_id);
+        Ok((games, evals))
+    }
+}
+
 /// Runs `num_games` independent Completed-Q Gumbel-PUCT self-play games in parallel across Rayon threads.
 #[pyfunction]
 #[pyo3(signature = (
@@ -2162,6 +2381,7 @@ fn run_single_macro_reanalyze_game(
     macro_w_deep = 2,
     macro_k_deep = 4,
     macro_r_max = 2,
+    gpu_eval = None,
 ))]
 #[allow(clippy::too_many_arguments)]
 pub fn rust_generate_reanalyze_batch<'py>(
@@ -2193,6 +2413,7 @@ pub fn rust_generate_reanalyze_batch<'py>(
     macro_w_deep: u8,
     macro_k_deep: u8,
     macro_r_max: u8,
+    gpu_eval: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Py<PyDict>> {
     let use_macro = match search_mode {
         "micro" => false,
@@ -2205,7 +2426,7 @@ pub fn rust_generate_reanalyze_batch<'py>(
     };
     let net = HarmoniesNet::from_hrm1_bytes(weights_bytes)
         .map_err(|e| PyValueError::new_err(format!("invalid HRM1 weights: {e:?}")))?
-        .with_int8(use_int8);
+        .with_int8(use_int8 && gpu_eval.is_none());
     let mix = match mode_mix {
         Some(d) => ModeMix::from_py_dict(d)?,
         None => ModeMix::default(),
@@ -2278,13 +2499,25 @@ pub fn rust_generate_reanalyze_batch<'py>(
         aft_game_id: Vec<i32>,
     }
 
+    let (gpu_games, gpu_evals) = if let Some(callback) = gpu_eval {
+        if !use_macro || net.obs_version() != OBS_VERSION_V2 {
+            return Err(PyValueError::new_err("GPU search requires macro mode and HRM1 v2"));
+        }
+        let runner = MacroSearchBatchRunner {
+            net: &net, mix: &mix, mcfg, base_seed, temperature, temp_drop_turn,
+        };
+        let (games, evals) = runner.run(py, callback, num_games, num_threads)?;
+        (Some(games), evals)
+    } else {
+        (None, 0)
+    };
     let flat_res: Result<ReanalyzeFlat, String> = py.allow_threads(|| {
         let run_games = || -> Vec<ReanalyzeGameOut> {
             (0..num_games)
                 .into_par_iter()
                 .map(|g| {
                     if use_macro {
-                        run_single_macro_reanalyze_game(
+                        let game = run_single_macro_reanalyze_game(
                             g,
                             base_seed,
                             &net,
@@ -2292,7 +2525,11 @@ pub fn rust_generate_reanalyze_batch<'py>(
                             mcfg,
                             temperature,
                             temp_drop_turn,
-                        )
+                        );
+                        match std::pin::pin!(game).poll(&mut Context::from_waker(Waker::noop())) {
+                            Poll::Ready(output) => output,
+                            Poll::Pending => unreachable!("local evaluation is synchronous"),
+                        }
                     } else {
                         run_single_reanalyze_game(
                             g,
@@ -2308,7 +2545,9 @@ pub fn rust_generate_reanalyze_batch<'py>(
                 .collect()
         };
 
-        let games: Vec<ReanalyzeGameOut> = if num_threads > 0 {
+        let games: Vec<ReanalyzeGameOut> = if let Some(games) = gpu_games {
+            games
+        } else if num_threads > 0 {
             let pool = rayon::ThreadPoolBuilder::new()
                 .num_threads(num_threads)
                 .build()
@@ -2480,6 +2719,9 @@ pub fn rust_generate_reanalyze_batch<'py>(
 
     let d = PyDict::new(py);
     d.set_item("num_games", num_games)?;
+    if gpu_eval.is_some() {
+        d.set_item("gpu_evals", gpu_evals)?;
+    }
     d.set_item("num_decisions", n_dec)?;
     d.set_item("num_afterstates", n_aft)?;
     d.set_item("mean_pi_entropy", f.mean_pi_entropy)?;

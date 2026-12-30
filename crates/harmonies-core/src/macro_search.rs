@@ -1,9 +1,35 @@
 use crate::action::{ActionMask, DRAFT_RIVER_BASE, NUM_ACTIONS, PICK_GROUP_BASE};
 use crate::bot::Bot;
-use crate::nn::{EvalMode, HarmoniesNet, NnOutput, NnScratch};
+use crate::nn::{BeamBatch, EvalMode, HarmoniesNet, NnOutput, NnScratch};
 use crate::obs::{encode_obs_into_version, ObsV1};
 use crate::search::{eval_value_vec, terminal_value_vec};
 use crate::state::{GameState, Phase, Rng, MAX_PLAYERS};
+
+use core::future::Future;
+use core::task::{Context, Poll, Waker};
+
+/// An external evaluator can suspend search at each cache miss.
+pub trait MacroEvaluator: Sync {
+    fn network(&self) -> &HarmoniesNet;
+    fn local(&self) -> bool { false }
+    fn evaluate(&self, obs: &ObsV1, mode: EvalMode, scratch: &mut NnScratch, out: &mut NnOutput)
+        -> impl Future<Output = ()> + Send;
+}
+
+impl MacroEvaluator for HarmoniesNet {
+    fn network(&self) -> &HarmoniesNet { self }
+    fn local(&self) -> bool { true }
+    async fn evaluate(&self, obs: &ObsV1, mode: EvalMode, scratch: &mut NnScratch, out: &mut NnOutput) {
+        self.forward_into_mode(obs, matches!(mode, EvalMode::Afterstate { .. }), mode, scratch, out);
+    }
+}
+
+fn run_local<T>(future: impl Future<Output = T>) -> T {
+    match core::pin::pin!(future).poll(&mut Context::from_waker(Waker::noop())) {
+        Poll::Ready(value) => value,
+        Poll::Pending => unreachable!("local evaluation is synchronous"),
+    }
+}
 
 pub const MAX_MACRO_SEQ: usize = 24;
 pub const MAX_REFILL_CHILDREN: usize = 6;
@@ -609,6 +635,7 @@ pub struct MacroSearchSession {
     dec_cache: DecCache,
     aft_cache: AftCache,
     scratch: NnScratch,
+    beam_batch: Option<BeamBatch>,
     obs: ObsV1,
     out: NnOutput,
     rng: Rng,
@@ -666,6 +693,7 @@ impl MacroSearchSession {
             dec_cache: DecCache::new(),
             aft_cache: AftCache::new(),
             scratch,
+            beam_batch: None,
             obs: ObsV1::zeroed(),
             out: NnOutput::zeroed(),
             rng: Rng::new(seed ^ 0x9E37_79B9_7F4A_7C15),
@@ -788,10 +816,10 @@ impl MacroSearchSession {
     }
 
     #[inline]
-    fn eval_decision_cached(
+    async fn eval_decision_cached(
         &mut self,
         state: &GameState,
-        net: &HarmoniesNet,
+        net: &impl MacroEvaluator,
         record_root_dag: bool,
     ) -> ([f32; MAX_PLAYERS], [f32; NUM_ACTIONS]) {
         let (h1, h2) = state.obs_hash_128();
@@ -812,14 +840,13 @@ impl MacroSearchSession {
         }
 
         let need_pmf = state.config.num_players == 1;
-        encode_obs_into_version(state, true, false, net.obs_version(), &mut self.obs);
-        net.forward_into_mode(
+        encode_obs_into_version(state, true, false, net.network().obs_version(), &mut self.obs);
+        net.evaluate(
             &self.obs,
-            false,
             EvalMode::Decision { need_pmf },
             &mut self.scratch,
             &mut self.out,
-        );
+        ).await;
         self.nn_evals += 1;
         let v = eval_value_vec(state, &self.out, false);
         let l = self.out.policy_logits;
@@ -839,20 +866,19 @@ impl MacroSearchSession {
     }
 
     #[inline]
-    fn eval_afterstate_cached(&mut self, state: &GameState, net: &HarmoniesNet) -> [f32; MAX_PLAYERS] {
+    async fn eval_afterstate_cached(&mut self, state: &GameState, net: &impl MacroEvaluator) -> [f32; MAX_PLAYERS] {
         let (h1, h2) = state.obs_hash_128();
         if let Some(v) = self.aft_cache.get(h1, h2) {
             return v;
         }
         let need_pmf = state.config.num_players == 1;
-        encode_obs_into_version(state, true, true, net.obs_version(), &mut self.obs);
-        net.forward_into_mode(
+        encode_obs_into_version(state, true, true, net.network().obs_version(), &mut self.obs);
+        net.evaluate(
             &self.obs,
-            true,
             EvalMode::Afterstate { need_pmf },
             &mut self.scratch,
             &mut self.out,
-        );
+        ).await;
         self.nn_evals += 1;
         let v = eval_value_vec(state, &self.out, true);
         self.aft_cache.put(h1, h2, v);
@@ -912,10 +938,10 @@ impl MacroSearchSession {
         (state, seq)
     }
 
-    fn expand_choose_spirit(&mut self, node_idx: u32, net: &HarmoniesNet, is_root: bool) {
+    async fn expand_choose_spirit(&mut self, node_idx: u32, net: &impl MacroEvaluator, is_root: bool) {
         let state = self.nodes[node_idx as usize].state;
         let mask = state.canonical_actions();
-        let (v, logits) = self.eval_decision_cached(&state, net, is_root);
+        let (v, logits) = self.eval_decision_cached(&state, net, is_root).await;
         let _ = self.softmax_masked(&mask, &logits);
 
         let edge_start = self.edges.len() as u32;
@@ -949,8 +975,42 @@ impl MacroSearchSession {
         }
     }
 
+    // Stop at a direct-mapped cache collision so insertion order and budget stay identical.
+    fn prefetch_ply(&mut self, start: usize, net: &HarmoniesNet) -> usize {
+        let mut keys = [(0u64, 0u64); 4];
+        let mut n = 0;
+        for item in self.beam_cur.iter().skip(start).take(4) {
+            let key = item.state.obs_hash_128();
+            if item.seq.len as usize >= MAX_MACRO_SEQ
+                || self.dec_cache.get(key.0, key.1).is_some()
+                || keys[..n].iter().any(|k| (k.0 ^ key.0) as usize & (DEC_CACHE_CAP - 1) == 0)
+                || item.state.canonical_actions().count() == 0
+            {
+                break;
+            }
+            keys[n] = key;
+            n += 1;
+        }
+        if n < 2 {
+            return start + 1;
+        }
+        let batch = self.beam_batch.get_or_insert_with(|| BeamBatch::new(net.config()));
+        let items = &self.beam_cur[start..start + n];
+        for (item, obs) in items.iter().zip(&mut batch.obs) {
+            encode_obs_into_version(&item.state, true, false, net.obs_version(), obs);
+        }
+        net.beam_decisions(batch, n, items[0].state.config.num_players == 1);
+        for (i, item) in items.iter().enumerate() {
+            let (h1, h2) = keys[i];
+            let v = eval_value_vec(&item.state, &batch.out[i], false);
+            self.dec_cache.put(h1, h2, v, &batch.out[i].policy_logits);
+        }
+        self.nn_evals += n as u32;
+        start + n
+    }
+
     #[allow(clippy::too_many_arguments)]
-    fn run_turn_beam(
+    async fn run_turn_beam(
         &mut self,
         start_state: GameState,
         width: usize,
@@ -958,7 +1018,7 @@ impl MacroSearchSession {
         conf_prune: f32,
         stratify_holes_ply1: u8,
         is_root: bool,
-        net: &HarmoniesNet,
+        net: &impl MacroEvaluator,
     ) -> [f32; MAX_PLAYERS] {
         self.beam_cur.clear();
         self.beam_next.clear();
@@ -971,7 +1031,7 @@ impl MacroSearchSession {
             let v = if start_st.phase == Phase::GameOver {
                 terminal_value_vec(&start_st)
             } else {
-                self.eval_afterstate_cached(&start_st, net)
+                self.eval_afterstate_cached(&start_st, net).await
             };
             self.completed.push(CompletedItem {
                 seq: start_seq,
@@ -981,7 +1041,7 @@ impl MacroSearchSession {
             return v;
         }
 
-        let (root_v, _) = self.eval_decision_cached(&start_st, net, is_root);
+        let (root_v, _) = self.eval_decision_cached(&start_st, net, is_root).await;
         self.beam_cur.push(BeamItem {
             state: start_st,
             seq: start_seq,
@@ -995,7 +1055,11 @@ impl MacroSearchSession {
             self.beam_candidates.clear();
             self.beam_dedup.clear();
 
+            let mut prefetched = 0;
             for bi in 0..self.beam_cur.len() {
+                if net.local() && bi == prefetched && self.beam_cur.len() - bi >= 2 {
+                    prefetched = self.prefetch_ply(bi, net.network());
+                }
                 let item = self.beam_cur[bi];
                 if (item.seq.len as usize) >= MAX_MACRO_SEQ {
                     continue;
@@ -1004,7 +1068,7 @@ impl MacroSearchSession {
                 if mask.count() == 0 {
                     continue;
                 }
-                let (_, logits) = self.eval_decision_cached(&item.state, net, is_root);
+                let (_, logits) = self.eval_decision_cached(&item.state, net, is_root).await;
                 let top_p = self.softmax_masked(&mask, &logits);
 
                 let branch_limit = if !is_root && top_p >= conf_prune {
@@ -1227,7 +1291,7 @@ impl MacroSearchSession {
         }
     }
 
-    fn expand_root(&mut self, net: &HarmoniesNet) {
+    async fn expand_root(&mut self, net: &impl MacroEvaluator) {
         if self.root_expanded || self.nodes.is_empty() {
             return;
         }
@@ -1244,7 +1308,7 @@ impl MacroSearchSession {
                 self.root_expanded = true;
             }
             MacroNodeKind::ChooseSpirit => {
-                self.expand_choose_spirit(0, net, true);
+                self.expand_choose_spirit(0, net, true).await;
             }
             MacroNodeKind::TurnStart => {
                 let st = self.nodes[0].state;
@@ -1260,12 +1324,12 @@ impl MacroSearchSession {
                     )
                 };
                 let strat = self.cfg.stratify_holes_ply1;
-                let root_v = self.run_turn_beam(st, w, k, 1.1, strat, true, net);
+                let root_v = self.run_turn_beam(st, w, k, 1.1, strat, true, net).await;
                 self.commit_edges_to_node(0, root_v, true);
             }
             MacroNodeKind::RefillChance => {
                 let st = self.nodes[0].state;
-                let v = self.eval_afterstate_cached(&st, net);
+                let v = self.eval_afterstate_cached(&st, net).await;
                 self.nodes[0].v_init = v;
                 self.nodes[0].w_vec = v;
                 self.nodes[0].visits = 1;
@@ -1349,7 +1413,7 @@ impl MacroSearchSession {
         }
     }
 
-    fn run_one_sim(&mut self, net: &HarmoniesNet) {
+    async fn run_one_sim(&mut self, net: &impl MacroEvaluator) {
         self.path.clear();
         let mut cur = 0u32;
         let mut turn_depth = 0u8;
@@ -1374,7 +1438,7 @@ impl MacroSearchSession {
                 MacroNodeKind::RefillChance => {
                     if !self.nodes[cur as usize].evaluated {
                         let st = self.nodes[cur as usize].state;
-                        let v = self.eval_afterstate_cached(&st, net);
+                        let v = self.eval_afterstate_cached(&st, net).await;
                         self.nodes[cur as usize].v_init = v;
                         self.nodes[cur as usize].evaluated = true;
                         self.path.push(PathEntry {
@@ -1421,7 +1485,7 @@ impl MacroSearchSession {
                 }
                 MacroNodeKind::ChooseSpirit => {
                     if !self.nodes[cur as usize].expanded {
-                        self.expand_choose_spirit(cur, net, false);
+                        self.expand_choose_spirit(cur, net, false).await;
                         self.path.push(PathEntry {
                             node_idx: cur,
                             edge_idx: NO_EDGE,
@@ -1445,7 +1509,7 @@ impl MacroSearchSession {
                 MacroNodeKind::TurnStart => {
                     if !self.nodes[cur as usize].evaluated {
                         let st = self.nodes[cur as usize].state;
-                        let (v, _) = self.eval_decision_cached(&st, net, false);
+                        let (v, _) = self.eval_decision_cached(&st, net, false).await;
                         self.nodes[cur as usize].v_init = v;
                         self.nodes[cur as usize].evaluated = true;
                         self.path.push(PathEntry {
@@ -1474,7 +1538,7 @@ impl MacroSearchSession {
                                 self.cfg.conf_prune_deep,
                             )
                         };
-                        let v_init = self.run_turn_beam(st, w, k, cp, 0, false, net);
+                        let v_init = self.run_turn_beam(st, w, k, cp, 0, false, net).await;
                         self.commit_edges_to_node(cur, v_init, false);
                     }
                     if self.nodes[cur as usize].edge_len == 0 {
@@ -1516,6 +1580,10 @@ impl MacroSearchSession {
     /// Runs up to `max_evals` worth of search (or completes immediately if budget/sims cap reached).
     /// Returns `true` when finished.
     pub fn step_evals(&mut self, net: &HarmoniesNet, max_evals: u32) -> bool {
+        run_local(self.step_with(net, max_evals))
+    }
+
+    pub async fn step_with(&mut self, net: &impl MacroEvaluator, max_evals: u32) -> bool {
         if self.single_action_fast.is_some()
             || self.nodes.is_empty()
             || self.nodes[0].kind == MacroNodeKind::Terminal
@@ -1523,7 +1591,7 @@ impl MacroSearchSession {
             return true;
         }
         if !self.root_expanded {
-            self.expand_root(net);
+            self.expand_root(net).await;
             if self.nn_evals >= self.cfg.eval_budget || self.sims_done >= self.cfg.max_sims {
                 return true;
             }
@@ -1536,7 +1604,7 @@ impl MacroSearchSession {
             .saturating_add(max_evals)
             .min(self.cfg.eval_budget);
         while self.nn_evals < target_evals && self.sims_done < self.cfg.max_sims {
-            self.run_one_sim(net);
+            self.run_one_sim(net).await;
         }
         self.nn_evals >= self.cfg.eval_budget || self.sims_done >= self.cfg.max_sims
     }
@@ -1783,13 +1851,21 @@ impl MacroSearchSession {
         step_state: &GameState,
         net: &HarmoniesNet,
     ) -> ([f32; NUM_ACTIONS], [f32; MAX_PLAYERS]) {
+        run_local(self.marginalize_with(step_state, net))
+    }
+
+    pub async fn marginalize_with(
+        &mut self,
+        step_state: &GameState,
+        net: &impl MacroEvaluator,
+    ) -> ([f32; NUM_ACTIONS], [f32; MAX_PLAYERS]) {
         self.ensure_dag_indexed();
         let (h1, h2) = step_state.obs_hash_128();
         let (v_dec, raw_logits) = if let Some(idx) = self.root_dag_index.get(h1, h2) {
             let e = &self.root_dag_entries[idx as usize];
             (e.v_dec, e.logits)
         } else {
-            self.eval_decision_cached(step_state, net, true)
+            self.eval_decision_cached(step_state, net, true).await
         };
 
         let ap = step_state.active_player as usize;
@@ -2055,6 +2131,34 @@ mod tests {
 
     fn tiny_net_v1() -> HarmoniesNet {
         HarmoniesNet::init_random(Hrm1Config::base(), 54321)
+    }
+
+    #[test]
+    fn beam_rows_match_individual_decisions() {
+        for int8 in [false, true] {
+            let net = tiny_net().with_int8(int8);
+            let mut batch = BeamBatch::new(net.config());
+            let mut scratch = net.make_scratch();
+            let mut rng = Rng::new(53);
+            for obs in &mut batch.obs {
+                let state = GameState::new_game(GameConfig::new(2, BoardSide::SideA, false), &mut rng);
+                encode_obs_into_version(&state, true, false, net.obs_version(), obs);
+            }
+            for n in 2..=4 {
+                net.beam_decisions(&mut batch, n, true);
+                for i in 0..n {
+                    let mut expected = NnOutput::zeroed();
+                    net.forward_into_mode(&batch.obs[i], false, EvalMode::Decision { need_pmf: true },
+                                          &mut scratch, &mut expected);
+                    let got = &batch.out[i];
+                    for (a, b) in got.policy_logits.iter().chain(&got.v_dec_win).chain(got.pmf_dec.as_flattened())
+                        .zip(expected.policy_logits.iter().chain(&expected.v_dec_win).chain(expected.pmf_dec.as_flattened()))
+                    {
+                        assert!((a - b).abs() < 1e-5, "{a} vs {b}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]
