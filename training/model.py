@@ -110,7 +110,8 @@ class HexResBlock(nn.Module):
         active_mask: torch.Tensor,
         inactive_mask: torch.Tensor,
         active_inv_count: torch.Tensor,
-        nb_flat_pad: torch.Tensor,
+        nb_flat_pad: torch.Tensor | None,
+        side: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """
         x: [B, 26, d_hex] (zero on inactive hexes)
@@ -119,6 +120,14 @@ class HexResBlock(nn.Module):
         active_inv_count: [B, 1] compute dtype (1.0 / active_hex_count)
         nb_flat_pad: [B, 156] long (0..25 valid neighbors, 26 = zero-padded absent slot)
         """
+        if side is not None:
+            from training.fast_kernels import add_bcast_silu, hex_pre_pw1
+
+            cat, pool, *_ = hex_pre_pw1(x, self.ln.weight, self.ln.bias, self.dw_w, side)
+            u = add_bcast_silu(self.pw1(cat.to(x.dtype)), self.gp_proj(pool.to(x.dtype)).float())
+            return (x + self.pw2(u)) * active_mask
+
+        assert nb_flat_pad is not None
         b, h_cnt, d = x.shape
         y = self.ln(x).to(x.dtype) * active_mask  # [B, 26, d]
 
@@ -146,6 +155,21 @@ class HexResBlock(nn.Module):
         u = F.silu(self.pw1(cat) + gp.unsqueeze(1))
         out = self.pw2(u)
         return (x + out) * active_mask
+
+
+def _attention(q, k, v, attn_mask):
+    # ROCm math SDPA otherwise materializes FP32 copies of every projected token.
+    backend = torch.backends.cuda
+    if (q.is_cuda and torch.version.hip and q.dtype == torch.float16
+            and not torch.is_autocast_enabled() and not torch.compiler.is_compiling()
+            and hasattr(backend, "allow_fp16_bf16_reduction_math_sdp")
+            and not backend.fp16_bf16_reduction_math_sdp_allowed()):
+        backend.allow_fp16_bf16_reduction_math_sdp(True)
+        try:
+            return F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask)
+        finally:
+            backend.allow_fp16_bf16_reduction_math_sdp(False)
+    return F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask)
 
 
 class CrossAttnBlock(nn.Module):
@@ -188,7 +212,7 @@ class CrossAttnBlock(nn.Module):
         v = v.view(b, n_k, nh, dh).transpose(1, 2)
 
         ctx = (
-            F.scaled_dot_product_attention(
+            _attention(
                 q, k, v, attn_mask=hex_active_bool[:, None, None, :]
             )
             .transpose(1, 2)
@@ -232,7 +256,7 @@ class SelfAttnLayer(nn.Module):
         v = v.view(b, n, nh, dh).transpose(1, 2)
 
         ctx = (
-            F.scaled_dot_product_attention(
+            _attention(
                 q, k, v, attn_mask=key_present[:, None, None, :]
             )
             .transpose(1, 2)
@@ -287,7 +311,7 @@ class ReverseCrossAttnBlock(nn.Module):
         v = v.view(b, n_k, nh, d_head).transpose(1, 2)
 
         ctx = (
-            F.scaled_dot_product_attention(
+            _attention(
                 q, k, v, attn_mask=key_present[:, None, None, :]
             )
             .transpose(1, 2)
@@ -335,6 +359,8 @@ class ValueHead(nn.Module):
 
 class HarmoniesNet(nn.Module):
     """HRM1 Hex-Spatial Neural Network with training-only auxiliary heads."""
+
+    use_fast_kernels = False
 
     def __init__(self, cfg: Hrm1Config | str = "base") -> None:
         super().__init__()
@@ -510,6 +536,7 @@ class HarmoniesNet(nn.Module):
         mask_illegal: bool = True,
         return_aux: bool = False,
         fused_card_embed_override: torch.Tensor | None = None,
+        policy_only: bool = False,
     ) -> dict[str, torch.Tensor]:
         b = hero_hex.shape[0]
         dh = self.cfg.d_hex
@@ -517,6 +544,13 @@ class HarmoniesNet(nn.Module):
         dv = self.cfg.d_v
 
         side_l = side_idx.long().clamp(0, 3)
+        if self.use_fast_kernels:
+            dtype = self.hex_stem.weight.dtype
+            hero_hex = hero_hex.to(dtype)
+            card_feats = card_feats.to(dtype)
+            opp_feats = opp_feats.to(dtype)
+            holes = holes.to(dtype)
+            global_feats = global_feats.to(dtype)
 
         # 1. FiLM mode conditioning
         film_h = F.silu(self.film_fc1(global_feats[:, :OBS_MODE_DIM]))
@@ -532,11 +566,12 @@ class HarmoniesNet(nn.Module):
         inactive_mask = self.hex_inactive_mask_table[side_l]  # [B, 26, 1] bool
         active_inv_count = self.hex_active_inv_count_table[side_l].to(compute_dtype)  # [B, 1]
         hex_active_bool = ~inactive_mask.squeeze(-1)  # [B, 26]
-        nb_flat_pad = self.nb_table_flat_pad[side_l]  # [B, 156]
+        side = side_l.to(torch.uint8).contiguous() if self.use_fast_kernels else None
+        nb_flat_pad = self.nb_table_flat_pad[side_l] if side is None else None
 
         hex_x = ((1.0 + gamma_hex.unsqueeze(1)) * hex_x + beta_hex.unsqueeze(1)) * active_mask
         for blk in self.hex_blocks:
-            hex_x = blk(hex_x, active_mask, inactive_mask, active_inv_count, nb_flat_pad)
+            hex_x = blk(hex_x, active_mask, inactive_mask, active_inv_count, nb_flat_pad, side)
         hex_x = self.hex_final_ln(hex_x).to(compute_dtype) * active_mask
 
         # 3. Entity tokenizers
@@ -614,7 +649,12 @@ class HarmoniesNet(nn.Module):
         l_draft_river = _tok_glob_head(self.pol_draft_river, c_out[:, 4:9, :])  # [B, 5]
         l_draft_sanc = _tok_glob_head(self.pol_draft_sanctuary, c_out[:, 9:12, :])  # [B, 3]
 
-        place_h = F.silu(self.pol_place_hex(hex_x) + self.pol_place_glob(g_emb).unsqueeze(1))
+        if self.use_fast_kernels:
+            from training.fast_kernels import add_bcast_silu
+
+            place_h = add_bcast_silu(self.pol_place_hex(hex_x), self.pol_place_glob(g_emb).float())
+        else:
+            place_h = F.silu(self.pol_place_hex(hex_x) + self.pol_place_glob(g_emb).unsqueeze(1))
         # [B, 26, 6] -> transpose to [B, 6, 26] -> flatten [B, 156]
         l_place = self.pol_place_out(place_h).transpose(1, 2).reshape(b, 6 * OBS_HEX_COUNT)
 
@@ -647,6 +687,9 @@ class HarmoniesNet(nn.Module):
             policy_logits = policy_logits.to(torch.float32).masked_fill(
                 action_mask == 0, MASKED_LOGIT
             )
+
+        if policy_only:
+            return {"policy_logits": policy_logits}
 
         # 8. Dual Decision / Afterstate Value & Score-PMF Heads
         hero_seat_tok = self.val_hero_proj(g_emb).unsqueeze(1)  # [B, 1, dc]

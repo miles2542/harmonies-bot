@@ -7,10 +7,11 @@ from torch import nn
 
 
 class InferenceGraph(nn.Module):
-    def __init__(self, model: nn.Module, capacity: int):
+    def __init__(self, model: nn.Module, capacity: int, *, policy_only: bool = False):
         super().__init__()
         self.model = model
         self.capacity = capacity
+        self.policy_only = policy_only
         self.graph = None
         self.replays = 0
 
@@ -26,13 +27,13 @@ class InferenceGraph(nn.Module):
         stream.wait_stream(torch.cuda.current_stream(stream.device))
         with torch.cuda.stream(stream):
             for _ in range(3):
-                self.model(**self.inputs, mask_illegal=mask_illegal)
+                self.model(**self.inputs, mask_illegal=mask_illegal, policy_only=self.policy_only)
                 if sys.platform == "win32":
                     stream.synchronize()
         stream.synchronize()
         self.graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(self.graph, stream=stream):
-            self.outputs = self.model(**self.inputs, mask_illegal=mask_illegal)
+            self.outputs = self.model(**self.inputs, mask_illegal=mask_illegal, policy_only=self.policy_only)
         self.mask_illegal = mask_illegal
 
     @torch.no_grad()
@@ -51,6 +52,6 @@ class InferenceGraph(nn.Module):
                 self.inputs[k][:n].copy_(value)
             self.graph.replay()
             self.replays += 1
-            if sys.platform == "win32" and self.replays % 4 == 0:
-                torch.cuda.current_stream().synchronize()
+            if sys.platform == "win32" and self.replays % 8 == 0:
+                torch.cuda.current_stream(obs["hero_hex"].device).synchronize()
         return {k: v[:n] for k, v in self.outputs.items()}
