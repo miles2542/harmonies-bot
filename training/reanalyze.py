@@ -20,7 +20,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from training.inference import InferenceGraph
-from training.model import MASKED_LOGIT, HarmoniesNet
+from training.model import MASKED_LOGIT, NUM_ACTIONS, HarmoniesNet
 from training.train_ppo import (
     _atomic_export_hrm1,
     _atomic_torch_save,
@@ -31,6 +31,7 @@ from training.train_ppo import (
     _load_optimizer_state,
     _load_scaler_state,
     _make_adamw,
+    _native_trainer,
     _seat_idx_tensor,
     _select_amp_dtype,
     _select_device,
@@ -62,6 +63,10 @@ AFT_OBS_KEYS: tuple[str, ...] = (
     "global_feats",
     "side_idx",
     "active_seats",
+)
+
+FLOAT_OBS_KEYS: frozenset[str] = frozenset(
+    ("hero_hex", "card_feats", "opp_feats", "holes", "global_feats")
 )
 
 DEC_ARRAY_KEYS: tuple[str, ...] = (
@@ -224,22 +229,19 @@ def _load_shard_chunk(
 
     for p, (nd, na) in zip(paths, counts):
         with np.load(p, allow_pickle=False) as data:
-            if not dec_out:
-                for k in DEC_ARRAY_KEYS:
-                    arr = data[k]
-                    dec_out[k] = np.empty((total_dec, *arr.shape[1:]), dtype=arr.dtype)
-                if total_aft > 0:
-                    for k in AFT_ARRAY_KEYS:
-                        arr = data[k]
-                        aft_out[k] = np.empty((total_aft, *arr.shape[1:]), dtype=arr.dtype)
-            if nd > 0:
-                for k in DEC_ARRAY_KEYS:
-                    dec_out[k][dec_off : dec_off + nd] = data[k]
-                dec_off += nd
-            if na > 0 and aft_out:
-                for k in AFT_ARRAY_KEYS:
-                    aft_out[k][aft_off : aft_off + na] = data[k]
-                aft_off += na
+            for keys, output, offset, size, total in (
+                (DEC_ARRAY_KEYS, dec_out, dec_off, nd, total_dec),
+                (AFT_ARRAY_KEYS, aft_out, aft_off, na, total_aft),
+            ):
+                if not size and (keys is AFT_ARRAY_KEYS or output):
+                    continue
+                for k in keys:
+                    array = data[k]
+                    if k not in output:
+                        output[k] = np.empty((total, *array.shape[1:]), dtype=array.dtype)
+                    output[k][offset : offset + size] = array
+            dec_off += nd
+            aft_off += na
 
     return dec_out, aft_out
 
@@ -610,6 +612,7 @@ class ReanalyzeConfig:
     max_grad_norm: float = 0.5
     device: str = "auto"
     amp: bool = True
+    fast_kernels: bool | None = None
     compile: bool = False
     compile_mode: str = "default"
     chunk_shards: int = 16
@@ -728,12 +731,19 @@ def train_reanalyze(cfg: ReanalyzeConfig) -> dict[str, Any]:
 
     use_compile = _can_compile(device, cfg.compile)
     use_cudagraphs = use_compile and cfg.compile_mode == "reduce-overhead"
-    train_model: nn.Module = model
+    native = _native_trainer(model, optimizer, scaler, amp_dtype, cfg.fast_kernels)
+    train_model: nn.Module = native.model if native else model
     prev_eval_model: nn.Module | None = prev_model
-    if prev_model is not None and device.type == "cuda":
-        prev_eval_model = InferenceGraph(prev_model, cfg.batch_size)
+    if native:
+        from training.fast_kernels import native_copy
+
+        amp_enabled = False
+        if prev_model is not None:
+            prev_eval_model = native_copy(prev_model, amp_dtype)
+    if prev_eval_model is not None and device.type == "cuda" and cfg.fast_kernels is not False:
+        prev_eval_model = InferenceGraph(prev_eval_model, cfg.batch_size, policy_only=True)
     if use_compile:
-        train_model = torch.compile(model, mode=cfg.compile_mode, dynamic=False)
+        train_model = torch.compile(train_model, mode=cfg.compile_mode, dynamic=False)
 
     # All chunks share a signature, including unusually afterstate-heavy shards.
     aft_slot = math.ceil(cfg.batch_size / 4)
@@ -750,6 +760,67 @@ def train_reanalyze(cfg: ReanalyzeConfig) -> dict[str, Any]:
         if device.type == "cuda":
             return host.pin_memory().to(device, non_blocking=True)
         return host
+
+    # Reusable double-buffered pinned host staging eliminates per-step hipHostMalloc/cudaHostAlloc.
+    pinned_slots: list[dict[str, Any]] = []
+    stage_pool: ThreadPoolExecutor | None = (
+        ThreadPoolExecutor(max_workers=1) if device.type == "cuda" else None
+    )
+
+    def _ensure_pinned_slots(
+        chunk_dec: dict[str, np.ndarray],
+        chunk_aft: dict[str, np.ndarray],
+        aft_cap: int,
+    ) -> list[dict[str, Any]]:
+        need_aft = max(1, aft_cap)
+        if not pinned_slots:
+            for _ in range(2):
+                dec_pin = {
+                    k: torch.empty(
+                        (cfg.batch_size, *chunk_dec[k].shape[1:]),
+                        dtype=torch.from_numpy(chunk_dec[k][:0]).dtype,
+                        pin_memory=True,
+                    )
+                    for k in DEC_ARRAY_KEYS
+                }
+                idx_pin = torch.empty((cfg.batch_size,), dtype=torch.int64, pin_memory=True)
+                aft_pin: dict[str, torch.Tensor] = {}
+                if chunk_aft:
+                    aft_pin = {
+                        k: torch.empty(
+                            (need_aft, *chunk_aft[k].shape[1:]),
+                            dtype=torch.from_numpy(chunk_aft[k][:0]).dtype,
+                            pin_memory=True,
+                        )
+                        for k in AFT_ARRAY_KEYS
+                    }
+                pinned_slots.append(
+                    {
+                        "dec_pin": dec_pin,
+                        "dec_np": {k: t.numpy() for k, t in dec_pin.items()},
+                        "idx_pin": idx_pin,
+                        "idx_np": idx_pin.numpy(),
+                        "aft_pin": aft_pin,
+                        "aft_np": {k: t.numpy() for k, t in aft_pin.items()},
+                        "aft_cap": need_aft if aft_pin else 0,
+                        "event": torch.cuda.Event(),
+                    }
+                )
+        elif chunk_aft and pinned_slots[0]["aft_cap"] < need_aft:
+            for slot in pinned_slots:
+                slot["event"].synchronize()
+                aft_pin = {
+                    k: torch.empty(
+                        (need_aft, *chunk_aft[k].shape[1:]),
+                        dtype=torch.from_numpy(chunk_aft[k][:0]).dtype,
+                        pin_memory=True,
+                    )
+                    for k in AFT_ARRAY_KEYS
+                }
+                slot["aft_pin"] = aft_pin
+                slot["aft_np"] = {k: t.numpy() for k, t in aft_pin.items()}
+                slot["aft_cap"] = need_aft
+        return pinned_slots
 
     stop_requested = False
     stop_reason: str | None = None
@@ -838,11 +909,15 @@ def train_reanalyze(cfg: ReanalyzeConfig) -> dict[str, Any]:
             run_state_path,
         )
 
+    # The teacher is frozen for the run. Shard identity survives epoch shuffling.
+    teacher_cache: dict[Path, np.ndarray] = {}
+
     def _run_chunk_batches(
         chunk_dec: dict[str, np.ndarray],
         chunk_aft: dict[str, np.ndarray],
         chunk_rng: np.random.Generator,
         acc_loss: torch.Tensor,
+        paths: Sequence[Path] = (),
     ) -> tuple[int, float]:
         nonlocal opt_step
         c_dec = int(chunk_dec["dec_hero_hex"].shape[0])
@@ -850,52 +925,154 @@ def train_reanalyze(cfg: ReanalyzeConfig) -> dict[str, Any]:
         if c_dec == 0:
             return 0, cfg.lr
 
+        cacheable = (device.type == "cuda" and cfg.fast_kernels is not False and bool(paths) and cfg.epochs > 1
+                     and prev_eval_model is not None and cfg.beta_prev_kl > 0
+                     and n_dec * NUM_ACTIONS * 2 <= 3_000_000_000
+                     and c_dec * NUM_ACTIONS * 2 <= 512_000_000)
+        cached = cacheable and all(p in teacher_cache for p in paths)
+        teacher = None
+        if cacheable:
+            if cached:
+                teacher = torch.from_numpy(
+                    np.concatenate([teacher_cache[p] for p in paths])
+                ).to(device)
+            else:
+                teacher = torch.zeros((c_dec, NUM_ACTIONS), device=device, dtype=torch.float16)
+
         c_steps = max(1, math.ceil(c_dec / cfg.batch_size))
         perm = chunk_rng.permutation(c_dec)
         aft_perm = chunk_rng.permutation(c_aft) if c_aft > 0 else None
         aft_mb_size = max(1, math.ceil(c_aft / c_steps)) if c_aft > 0 else 0
-        aft_cursor = 0
         n_b = 0
         lr_local = cfg.lr
 
+        step_slices: list[tuple[np.ndarray, np.ndarray | None]] = []
+        aft_cursor = 0
         for s0 in range(0, c_dec, cfg.batch_size):
-            idx = perm[s0 : s0 + cfg.batch_size]
+            idx_s = perm[s0 : s0 + cfg.batch_size]
+            if aft_perm is not None:
+                a_idx_s: np.ndarray | None = aft_perm[aft_cursor : aft_cursor + aft_mb_size]
+                aft_cursor += len(a_idx_s)
+            else:
+                a_idx_s = None
+            step_slices.append((idx_s, a_idx_s))
+
+        cast_obs = native is not None and amp_dtype != torch.float32
+
+        if stage_pool is not None:
+            slots = _ensure_pinned_slots(chunk_dec, chunk_aft, aft_mb_size)
+
+            def _stage(slot_i: int, idx_s: np.ndarray, a_idx_s: np.ndarray | None) -> tuple[int, int, int]:
+                slot = slots[slot_i]
+                slot["event"].synchronize()
+                nd = int(idx_s.shape[0])
+                dec_np = slot["dec_np"]
+                for k in DEC_ARRAY_KEYS:
+                    np.take(chunk_dec[k], idx_s, axis=0, out=dec_np[k][:nd])
+                slot["idx_np"][:nd] = idx_s
+                na = int(a_idx_s.shape[0]) if a_idx_s is not None else 0
+                if na > 0:
+                    aft_np = slot["aft_np"]
+                    for k in AFT_ARRAY_KEYS:
+                        np.take(chunk_aft[k], a_idx_s, axis=0, out=aft_np[k][:na])
+                return slot_i, nd, na
+
+            next_fut = stage_pool.submit(_stage, 0, step_slices[0][0], step_slices[0][1])
+        else:
+            slots = []
+            next_fut = None
+
+        for step_i, (idx, a_idx) in enumerate(step_slices):
             lr_local = _compute_reanalyze_lr(opt_step, total_opt_steps, cfg.lr)
             for pg in optimizer.param_groups:
                 pg["lr"] = lr_local
             opt_step += 1
 
-            obs = {k: transfer(chunk_dec[f"dec_{k}"][idx]) for k in DEC_OBS_KEYS}
-            pi_s = transfer(chunk_dec["dec_pi_search"][idx])
-            v_s = transfer(chunk_dec["dec_v_search"][idx])
-            z_t = transfer(chunk_dec["dec_win_targets"][idx])
-            sc_t = transfer(chunk_dec["dec_final_scores"][idx])
-            cat_t = transfer(chunk_dec["dec_final_cat_scores"][idx])
-            cb_t = transfer(chunk_dec["dec_final_cubes"][idx])
-            tr_t = transfer(chunk_dec["dec_turns_left"][idx])
+            if next_fut is not None:
+                slot_i, n_d, n_a = next_fut.result()
+                slot = slots[slot_i]
+                dec_pin = slot["dec_pin"]
+                obs = {}
+                for k in DEC_OBS_KEYS:
+                    t = dec_pin[f"dec_{k}"][:n_d].to(device, non_blocking=True)
+                    if cast_obs and k in FLOAT_OBS_KEYS:
+                        t = t.to(amp_dtype)
+                    obs[k] = t
+                pi_s = dec_pin["dec_pi_search"][:n_d].to(device, non_blocking=True)
+                v_s = dec_pin["dec_v_search"][:n_d].to(device, non_blocking=True)
+                z_t = dec_pin["dec_win_targets"][:n_d].to(device, non_blocking=True)
+                sc_t = dec_pin["dec_final_scores"][:n_d].to(device, non_blocking=True)
+                cat_t = dec_pin["dec_final_cat_scores"][:n_d].to(device, non_blocking=True)
+                cb_t = dec_pin["dec_final_cubes"][:n_d].to(device, non_blocking=True)
+                tr_t = dec_pin["dec_turns_left"][:n_d].to(device, non_blocking=True)
+                idx_dev = (
+                    slot["idx_pin"][:n_d].to(device, non_blocking=True)
+                    if teacher is not None
+                    else None
+                )
+                combined = {k: obs[k] for k in AFT_OBS_KEYS}
+                if n_a > 0:
+                    aft_pin = slot["aft_pin"]
+                    for k in AFT_OBS_KEYS:
+                        av = aft_pin[f"aft_{k}"][:n_a].to(device, non_blocking=True)
+                        if cast_obs and k in FLOAT_OBS_KEYS:
+                            av = av.to(amp_dtype)
+                        combined[k] = torch.cat((combined[k], av))
+                    a_z_dev = aft_pin["aft_win_targets"][:n_a].to(device, non_blocking=True)
+                    a_sc_dev = aft_pin["aft_final_scores"][:n_a].to(device, non_blocking=True)
+                else:
+                    a_z_dev = None
+                    a_sc_dev = None
+                slot["event"].record(torch.cuda.current_stream(device))
+                if step_i + 1 < len(step_slices):
+                    nxt_idx, nxt_a = step_slices[step_i + 1]
+                    next_fut = stage_pool.submit(_stage, 1 - slot_i, nxt_idx, nxt_a)
+                else:
+                    next_fut = None
+            else:
+                n_d = int(idx.shape[0])
+                n_a = int(a_idx.shape[0]) if a_idx is not None else 0
+                obs = {k: transfer(chunk_dec[f"dec_{k}"][idx]) for k in DEC_OBS_KEYS}
+                pi_s = transfer(chunk_dec["dec_pi_search"][idx])
+                v_s = transfer(chunk_dec["dec_v_search"][idx])
+                z_t = transfer(chunk_dec["dec_win_targets"][idx])
+                sc_t = transfer(chunk_dec["dec_final_scores"][idx])
+                cat_t = transfer(chunk_dec["dec_final_cat_scores"][idx])
+                cb_t = transfer(chunk_dec["dec_final_cubes"][idx])
+                tr_t = transfer(chunk_dec["dec_turns_left"][idx])
+                idx_dev = transfer(idx) if teacher is not None else None
+                combined = {k: obs[k] for k in AFT_OBS_KEYS}
+                if n_a > 0 and a_idx is not None:
+                    combined = {
+                        k: torch.cat((v, transfer(chunk_aft[f"aft_{k}"][a_idx])))
+                        for k, v in combined.items()
+                    }
+                    a_z_dev = transfer(chunk_aft["aft_win_targets"][a_idx])
+                    a_sc_dev = transfer(chunk_aft["aft_final_scores"][a_idx])
+                else:
+                    a_z_dev = None
+                    a_sc_dev = None
 
-            a_idx = aft_perm[aft_cursor : aft_cursor + aft_mb_size] if aft_perm is not None else ()
-            aft_cursor += len(a_idx)
-            combined = {k: obs[k] for k in AFT_OBS_KEYS}
-            if len(a_idx):
-                combined = {
-                    k: torch.cat((v, transfer(chunk_aft[f"aft_{k}"][a_idx])))
-                    for k, v in combined.items()
-                }
             if use_compile:
                 combined = _pad_obs_dict_to_size(combined, AFT_OBS_KEYS, cfg.batch_size + aft_slot)
 
-            optimizer.zero_grad(set_to_none=True)
+            if not native:
+                optimizer.zero_grad(set_to_none=True)
             if use_cudagraphs:
                 torch.compiler.cudagraph_mark_step_begin()
             with torch.amp.autocast(device.type, enabled=amp_enabled, dtype=amp_dtype):
                 prev_lp = None
-                if prev_eval_model is not None and cfg.beta_prev_kl > 0.0:
+                if cached and teacher is not None and idx_dev is not None:
+                    prev_lp = teacher.index_select(0, idx_dev).float()
+                elif prev_eval_model is not None and cfg.beta_prev_kl > 0.0:
                     with torch.no_grad():
                         p_out = prev_eval_model(**obs, return_aux=False)
                         prev_lp = F.log_softmax(p_out["policy_logits"].float(), dim=-1)
+                        if teacher is not None and idx_dev is not None:
+                            legal_lp = prev_lp.masked_fill(obs["action_mask"] == 0, 0)
+                            teacher.index_copy_(0, idx_dev, legal_lp.half())
                 both = train_model(**combined, action_mask=None, mask_illegal=False, return_aux=True)
-            out = {k: v[:len(idx)] for k, v in both.items()}
+            out = {k: v[:n_d] for k, v in both.items()}
             out["policy_logits"] = out["policy_logits"].float().masked_fill(
                 obs["action_mask"] == 0, MASKED_LOGIT
             )
@@ -903,7 +1080,7 @@ def train_reanalyze(cfg: ReanalyzeConfig) -> dict[str, Any]:
                 out["policy_logits"], pi_s, obs["action_mask"], prev_lp
             )
             v_targ = _blend_value_targets(z_t, v_s, obs["active_seats"], cfg.alpha_z)
-            all_valid = torch.ones((idx.shape[0],), device=device, dtype=torch.bool)
+            all_valid = torch.ones((n_d,), device=device, dtype=torch.bool)
             v_dec_loss = masked_value_loss(
                 out["v_dec_win"], v_targ, obs["active_seats"], sc_t, all_valid
             )
@@ -911,18 +1088,16 @@ def train_reanalyze(cfg: ReanalyzeConfig) -> dict[str, Any]:
                 out["pmf_dec"], sc_t, obs["active_seats"], all_valid
             )
 
-            if len(a_idx):
-                rows = slice(len(idx), len(idx) + len(a_idx))
+            if n_a > 0 and a_z_dev is not None and a_sc_dev is not None:
+                rows = slice(n_d, n_d + n_a)
                 a_out = {k: v[rows] for k, v in both.items()}
-                a_z = transfer(chunk_aft["aft_win_targets"][a_idx])
-                a_sc = transfer(chunk_aft["aft_final_scores"][a_idx])
                 a_seats = combined["active_seats"][rows]
-                a_valid = torch.ones((a_idx.shape[0],), device=device, dtype=torch.bool)
+                a_valid = torch.ones((n_a,), device=device, dtype=torch.bool)
                 v_aft_loss = masked_value_loss(
-                    a_out["v_after_win"], a_z, a_seats, a_sc, a_valid
+                    a_out["v_after_win"], a_z_dev, a_seats, a_sc_dev, a_valid
                 )
                 pmf_aft_loss = masked_pmf_loss(
-                    a_out["pmf_after"], a_sc, a_seats, a_valid
+                    a_out["pmf_after"], a_sc_dev, a_seats, a_valid
                 )
             else:
                 v_aft_loss = torch.zeros((), device=device)
@@ -951,7 +1126,9 @@ def train_reanalyze(cfg: ReanalyzeConfig) -> dict[str, Any]:
                 + aux_total
             )
 
-            if use_scaler:
+            if native:
+                native.step(loss, cfg.max_grad_norm)
+            elif use_scaler:
                 scaler.scale(loss).backward()
                 scaler.unscale_(optimizer)
                 nn.utils.clip_grad_norm_(model.parameters(), cfg.max_grad_norm)
@@ -966,6 +1143,12 @@ def train_reanalyze(cfg: ReanalyzeConfig) -> dict[str, Any]:
                 acc_loss += loss.detach()
             n_b += 1
 
+        if teacher is not None and not cached:
+            offset = 0
+            for path in paths:
+                end = offset + plan.shard_counts[path][0]
+                teacher_cache[path] = teacher[offset:end].cpu().numpy()
+                offset = end
         return n_b, lr_local
 
     print(
@@ -988,6 +1171,7 @@ def train_reanalyze(cfg: ReanalyzeConfig) -> dict[str, Any]:
                 final_status = "wall_limit_clean"
                 break
 
+            epoch_start = time.monotonic()
             train_model.train()
             acc_loss = torch.zeros((), device=device)
             n_batches = 0
@@ -1000,7 +1184,7 @@ def train_reanalyze(cfg: ReanalyzeConfig) -> dict[str, Any]:
                 batches = _prefetch_chunks(chunks[c_start:], plan.shard_counts)
                 for ci, (ch_dec, ch_aft) in enumerate(batches, start=c_start):
                     ch_rng = np.random.default_rng(int(cfg.seed) + epoch * 100003 + ci * 1009)
-                    nb, lr_now = _run_chunk_batches(ch_dec, ch_aft, ch_rng, acc_loss)
+                    nb, lr_now = _run_chunk_batches(ch_dec, ch_aft, ch_rng, acc_loss, chunks[ci])
                     n_batches += nb
                     del ch_dec, ch_aft
 
@@ -1041,10 +1225,11 @@ def train_reanalyze(cfg: ReanalyzeConfig) -> dict[str, Any]:
                 _write_state("failed_nonfinite", epoch, error="non-finite model parameters detected")
                 break
 
+            train_ms = (time.monotonic() - epoch_start) * 1000 / max(1, n_batches)
             if use_streaming:
                 val_stats = _eval_reanalyze_val_stream(
-                    model,
-                    prev_model,
+                    native.model if native else model,
+                    prev_eval_model,
                     plan.val_paths,
                     plan.shard_counts,
                     cfg,
@@ -1055,8 +1240,8 @@ def train_reanalyze(cfg: ReanalyzeConfig) -> dict[str, Any]:
                 )
             else:
                 val_stats = _eval_reanalyze_val(
-                    model,
-                    prev_model,
+                    native.model if native else model,
+                    prev_eval_model,
                     va_dec,
                     va_aft,
                     cfg,
@@ -1070,6 +1255,7 @@ def train_reanalyze(cfg: ReanalyzeConfig) -> dict[str, Any]:
                 "epoch": epoch,
                 "opt_step": int(opt_step),
                 "lr": lr_now,
+                "train_ms_per_step": train_ms,
                 "train_loss": float((acc_loss / max(1, n_batches)).item()),
                 **val_stats,
                 "elapsed_sec": round(time.monotonic() - t_start, 3),
@@ -1122,6 +1308,8 @@ def train_reanalyze(cfg: ReanalyzeConfig) -> dict[str, Any]:
         _write_state("failed_error", cur_epoch, error=str(exc))
         raise
     finally:
+        if stage_pool is not None:
+            stage_pool.shutdown(wait=True)
         if signals_installed:
             try:
                 signal.signal(signal.SIGTERM, prev_sigterm)
@@ -1169,6 +1357,7 @@ def parse_args(argv: Sequence[str] | None = None) -> ReanalyzeConfig:
     p.add_argument("--max-grad-norm", type=float, default=0.5)
     p.add_argument("--device", default="auto")
     p.add_argument("--amp", action=argparse.BooleanOptionalAction, default=True)
+    p.add_argument("--fast-kernels", action=argparse.BooleanOptionalAction)
     p.add_argument("--compile", action="store_true", default=False)
     p.add_argument(
         "--compile-mode",
@@ -1200,6 +1389,7 @@ def parse_args(argv: Sequence[str] | None = None) -> ReanalyzeConfig:
         max_grad_norm=a.max_grad_norm,
         device=a.device,
         amp=a.amp,
+        fast_kernels=a.fast_kernels,
         compile=a.compile,
         compile_mode=a.compile_mode,
         chunk_shards=a.chunk_shards,

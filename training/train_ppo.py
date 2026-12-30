@@ -21,6 +21,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 import harmonies_py as hp
+from training.inference import InferenceGraph
 from training.export_weights import export_hrm1_file
 from training.model import (
     HarmoniesNet,
@@ -752,7 +753,7 @@ def _select_amp_dtype(device: torch.device, use_amp: bool) -> tuple[bool, torch.
         if not arch.startswith(("gfx90a", "gfx94", "gfx95", "gfx11", "gfx12")):
             return True, torch.float16, True
     major, _minor = torch.cuda.get_device_capability(device)
-    if major >= 8:
+    if torch.version.hip or major >= 8:
         try:
             native_bf16 = bool(torch.cuda.is_bf16_supported(including_emulation=False))
         except TypeError:
@@ -769,6 +770,24 @@ def _can_compile(device: torch.device, requested: bool) -> bool:
         print("Disabling torch.compile on Windows ROCm", flush=True)
         return False
     return True
+
+
+def _native_trainer(model, optimizer, scaler, dtype, requested):
+    if requested is False or dtype == torch.float32 or model.cfg.d_hex not in (96, 128, 192):
+        return None
+    device = next(model.parameters()).device
+    if not torch.version.hip and torch.cuda.get_device_capability(device) < (7, 5):
+        return None
+    try:
+        from training.fast_kernels import O2MasterOptimizer, kernels
+
+        kernels(device, dtype)
+    except (ImportError, OSError, RuntimeError, AttributeError) as exc:
+        if requested:
+            raise
+        print(f"Fused kernels unavailable, using autocast ({exc})", flush=True)
+        return None
+    return O2MasterOptimizer(model, optimizer, scaler, dtype)
 
 
 def _atomic_torch_save(payload: dict[str, Any], path: Path) -> None:
@@ -793,7 +812,7 @@ def _atomic_write_json(payload: dict[str, Any], path: Path) -> None:
 
 
 def _weights_are_finite(model: nn.Module) -> bool:
-    return all(bool(torch.isfinite(p).all().item()) for p in model.parameters())
+    return bool(torch.stack([torch.isfinite(p).all() for p in model.parameters()]).all().item())
 
 
 def _format_milestone_name(step: int) -> str:
@@ -854,6 +873,7 @@ class TrainConfig:
     preset: str = "base"
     device: str = "auto"
     amp: bool = True
+    fast_kernels: bool | None = None
     compile: bool = False
     compile_mode: str = "default"
     profile_perf: bool = False
@@ -986,7 +1006,8 @@ def _eval_pfsp_slot_logits(
     use_cudagraphs: bool,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Evaluates one PFSP opponent slot through the shared compiled exec model."""
-    torch._foreach_copy_(opp_exec_params, slot_params)
+    if slot_params:
+        torch._foreach_copy_(opp_exec_params, slot_params)
     n_total = int(slot_idxs.size)
     idx_all = torch.from_numpy(slot_idxs).to(
         device=device, dtype=torch.long, non_blocking=True
@@ -1214,8 +1235,18 @@ def train_ppo(cfg: TrainConfig) -> dict[str, Any]:
         eval_exec_params = list(eval_exec_model.parameters())
 
     use_static_compile = _can_compile(device, cfg.compile)
-    train_model: nn.Module = model
-    hero_eval_model: nn.Module = model
+    native = _native_trainer(model, optimizer, scaler, amp_dtype, cfg.fast_kernels)
+    if native:
+        from training.fast_kernels import native_copy
+
+        amp_enabled = False
+        eval_exec_model = native_copy(ema_model, amp_dtype)
+        eval_exec_params = list(eval_exec_model.parameters())
+        if opp_exec_model is not None:
+            opp_exec_model = native_copy(opp_exec_model, amp_dtype)
+            opp_exec_params = list(opp_exec_model.parameters())
+    train_model: nn.Module = native.model if native else model
+    hero_eval_model: nn.Module = train_model
     ema_eval_model: nn.Module = eval_exec_model if eval_exec_model is not None else ema_model
     opp_exec_eval: nn.Module | None = opp_exec_model
     use_cudagraphs = use_static_compile and cfg.compile_mode == "reduce-overhead"
@@ -1223,7 +1254,7 @@ def train_ppo(cfg: TrainConfig) -> dict[str, Any]:
         # Static-shape Inductor graphs avoid dynamic=True backward stalls on SM 8.9
         # while keeping rollout, EMA, afterstate, and shared PFSP eval fully compiled.
         train_model = torch.compile(
-            model,
+            train_model,
             mode=cfg.compile_mode,
             dynamic=False,
         )
@@ -1252,6 +1283,13 @@ def train_ppo(cfg: TrainConfig) -> dict[str, Any]:
     batch_size = n_envs * t_steps
     b_pfsp = min(n_envs, max(128, n_envs // 2))
     eval_chunk = min(batch_size, max(4096, cfg.minibatch_size))
+    if native and not use_static_compile:
+        hero_eval_model = InferenceGraph(train_model, n_envs)
+        eval_chunk = min(eval_chunk, 2048)
+        ema_eval_model = InferenceGraph(ema_eval_model, eval_chunk, policy_only=True)
+        if opp_exec_model is not None:
+            b_pfsp = min(b_pfsp, 128)
+            opp_exec_eval = InferenceGraph(opp_exec_model, b_pfsp, policy_only=True)
     aft_slot = max(1, cfg.minibatch_size // 4)
     total_updates = max(1, math.ceil(cfg.total_steps / batch_size))
 
@@ -1307,9 +1345,23 @@ def train_ppo(cfg: TrainConfig) -> dict[str, Any]:
     step_buf = _alloc_step_np(n_envs)
     env.encode_into(**cur_obs)
 
-    # Pre-allocate rollout storage on CPU (contiguous numpy arrays).
+    is_cuda = device.type == "cuda"
+    gpu_rollout = bool(native and batch_size * 4608 < 1_500_000_000)
+    gpu_obs = {
+        k: torch.zeros((t_steps, *v.shape), device=device,
+                       dtype=amp_dtype if v.is_floating_point() else v.dtype)
+        for k, v in cur_obs_pin.items()
+    } if gpu_rollout else {}
+    gpu_stage_f32 = {
+        k: torch.empty(v.shape, device=device, dtype=v.dtype)
+        for k, v in cur_obs_pin.items()
+        if v.is_floating_point() and amp_dtype != v.dtype
+    } if gpu_rollout else {}
+    gpu_logp = torch.empty((t_steps, n_envs), device=device, dtype=torch.float32) if is_cuda else None
+    gpu_val = torch.empty((t_steps, n_envs), device=device, dtype=torch.float32) if is_cuda else None
     rb_obs = {
         k: np.zeros((t_steps,) + v.shape, dtype=v.dtype) for k, v in cur_obs.items()
+        if not gpu_rollout or k == "active_seats"
     }
     rb_actions = np.zeros((t_steps, n_envs), dtype=np.int64)
     rb_logp = np.zeros((t_steps, n_envs), dtype=np.float32)
@@ -1342,7 +1394,6 @@ def train_ppo(cfg: TrainConfig) -> dict[str, Any]:
 
     perf_profile_path = out_dir / "perf_profile.jsonl"
     session_update_idx = 0
-    is_cuda = device.type == "cuda"
     ema_params_list = list(ema_model.parameters())
     model_params_list = list(model.parameters())
 
@@ -1486,12 +1537,21 @@ def train_ppo(cfg: TrainConfig) -> dict[str, Any]:
             for pg in optimizer.param_groups:
                 pg["lr"] = lr_now
 
-            model.eval()
+            train_model.eval()
             if cfg.pfsp and update_idx > 1:
                 _refresh_resident_opponents()
             episodes_finished = 0
             ep_scores_sum = 0.0
             n_active_opps = len(active_opp_meta)
+            # PFSP samples with replacement. Equal snapshots share one evaluation.
+            representatives: dict[str, int] = {}
+            slot_map = np.arange(active_k)
+            for slot, (_, name) in enumerate(active_opp_meta):
+                if native:
+                    slot_map[slot] = representatives.setdefault(name, slot)
+                else:
+                    representatives[str(slot)] = slot
+            resident_slot = None
 
             if prof_on:
                 t_rollout_start = time.perf_counter()
@@ -1499,8 +1559,8 @@ def train_ppo(cfg: TrainConfig) -> dict[str, Any]:
             with torch.no_grad():
                 for t in range(t_steps):
                     ap = env.active_players()
-                    for k, v in cur_obs.items():
-                        rb_obs[k][t] = v
+                    for k in rb_obs:
+                        rb_obs[k][t] = cur_obs[k]
                     rb_active_player[t] = ap
 
                     is_mirror = env_tier_id == 0
@@ -1513,9 +1573,17 @@ def train_ppo(cfg: TrainConfig) -> dict[str, Any]:
 
                     if prof_on:
                         ts0 = time.perf_counter()
-                    obs_t = {
-                        k: v.to(device, non_blocking=True) for k, v in cur_obs_pin.items()
-                    }
+                    if gpu_rollout:
+                        obs_t = {k: v[t] for k, v in gpu_obs.items()}
+                        for k, value in obs_t.items():
+                            stage = gpu_stage_f32.get(k)
+                            if stage is not None:
+                                stage.copy_(cur_obs_pin[k], non_blocking=True)
+                                value.copy_(stage)
+                            else:
+                                value.copy_(cur_obs_pin[k], non_blocking=True)
+                    else:
+                        obs_t = {k: v.to(device, non_blocking=True) for k, v in cur_obs_pin.items()}
                     if use_cudagraphs:
                         torch.compiler.cudagraph_mark_step_begin()
                     obs_no_mask = {k: obs_t[k] for k in AFT_OBS_KEYS}
@@ -1547,14 +1615,15 @@ def train_ppo(cfg: TrainConfig) -> dict[str, Any]:
                     if prof_on:
                         ts0 = time.perf_counter()
                     if is_pfsp_turn.any() and opp_exec_eval is not None:
-                        for slot in range(n_active_opps):
-                            slot_idxs = np.flatnonzero(is_pfsp_turn & (env_opp_slot_np == slot))
+                        assigned = slot_map[env_opp_slot_np]
+                        for slot in representatives.values():
+                            slot_idxs = np.flatnonzero(is_pfsp_turn & (assigned == slot))
                             if slot_idxs.size == 0:
                                 continue
                             idx_t, o_logits = _eval_pfsp_slot_logits(
                                 opp_exec_eval,
                                 opp_exec_params,
-                                opp_slot_params[slot],
+                                opp_slot_params[slot] if resident_slot != slot else [],
                                 obs_t,
                                 slot_idxs,
                                 b_pfsp,
@@ -1564,6 +1633,7 @@ def train_ppo(cfg: TrainConfig) -> dict[str, Any]:
                                 amp_dtype=amp_dtype,
                                 use_cudagraphs=use_cudagraphs,
                             )
+                            resident_slot = slot
                             o_probs = F.softmax(o_logits, dim=-1)
                             o_acts = torch.multinomial(o_probs, num_samples=1).squeeze(-1)
                             actions_gpu.index_copy_(0, idx_t, o_acts)
@@ -1584,16 +1654,18 @@ def train_ppo(cfg: TrainConfig) -> dict[str, Any]:
                     if prof_on:
                         t_roll_greedy_ms += (time.perf_counter() - ts0) * 1000.0
 
-                    # Synchronize step outputs back to CPU before step_into mutates cur_obs_pin.
+                    # Synchronize only actions back to CPU before step_into mutates cur_obs_pin.
+                    if gpu_logp is not None and gpu_val is not None:
+                        gpu_logp[t].copy_(chosen_logp)
+                        gpu_val[t].copy_(val_scalar_gpu)
+                    else:
+                        rb_logp[t] = chosen_logp.cpu().numpy().astype(np.float32)
+                        rb_val[t] = val_scalar_gpu.cpu().numpy().astype(np.float32)
                     actions_np = actions_gpu.cpu().numpy().astype(np.uint16)
-                    logp_np = chosen_logp.cpu().numpy().astype(np.float32)
-                    val_np = val_scalar_gpu.cpu().numpy().astype(np.float32)
                     if g_acts is not None:
                         actions_np[greedy_idxs] = g_acts
 
                     rb_actions[t] = actions_np.astype(np.int64)
-                    rb_logp[t] = logp_np
-                    rb_val[t] = val_np
 
                     if prof_on:
                         ts0 = time.perf_counter()
@@ -1638,6 +1710,10 @@ def train_ppo(cfg: TrainConfig) -> dict[str, Any]:
                             ep_scores_sum += float(step_buf["final_scores"][idx, :np_prev].mean())
                             _assign_env_opponent(int(idx), int(env_np_new[idx]))
 
+                if gpu_logp is not None and gpu_val is not None:
+                    rb_logp[:] = gpu_logp.cpu().numpy()
+                    rb_val[:] = gpu_val.cpu().numpy()
+
                 # Full 4-seat bootstrap value vectors for trailing incomplete episodes.
                 if prof_on:
                     ts0 = time.perf_counter()
@@ -1671,7 +1747,7 @@ def train_ppo(cfg: TrainConfig) -> dict[str, Any]:
                     ts0 = time.perf_counter()
                 aft_idxs = np.flatnonzero(rb_has_after.reshape(batch_size))
                 n_aft = int(aft_idxs.size)
-                aft_eval_chunk = n_envs if use_static_compile else eval_chunk
+                aft_eval_chunk = n_envs if use_static_compile or native else eval_chunk
                 if n_aft > 0:
                     aft_obs_t = {
                         k: torch.from_numpy(
@@ -1679,6 +1755,9 @@ def train_ppo(cfg: TrainConfig) -> dict[str, Any]:
                         ).to(device, non_blocking=True)
                         for k, v in rb_after_obs.items()
                     }
+                    if native:
+                        aft_obs_t = {k: v.to(amp_dtype) if v.is_floating_point() else v
+                                     for k, v in aft_obs_t.items()}
                     aft_vecs_parts: list[np.ndarray] = []
                     for a0 in range(0, n_aft, aft_eval_chunk):
                         a1 = min(n_aft, a0 + aft_eval_chunk)
@@ -1763,7 +1842,7 @@ def train_ppo(cfg: TrainConfig) -> dict[str, Any]:
             # Flatten rollout [T, N, ...] -> [B, ...]
             if prof_on:
                 ts0 = time.perf_counter()
-            flat_obs = {
+            flat_obs = {k: v.flatten(0, 1) for k, v in gpu_obs.items()} if gpu_rollout else {
                 k: torch.from_numpy(v.reshape((batch_size,) + v.shape[2:])).to(
                     device, non_blocking=True
                 )
@@ -1869,7 +1948,7 @@ def train_ppo(cfg: TrainConfig) -> dict[str, Any]:
                     torch.cuda.synchronize()
                 t_ema_precomp_ms = (time.perf_counter() - ts0) * 1000.0
 
-            # Zero per-minibatch GPU syncs: accumulate all scalars on GPU tensors.
+            # Accumulate metrics on device until the update is complete.
             acc_pg = torch.zeros((), device=device)
             acc_vdec = torch.zeros((), device=device)
             acc_vaft = torch.zeros((), device=device)
@@ -1883,7 +1962,7 @@ def train_ppo(cfg: TrainConfig) -> dict[str, Any]:
 
             if prof_on:
                 t_ppo_start = time.perf_counter()
-            model.train()
+            train_model.train()
             for _epoch in range(cfg.update_epochs):
                 perm = torch.randperm(batch_size, device=device)
                 aft_perm = torch.randperm(n_aft, device=device) if n_aft > 0 else None
@@ -1907,7 +1986,8 @@ def train_ppo(cfg: TrainConfig) -> dict[str, Any]:
                     mb_ema_lp = ema_logp_all[mb]
 
                     has_aft_mb = n_aft > 0 and aft_perm is not None and aft_cursor < n_aft
-                    optimizer.zero_grad(set_to_none=True)
+                    if not native:
+                        optimizer.zero_grad(set_to_none=True)
                     if use_cudagraphs:
                         torch.compiler.cudagraph_mark_step_begin()
                     if use_static_compile:
@@ -2101,7 +2181,9 @@ def train_ppo(cfg: TrainConfig) -> dict[str, Any]:
                         + eff_sl_kl * kl_sl
                     )
 
-                    if use_scaler:
+                    if native:
+                        native.step(loss, cfg.max_grad_norm)
+                    elif use_scaler:
                         scaler.scale(loss).backward()
                         scaler.unscale_(optimizer)
                         nn.utils.clip_grad_norm_(model.parameters(), cfg.max_grad_norm)
@@ -2159,7 +2241,9 @@ def train_ppo(cfg: TrainConfig) -> dict[str, Any]:
                             aft_has_term_t[a_idx],
                         )
                         ov_loss = cfg.vf_after_coef * v_aft_ov + cfg.pmf_coef * pmf_aft_ov
-                        if use_scaler:
+                        if native:
+                            native.step(ov_loss, cfg.max_grad_norm)
+                        elif use_scaler:
                             scaler.scale(ov_loss).backward()
                             scaler.unscale_(optimizer)
                             nn.utils.clip_grad_norm_(model.parameters(), cfg.max_grad_norm)
@@ -2196,7 +2280,7 @@ def train_ppo(cfg: TrainConfig) -> dict[str, Any]:
                     "minibatch_size": cfg.minibatch_size,
                     "n_aft": n_aft,
                     "amp_dtype": str(amp_dtype),
-                    "compile": bool(cfg.compile),
+                    "compile": use_static_compile,
                     "compile_mode": cfg.compile_mode,
                     "cuda_synced": bool(prof_sync),
                     "t_rollout_total_ms": round(t_rollout_total_ms, 3),
@@ -2439,6 +2523,7 @@ def parse_args(argv: list[str] | None = None) -> TrainConfig:
     p.add_argument("--preset", choices=["base", "medium", "large"], default="base")
     p.add_argument("--device", default="auto")
     p.add_argument("--amp", action=argparse.BooleanOptionalAction, default=True)
+    p.add_argument("--fast-kernels", action=argparse.BooleanOptionalAction)
     p.add_argument("--compile", action="store_true", default=False)
     p.add_argument(
         "--compile-mode",
@@ -2484,6 +2569,7 @@ def parse_args(argv: list[str] | None = None) -> TrainConfig:
         preset=a.preset,
         device=a.device,
         amp=a.amp,
+        fast_kernels=a.fast_kernels,
         compile=a.compile,
         compile_mode=a.compile_mode,
         profile_perf=a.profile_perf,
