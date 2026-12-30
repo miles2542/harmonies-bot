@@ -222,26 +222,50 @@ def _load_shard_chunk(
     total_dec = sum(c[0] for c in counts)
     total_aft = sum(c[1] for c in counts)
 
-    dec_out: dict[str, np.ndarray] = {}
-    aft_out: dict[str, np.ndarray] = {}
+    entries: list[tuple[Path, int, int, int, int]] = []
     dec_off = 0
     aft_off = 0
-
     for p, (nd, na) in zip(paths, counts):
+        entries.append((p, dec_off, nd, aft_off, na))
+        dec_off += nd
+        aft_off += na
+
+    dec_out: dict[str, np.ndarray] = {}
+    aft_out: dict[str, np.ndarray] = {}
+
+    def _fill_one(entry: tuple[Path, int, int, int, int], allocate: bool) -> None:
+        p, d_off, nd, a_off, na = entry
         with np.load(p, allow_pickle=False) as data:
             for keys, output, offset, size, total in (
-                (DEC_ARRAY_KEYS, dec_out, dec_off, nd, total_dec),
-                (AFT_ARRAY_KEYS, aft_out, aft_off, na, total_aft),
+                (DEC_ARRAY_KEYS, dec_out, d_off, nd, total_dec),
+                (AFT_ARRAY_KEYS, aft_out, a_off, na, total_aft),
             ):
                 if not size and (keys is AFT_ARRAY_KEYS or output):
                     continue
                 for k in keys:
                     array = data[k]
-                    if k not in output:
+                    if allocate and k not in output:
                         output[k] = np.empty((total, *array.shape[1:]), dtype=array.dtype)
                     output[k][offset : offset + size] = array
-            dec_off += nd
-            aft_off += na
+
+    # Seed pre-allocated buffers from the first shard (plus first afterstate shard if needed).
+    seeded: set[int] = {0}
+    _fill_one(entries[0], allocate=True)
+    if total_aft > 0 and not aft_out:
+        for i, entry in enumerate(entries[1:], start=1):
+            if entry[4] > 0:
+                _fill_one(entry, allocate=True)
+                seeded.add(i)
+                break
+
+    remaining = [entry for i, entry in enumerate(entries) if i not in seeded]
+    if len(remaining) > 1:
+        workers = min(4, len(remaining))
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            list(pool.map(lambda e: _fill_one(e, allocate=False), remaining))
+    else:
+        for entry in remaining:
+            _fill_one(entry, allocate=False)
 
     return dec_out, aft_out
 

@@ -63,6 +63,11 @@ class _NvRtcBackend:
             for pkg in ("cuda_nvrtc", "cu13", "cu12")
             for folder in ("lib", "bin")
         ]
+        if os.name != "nt":
+            roots.extend([
+                Path("/usr/local/cuda/lib64"),
+                Path("/usr/local/cuda/targets/x86_64-linux/lib"),
+            ])
         self.rtc = _library("nvrtc", *roots)
         if os.name == "nt":
             # NVRTC uses LoadLibrary internally and cannot see Python DLL directories.

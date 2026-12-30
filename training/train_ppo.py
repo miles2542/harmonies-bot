@@ -1583,7 +1583,14 @@ def train_ppo(cfg: TrainConfig) -> dict[str, Any]:
                             else:
                                 value.copy_(cur_obs_pin[k], non_blocking=True)
                     else:
-                        obs_t = {k: v.to(device, non_blocking=True) for k, v in cur_obs_pin.items()}
+                        obs_t = {
+                            k: (
+                                v.to(device, dtype=amp_dtype, non_blocking=True)
+                                if (native and v.is_floating_point())
+                                else v.to(device, non_blocking=True)
+                            )
+                            for k, v in cur_obs_pin.items()
+                        }
                     if use_cudagraphs:
                         torch.compiler.cudagraph_mark_step_begin()
                     obs_no_mask = {k: obs_t[k] for k in AFT_OBS_KEYS}
@@ -1718,7 +1725,12 @@ def train_ppo(cfg: TrainConfig) -> dict[str, Any]:
                 if prof_on:
                     ts0 = time.perf_counter()
                 next_obs_t = {
-                    k: v.to(device, non_blocking=True) for k, v in cur_obs_pin.items()
+                    k: (
+                        v.to(device, dtype=amp_dtype, non_blocking=True)
+                        if (native and v.is_floating_point())
+                        else v.to(device, non_blocking=True)
+                    )
+                    for k, v in cur_obs_pin.items()
                 }
                 if use_cudagraphs:
                     torch.compiler.cudagraph_mark_step_begin()
