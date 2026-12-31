@@ -104,7 +104,7 @@ Complete the current round so all players take an equal number of turns (e.g., i
 
 ### Landscape Categories
 
-Completed 4-high Sanctuary hexes are **excluded** from all base Landscape and Spirit scoring, though their top token color still counts as an adjacent color for Buildings and Sanctuaries. Unfinished Sanctuary stacks (height 2–3 non-standard prefixes remaining at game end) are evaluated in base Landscape scoring by their `(top_color, height)` (for example, an unfinished `[G, G]` stack scores as a height-2 Tree).
+Completed 4-high Sanctuary hexes are **excluded** from all base Landscape and Spirit scoring, though their top token color still counts as an adjacent color for Buildings and Sanctuaries. Unfinished Sanctuary stacks (height 2–3 non-standard prefixes remaining at game end) are evaluated in base Landscape scoring only when their `(top_color, height)` is valid for that landscape (for example, `[G, G]` scores as a height-2 Tree, whereas `[Y, Y]` or `[Bl, Bl]` do not score as height-1 Fields or Water).
 
 | Category | Score Rule |
 | --- | --- |

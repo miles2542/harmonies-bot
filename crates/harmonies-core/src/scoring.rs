@@ -251,7 +251,11 @@ pub fn score_player(
         let tc = TOP_COLOR[st];
         let h = STACK_HEIGHT[st];
         match tc {
-            c if c == Color::Blue as u8 => water_mask |= bit,
+            c if c == Color::Blue as u8 => {
+                if h == 1 {
+                    water_mask |= bit;
+                }
+            }
             c if c == Color::Grey as u8 => {
                 mountain_mask |= bit;
                 mountain_counts[(h - 1) as usize] += 1;
@@ -267,7 +271,11 @@ pub fn score_player(
                     };
                 }
             }
-            c if c == Color::Yellow as u8 => field_mask |= bit,
+            c if c == Color::Yellow as u8 => {
+                if h == 1 {
+                    field_mask |= bit;
+                }
+            }
             c if c == Color::Red as u8 => {
                 if h >= 2 {
                     building_mask |= bit;
