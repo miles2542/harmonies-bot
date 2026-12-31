@@ -871,12 +871,14 @@ pub fn encode_obs_into_version(
         while it != 0 {
             let h = it.trailing_zeros() as usize;
             it &= it - 1;
-            let tc = TOP_COLOR[hero.board.state_raw(h as u8) as usize];
-            if tc == Color::Blue as u8 {
+            let st = hero.board.state_raw(h as u8) as usize;
+            let tc = TOP_COLOR[st];
+            let sh = STACK_HEIGHT[st];
+            if tc == Color::Blue as u8 && sh == 1 {
                 water_mask |= 1u32 << h;
             } else if tc == Color::Grey as u8 {
                 mountain_mask |= 1u32 << h;
-            } else if tc == Color::Yellow as u8 {
+            } else if tc == Color::Yellow as u8 && sh == 1 {
                 field_mask |= 1u32 << h;
             }
         }

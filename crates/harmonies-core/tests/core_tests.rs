@@ -761,6 +761,26 @@ fn sanctuary_prefix_completion_unfinished_and_cube_storage() {
     assert_ne!(b_unf.state_raw(h_u), StackState::Tree2 as u8);
     assert_eq!(score_player(&b_unf, side, &no_cards, 0, 0, false).trees, 3);
 
+    // Unfinished Sanctuary stacks with height > 1 topped by Yellow (e.g. [Y, Y] / [G, G, Y])
+    // or Blue (e.g. [Bl, Bl] / [Y, Bl]) do NOT count as height-1 Fields or Water.
+    let mut b_side_c = Board::new(BoardSide::SideC);
+    let h_f1 = coord_to_idx(BoardSide::SideC, 3, 3).unwrap();
+    let h_yy = coord_to_idx(BoardSide::SideC, 4, 3).unwrap();
+    let h_f2 = coord_to_idx(BoardSide::SideC, 6, 3).unwrap();
+    let h_f3 = coord_to_idx(BoardSide::SideC, 6, 4).unwrap();
+    b_side_c.set_cell(BoardSide::SideC, h_f1, StackState::Field, false);
+    b_side_c.set_cell(BoardSide::SideC, h_yy, StackState::Prefix55, false);
+    b_side_c.set_cell(BoardSide::SideC, h_f2, StackState::Field, false);
+    b_side_c.set_cell(BoardSide::SideC, h_f3, StackState::Field, false);
+    assert_eq!(score_player(&b_side_c, BoardSide::SideC, &no_cards, 0, 0, false).fields, 5);
+
+    let mut b_w = Board::new(BoardSide::SideC);
+    let h_w1 = coord_to_idx(BoardSide::SideC, 1, 1).unwrap();
+    let h_bb = coord_to_idx(BoardSide::SideC, 2, 1).unwrap();
+    b_w.set_cell(BoardSide::SideC, h_w1, StackState::Water, false);
+    b_w.set_cell(BoardSide::SideC, h_bb, StackState::Prefix11, false);
+    assert_eq!(score_player(&b_w, BoardSide::SideC, &no_cards, 0, 0, false).water, 0);
+
     // Single-start Sanctuary binding: once S64 [5, 1, 1, 1] is started on one hex ([5, 1]),
     // another Field ([5]) hex cannot start a second S64 stack while the first is in progress.
     let mut b_bind = Board::new(side);
