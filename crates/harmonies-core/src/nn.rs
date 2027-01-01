@@ -1185,6 +1185,9 @@ pub struct NnOutput {
     pub pmf_dec: [[f32; SCORE_PMF_BINS]; MAX_PLAYERS],
     pub v_after_win: [f32; MAX_PLAYERS],
     pub pmf_after: [[f32; SCORE_PMF_BINS]; MAX_PLAYERS],
+    pub exp_dec: [f32; MAX_PLAYERS],
+    pub exp_after: [f32; MAX_PLAYERS],
+    pub has_exp_scores: bool,
 }
 
 impl Default for NnOutput {
@@ -1201,6 +1204,9 @@ impl NnOutput {
             pmf_dec: [[0.0; SCORE_PMF_BINS]; MAX_PLAYERS],
             v_after_win: [0.0; MAX_PLAYERS],
             pmf_after: [[0.0; SCORE_PMF_BINS]; MAX_PLAYERS],
+            exp_dec: [0.0; MAX_PLAYERS],
+            exp_after: [0.0; MAX_PLAYERS],
+            has_exp_scores: false,
         }
     }
 }
@@ -2968,6 +2974,7 @@ impl HarmoniesNet {
                     &mut s.val_glob,
                     &mut out.v_dec_win,
                     &mut out.pmf_dec,
+                    &mut out.exp_dec,
                 );
                 eval_value_head(
                     &self.v_after,
@@ -2980,7 +2987,9 @@ impl HarmoniesNet {
                     &mut s.val_glob,
                     &mut out.v_after_win,
                     &mut out.pmf_after,
+                    &mut out.exp_after,
                 );
+                out.has_exp_scores = true;
             }
             EvalMode::Decision { need_pmf } => {
                 eval_value_head(
@@ -2994,7 +3003,9 @@ impl HarmoniesNet {
                     &mut s.val_glob,
                     &mut out.v_dec_win,
                     &mut out.pmf_dec,
+                    &mut out.exp_dec,
                 );
+                out.has_exp_scores = need_pmf;
             }
             EvalMode::Afterstate { need_pmf } => {
                 eval_value_head(
@@ -3008,7 +3019,9 @@ impl HarmoniesNet {
                     &mut s.val_glob,
                     &mut out.v_after_win,
                     &mut out.pmf_after,
+                    &mut out.exp_after,
                 );
+                out.has_exp_scores = need_pmf;
             }
         }
     }
@@ -3055,6 +3068,7 @@ fn eval_value_head(
     val_glob: &mut [f32],
     out_win: &mut [f32; MAX_PLAYERS],
     out_pmf: &mut [[f32; SCORE_PMF_BINS]; MAX_PLAYERS],
+    out_exp: &mut [f32; MAX_PLAYERS],
 ) {
     head.seat_proj
         .forward_rows(seat_tok, val_seat, MAX_PLAYERS, avx2);
@@ -3065,6 +3079,25 @@ fn eval_value_head(
         out_win[p] = head.win_out.forward_scalar(row, avx2);
         if need_pmf {
             head.pmf_out.forward_one(row, &mut out_pmf[p], avx2);
+            let pmf = &out_pmf[p];
+            let mut max_l = f32::NEG_INFINITY;
+            for &l in pmf {
+                if l > max_l {
+                    max_l = l;
+                }
+            }
+            let mut sum = 0.0f32;
+            let mut exp_s = 0.0f32;
+            for b in 0..SCORE_PMF_BINS {
+                let w = (pmf[b] - max_l).exp();
+                sum += w;
+                exp_s += w * (SCORE_PMF_MIN + SCORE_PMF_STEP * b as f32);
+            }
+            out_exp[p] = if sum > 0.0 && sum.is_finite() {
+                exp_s / sum
+            } else {
+                0.0
+            };
         }
     }
 }

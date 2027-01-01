@@ -6,6 +6,7 @@ pub mod bot;
 mod card_tables;
 pub mod cards;
 pub mod eval;
+pub mod endgame;
 pub mod geometry;
 pub mod macro_search;
 pub mod nn;
@@ -60,16 +61,21 @@ pub use obs::{
     OBS_VERSION_V1, OBS_VERSION_V2, STATIC_CARD_PROPS_V1,
 };
 pub use bot::{Bot, GreedyTurnBot, NnPolicyBot, RandomBot};
+pub use endgame::{
+    best_cube_burst_completion, can_close_immediately_as_last_seat, is_final_hero_turn,
+    solve_final_turn, turns_after_hero, EndgameTurn,
+};
 pub use eval::{
     compute_elo_with_ci, finalize_arena_result, play_crn_game, run_crn_arena, run_crn_seed,
     ArenaConfig, ArenaResult,
 };
 pub use scoring::{score_animal_card, score_player, solo_suns, ScoreBreakdown};
 pub use search::{
-    eval_value_vec, terminal_value_vec, SearchAdvice, SearchBot, SearchCandidate, SearchConfig,
-    SearchSession,
+    compute_margin_vec, eval_expected_scores, eval_value_vec, pmf_expected_score,
+    score_lead_utility, terminal_scores, terminal_value_vec, SearchAdvice, SearchBot,
+    SearchCandidate, SearchConfig, SearchSession,
 };
 pub use state::{
     GameConfig, GameState, Phase, PlayerState, Rng, MAX_HOLES, MAX_PLAYERS, MAX_RIVER,
-    MAX_SANCTUARY_RIVER, NO_HOLE, NO_PLACED_KEY, SOLO_HOLES, SOLO_RIVER,
+    MAX_SANCTUARY_RIVER, NO_CUBE_KEY, NO_HOLE, NO_PLACED_KEY, SOLO_HOLES, SOLO_RIVER,
 };
