@@ -84,7 +84,145 @@ AFT_ARRAY_KEYS: tuple[str, ...] = (
     *(f"aft_{k}" for k in AFT_OBS_KEYS),
     "aft_win_targets",
     "aft_final_scores",
+    "aft_v_search",
 )
+
+
+def _build_board_symmetry_tables(device: torch.device) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Precompute exact dihedral board symmetries for Sides A (4), B (4), C (2), D (1).
+
+    Returns `(hex_perm [4,4,26], act_perm [4,4,283], n_syms [4], col_norm [4,26], row_norm [4,26])`.
+    """
+    side_coords: list[list[tuple[int, int]]] = [
+        [(c, r) for c in range(5) for r in range(5 if c % 2 == 0 else 4)],
+        [(c, r) for c in range(7) for r in range(4 if c % 2 == 0 else 3)],
+        [
+            (0, 2), (0, 3), (0, 4),
+            (1, 1), (1, 2), (1, 3), (1, 4),
+            (2, 1), (2, 2), (2, 3), (2, 4),
+            (3, 0), (3, 1), (3, 3), (3, 4),
+            (4, 1), (4, 2), (4, 3), (4, 4),
+            (5, 1), (5, 2), (5, 3), (5, 4),
+            (6, 2), (6, 3), (6, 4),
+        ],
+        [
+            (0, 1), (0, 2), (1, 0), (1, 1), (1, 2), (2, 1), (2, 2), (2, 3),
+            (3, 0), (3, 1), (3, 2), (3, 3), (4, 1), (4, 2), (4, 3),
+            (5, 0), (5, 1), (5, 2), (5, 3), (6, 0), (6, 1), (6, 2), (6, 3),
+            (7, 0), (7, 1),
+        ],
+    ]
+    hex_perm = np.broadcast_to(np.arange(26, dtype=np.int64), (4, 4, 26)).copy()
+    act_perm = np.broadcast_to(np.arange(NUM_ACTIONS, dtype=np.int64), (4, 4, NUM_ACTIONS)).copy()
+    n_syms = np.array([4, 4, 2, 1], dtype=np.int64)
+    col_norm = np.zeros((4, 26), dtype=np.float32)
+    row_norm = np.zeros((4, 26), dtype=np.float32)
+
+    for s_idx, coords in enumerate(side_coords):
+        c_to_i = {c: i for i, c in enumerate(coords)}
+        for i, (col, row) in enumerate(coords):
+            col_norm[s_idx, i] = col / 7.0
+            row_norm[s_idx, i] = row / 4.0
+
+        def _make_perm(fn) -> np.ndarray:
+            p = np.arange(26, dtype=np.int64)
+            for new_i, coord in enumerate(coords):
+                src_coord = fn(coord)
+                p[new_i] = c_to_i[src_coord]
+            return p
+
+        if s_idx == 0:
+            perms = [
+                _make_perm(lambda xy: xy),
+                _make_perm(lambda xy: (4 - xy[0], xy[1])),
+                _make_perm(lambda xy: (xy[0], (4 if xy[0] % 2 == 0 else 3) - xy[1])),
+                _make_perm(lambda xy: (4 - xy[0], (4 if xy[0] % 2 == 0 else 3) - xy[1])),
+            ]
+        elif s_idx == 1:
+            perms = [
+                _make_perm(lambda xy: xy),
+                _make_perm(lambda xy: (6 - xy[0], xy[1])),
+                _make_perm(lambda xy: (xy[0], (3 if xy[0] % 2 == 0 else 2) - xy[1])),
+                _make_perm(lambda xy: (6 - xy[0], (3 if xy[0] % 2 == 0 else 2) - xy[1])),
+            ]
+        elif s_idx == 2:
+            mh = _make_perm(lambda xy: (6 - xy[0], xy[1]))
+            perms = [np.arange(26, dtype=np.int64), mh, np.arange(26, dtype=np.int64), mh]
+        else:
+            perms = [np.arange(26, dtype=np.int64)] * 4
+
+        for k, hp_k in enumerate(perms):
+            hex_perm[s_idx, k] = hp_k
+            ap = np.arange(NUM_ACTIONS, dtype=np.int64)
+            for c in range(6):
+                ap[15 + c * 26 : 15 + (c + 1) * 26] = 15 + c * 26 + hp_k
+            for sl in range(4):
+                ap[171 + sl * 26 : 171 + (sl + 1) * 26] = 171 + sl * 26 + hp_k
+            act_perm[s_idx, k] = ap
+
+    return (
+        torch.from_numpy(hex_perm).to(device),
+        torch.from_numpy(act_perm).to(device),
+        torch.from_numpy(n_syms).to(device),
+        torch.from_numpy(col_norm).to(device),
+        torch.from_numpy(row_norm).to(device),
+    )
+
+
+def _apply_symmetry_aug_batch(
+    hero_hex: torch.Tensor,
+    side_idx: torch.Tensor,
+    tables: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor],
+    action_mask: torch.Tensor | None = None,
+    pi_search: torch.Tensor | None = None,
+    eligible_mask: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
+    hex_perm, act_perm, n_syms, col_norm, row_norm = tables
+    b = hero_hex.shape[0]
+    if b == 0:
+        return hero_hex, action_mask, pi_search
+    s_l = side_idx.long().clamp(0, 3)
+    k = torch.randint(0, 4, (b,), device=hero_hex.device) % n_syms[s_l]
+    if eligible_mask is not None:
+        k = torch.where(eligible_mask, k, torch.zeros_like(k))
+    hp_b = hex_perm[s_l, k]
+    hx_out = torch.gather(
+        hero_hex, 1, hp_b.unsqueeze(-1).expand(-1, -1, hero_hex.shape[-1])
+    ).clone()
+    hx_out[:, :, 37] = col_norm[s_l].to(hx_out.dtype)
+    hx_out[:, :, 38] = row_norm[s_l].to(hx_out.dtype)
+    am_out = action_mask
+    pi_out = pi_search
+    if action_mask is not None or pi_search is not None:
+        ap_b = act_perm[s_l, k]
+        if action_mask is not None:
+            am_out = torch.gather(action_mask, 1, ap_b)
+        if pi_search is not None:
+            pi_out = torch.gather(pi_search, 1, ap_b)
+    return hx_out, am_out, pi_out
+
+
+def _expected_score_margin_loss(
+    pmf_logits: torch.Tensor,
+    final_scores: torch.Tensor,
+    active_seats: torch.Tensor,
+    bin_centers: torch.Tensor,
+) -> torch.Tensor:
+    """Smooth-L1 margin calibration loss on expected scores from the 40-bin PMF head."""
+    seats = active_seats.long()
+    mp = seats >= 2
+    if not bool(mp.any()):
+        return torch.zeros((), device=pmf_logits.device, dtype=torch.float32)
+    exp_s = (pmf_logits.to(torch.float32).softmax(dim=-1) * bin_centers).sum(dim=-1)
+    idx = _seat_idx_tensor(pmf_logits.device)
+    opp_ok = (idx >= 1) & (idx < seats.unsqueeze(1))
+    opp_pred = exp_s.masked_fill(~opp_ok, -1e9).max(dim=-1).values
+    opp_true = final_scores.to(torch.float32).masked_fill(~opp_ok, -1e9).max(dim=-1).values
+    pred_margin = (exp_s[:, 0] - opp_pred) / 50.0
+    true_margin = (final_scores[:, 0].to(torch.float32) - opp_true) / 50.0
+    err = F.smooth_l1_loss(pred_margin, true_margin, reduction="none")
+    w = mp.to(torch.float32)
+    return (err * w).sum() / w.sum().clamp_min(1.0)
 
 
 def discover_shard_paths(shards_dir: str | Path) -> list[Path]:
@@ -170,8 +308,8 @@ def plan_shard_split(
     paths = discover_shard_paths(shards_dir)
     rng = np.random.default_rng(seed)
 
-    n_val_shards = int(round(len(paths) * val_frac)) if len(paths) >= 2 and val_frac > 0.0 else 0
-    if len(paths) >= 2 and val_frac > 0.0:
+    n_val_shards = int(round(len(paths) * val_frac)) if len(paths) >= 5 and val_frac > 0.0 else 0
+    if len(paths) >= 5 and val_frac > 0.0:
         n_val_shards = max(1, min(len(paths) - 1, n_val_shards))
 
     shard_counts = {p: _inspect_npz_counts(p) for p in paths}
@@ -243,7 +381,10 @@ def _load_shard_chunk(
                 if not size and (keys is AFT_ARRAY_KEYS or output):
                     continue
                 for k in keys:
-                    array = data[k]
+                    if k == "aft_v_search" and k not in data.files:
+                        array = data["aft_win_targets"]
+                    else:
+                        array = data[k]
                     if allocate and k not in output:
                         output[k] = np.empty((total, *array.shape[1:]), dtype=array.dtype)
                     output[k][offset : offset + size] = array
@@ -319,8 +460,8 @@ def load_and_split_shards(
     paths = discover_shard_paths(shards_dir)
     rng = np.random.default_rng(seed)
 
-    n_val_shards = int(round(len(paths) * val_frac)) if len(paths) >= 2 and val_frac > 0.0 else 0
-    if len(paths) >= 2 and val_frac > 0.0:
+    n_val_shards = int(round(len(paths) * val_frac)) if len(paths) >= 5 and val_frac > 0.0 else 0
+    if len(paths) >= 5 and val_frac > 0.0:
         n_val_shards = max(1, min(len(paths) - 1, n_val_shards))
 
     if n_val_shards > 0:
@@ -333,7 +474,10 @@ def load_and_split_shards(
         for idx, p in enumerate(paths):
             with np.load(p, allow_pickle=False) as data:
                 dec_d = {k: data[k] for k in DEC_ARRAY_KEYS}
-                aft_d = {k: data[k] for k in AFT_ARRAY_KEYS}
+                aft_d = {
+                    k: (data["aft_win_targets"] if (k == "aft_v_search" and k not in data.files) else data[k])
+                    for k in AFT_ARRAY_KEYS
+                }
             if idx in val_set:
                 va_dec_list.append(dec_d)
                 va_aft_list.append(aft_d)
@@ -356,7 +500,10 @@ def load_and_split_shards(
     for p in paths:
         with np.load(p, allow_pickle=False) as data:
             dec_d = {k: data[k] for k in DEC_ARRAY_KEYS}
-            aft_d = {k: data[k] for k in AFT_ARRAY_KEYS}
+            aft_d = {
+                k: (data["aft_win_targets"] if (k == "aft_v_search" and k not in data.files) else data[k])
+                for k in AFT_ARRAY_KEYS
+            }
             n_d = int(dec_d["dec_hero_hex"].shape[0])
             n_a = int(aft_d["aft_hero_hex"].shape[0])
             dg = data["dec_game_id"].astype(np.int64) if "dec_game_id" in data.files else np.zeros(n_d, dtype=np.int64)
@@ -487,7 +634,7 @@ def _accum_reanalyze_val_chunk(
             v_targ = _blend_value_targets(z_t, v_s, obs["active_seats"], cfg.alpha_z)
             all_valid = torch.ones((s1 - s0,), device=device, dtype=torch.bool)
             v_dec = masked_value_loss(out["v_dec_win"], v_targ, obs["active_seats"], sc_t, all_valid)
-            pmf_dec = masked_pmf_loss(out["pmf_dec"], sc_t, obs["active_seats"], all_valid)
+            pmf_dec = masked_pmf_loss(out["pmf_dec"], sc_t, obs["active_seats"], all_valid, sigma=cfg.pmf_sigma)
 
             seat_idx = _seat_idx_tensor(device)
             seat_w = (seat_idx < obs["active_seats"].long().unsqueeze(1)).to(torch.float32)
@@ -511,17 +658,19 @@ def _accum_reanalyze_val_chunk(
             a_obs = {k: torch.from_numpy(val_aft[f"aft_{k}"][s0:s1]).to(device) for k in AFT_OBS_KEYS}
             a_z = torch.from_numpy(val_aft["aft_win_targets"][s0:s1]).to(device)
             a_sc = torch.from_numpy(val_aft["aft_final_scores"][s0:s1]).to(device)
+            a_vs = torch.from_numpy(val_aft["aft_v_search"][s0:s1]).to(device)
             if use_cudagraphs:
                 torch.compiler.cudagraph_mark_step_begin()
             with torch.amp.autocast(device.type, enabled=amp_enabled, dtype=amp_dtype):
                 a_out = model(**a_obs, action_mask=None, mask_illegal=False, return_aux=False)
             a_valid = torch.ones((s1 - s0,), device=device, dtype=torch.bool)
+            a_targ = _blend_value_targets(a_z, a_vs, a_obs["active_seats"], cfg.alpha_z_aft)
             acc["vaft"] += (
-                float(masked_value_loss(a_out["v_after_win"], a_z, a_obs["active_seats"], a_sc, a_valid).item())
+                float(masked_value_loss(a_out["v_after_win"], a_targ, a_obs["active_seats"], a_sc, a_valid).item())
                 * bn
             )
             acc["pmf_aft"] += (
-                float(masked_pmf_loss(a_out["pmf_after"], a_sc, a_obs["active_seats"], a_valid).item())
+                float(masked_pmf_loss(a_out["pmf_after"], a_sc, a_obs["active_seats"], a_valid, sigma=cfg.pmf_sigma).item())
                 * bn
             )
             acc["n_aft"] += bn
@@ -627,10 +776,14 @@ class ReanalyzeConfig:
     lr: float = 1e-4
     val_frac: float = 0.05
     alpha_z: float = 0.35
+    alpha_z_aft: float = 1.0
     beta_prev_kl: float = 0.01
     vf_dec_coef: float = 0.5
     vf_after_coef: float = 0.5
     pmf_coef: float = 0.25
+    pmf_sigma: float = 7.5
+    margin_coef: float = 0.0
+    sym_aug: bool = False
     aux_cat_coef: float = 0.15
     weight_decay: float = 1e-4
     max_grad_norm: float = 0.5
@@ -935,6 +1088,8 @@ def train_reanalyze(cfg: ReanalyzeConfig) -> dict[str, Any]:
 
     # The teacher is frozen for the run. Shard identity survives epoch shuffling.
     teacher_cache: dict[Path, np.ndarray] = {}
+    sym_tables = _build_board_symmetry_tables(device) if cfg.sym_aug else None
+    pmf_bin_centers = torch.arange(20.0, 220.0, 5.0, device=device, dtype=torch.float32)
 
     def _run_chunk_batches(
         chunk_dec: dict[str, np.ndarray],
@@ -950,7 +1105,7 @@ def train_reanalyze(cfg: ReanalyzeConfig) -> dict[str, Any]:
             return 0, cfg.lr
 
         cacheable = (device.type == "cuda" and cfg.fast_kernels is not False and bool(paths) and cfg.epochs > 1
-                     and prev_eval_model is not None and cfg.beta_prev_kl > 0
+                     and prev_eval_model is not None and cfg.beta_prev_kl > 0 and not cfg.sym_aug
                      and n_dec * NUM_ACTIONS * 2 <= 3_000_000_000
                      and c_dec * NUM_ACTIONS * 2 <= 512_000_000)
         cached = cacheable and all(p in teacher_cache for p in paths)
@@ -1044,9 +1199,11 @@ def train_reanalyze(cfg: ReanalyzeConfig) -> dict[str, Any]:
                         combined[k] = torch.cat((combined[k], av))
                     a_z_dev = aft_pin["aft_win_targets"][:n_a].to(device, non_blocking=True)
                     a_sc_dev = aft_pin["aft_final_scores"][:n_a].to(device, non_blocking=True)
+                    a_vs_dev = aft_pin["aft_v_search"][:n_a].to(device, non_blocking=True)
                 else:
                     a_z_dev = None
                     a_sc_dev = None
+                    a_vs_dev = None
                 slot["event"].record(torch.cuda.current_stream(device))
                 if step_i + 1 < len(step_slices):
                     nxt_idx, nxt_a = step_slices[step_i + 1]
@@ -1073,9 +1230,38 @@ def train_reanalyze(cfg: ReanalyzeConfig) -> dict[str, Any]:
                     }
                     a_z_dev = transfer(chunk_aft["aft_win_targets"][a_idx])
                     a_sc_dev = transfer(chunk_aft["aft_final_scores"][a_idx])
+                    a_vs_dev = transfer(chunk_aft["aft_v_search"][a_idx])
                 else:
                     a_z_dev = None
                     a_sc_dev = None
+                    a_vs_dev = None
+
+            if sym_tables is not None:
+                dec_elig = (obs["global_feats"][:, 15] < 0.5) | (
+                    (obs["global_feats"][:, 21] > 0.05)
+                    & (obs["global_feats"][:, 32:38].max(dim=-1).values <= 0.35)
+                )
+                d_hx, d_am, d_pi = _apply_symmetry_aug_batch(
+                    obs["hero_hex"],
+                    obs["side_idx"],
+                    sym_tables,
+                    obs["action_mask"],
+                    pi_s,
+                    dec_elig,
+                )
+                obs["hero_hex"] = d_hx
+                assert d_am is not None and d_pi is not None
+                obs["action_mask"] = d_am
+                pi_s = d_pi
+                if n_a > 0:
+                    a_hx, _, _ = _apply_symmetry_aug_batch(
+                        combined["hero_hex"][n_d : n_d + n_a],
+                        combined["side_idx"][n_d : n_d + n_a],
+                        sym_tables,
+                    )
+                    combined["hero_hex"] = torch.cat((d_hx, a_hx), dim=0)
+                else:
+                    combined["hero_hex"] = d_hx
 
             if use_compile:
                 combined = _pad_obs_dict_to_size(combined, AFT_OBS_KEYS, cfg.batch_size + aft_slot)
@@ -1109,23 +1295,37 @@ def train_reanalyze(cfg: ReanalyzeConfig) -> dict[str, Any]:
                 out["v_dec_win"], v_targ, obs["active_seats"], sc_t, all_valid
             )
             pmf_dec_loss = masked_pmf_loss(
-                out["pmf_dec"], sc_t, obs["active_seats"], all_valid
+                out["pmf_dec"], sc_t, obs["active_seats"], all_valid, sigma=cfg.pmf_sigma
             )
 
-            if n_a > 0 and a_z_dev is not None and a_sc_dev is not None:
+            if n_a > 0 and a_z_dev is not None and a_sc_dev is not None and a_vs_dev is not None:
                 rows = slice(n_d, n_d + n_a)
                 a_out = {k: v[rows] for k, v in both.items()}
                 a_seats = combined["active_seats"][rows]
                 a_valid = torch.ones((n_a,), device=device, dtype=torch.bool)
+                a_targ = _blend_value_targets(a_z_dev, a_vs_dev, a_seats, cfg.alpha_z_aft)
                 v_aft_loss = masked_value_loss(
-                    a_out["v_after_win"], a_z_dev, a_seats, a_sc_dev, a_valid
+                    a_out["v_after_win"], a_targ, a_seats, a_sc_dev, a_valid
                 )
                 pmf_aft_loss = masked_pmf_loss(
-                    a_out["pmf_after"], a_sc_dev, a_seats, a_valid
+                    a_out["pmf_after"], a_sc_dev, a_seats, a_valid, sigma=cfg.pmf_sigma
+                )
+                margin_aft_loss = (
+                    _expected_score_margin_loss(a_out["pmf_after"], a_sc_dev, a_seats, pmf_bin_centers)
+                    if cfg.margin_coef > 0.0
+                    else torch.zeros((), device=device)
                 )
             else:
                 v_aft_loss = torch.zeros((), device=device)
                 pmf_aft_loss = torch.zeros((), device=device)
+                margin_aft_loss = torch.zeros((), device=device)
+
+            margin_dec_loss = (
+                _expected_score_margin_loss(out["pmf_dec"], sc_t, obs["active_seats"], pmf_bin_centers)
+                if cfg.margin_coef > 0.0
+                else torch.zeros((), device=device)
+            )
+            margin_total = margin_dec_loss + margin_aft_loss
 
             seat_idx = _seat_idx_tensor(device)
             seat_w = (seat_idx < obs["active_seats"].long().unsqueeze(1)).to(torch.float32)
@@ -1147,6 +1347,7 @@ def train_reanalyze(cfg: ReanalyzeConfig) -> dict[str, Any]:
                 + cfg.vf_dec_coef * v_dec_loss
                 + cfg.vf_after_coef * v_aft_loss
                 + cfg.pmf_coef * pmf_total
+                + cfg.margin_coef * margin_total
                 + aux_total
             )
 
@@ -1372,10 +1573,14 @@ def parse_args(argv: Sequence[str] | None = None) -> ReanalyzeConfig:
     p.add_argument("--lr", type=float, default=1e-4)
     p.add_argument("--val-frac", type=float, default=0.05)
     p.add_argument("--alpha-z", type=float, default=0.35)
+    p.add_argument("--alpha-z-aft", type=float, default=1.0)
     p.add_argument("--beta-prev-kl", type=float, default=0.01)
     p.add_argument("--vf-dec-coef", type=float, default=0.5)
     p.add_argument("--vf-after-coef", type=float, default=0.5)
     p.add_argument("--pmf-coef", type=float, default=0.25)
+    p.add_argument("--pmf-sigma", type=float, default=7.5)
+    p.add_argument("--margin-coef", type=float, default=0.0)
+    p.add_argument("--sym-aug", action="store_true", default=False)
     p.add_argument("--aux-cat-coef", type=float, default=0.15)
     p.add_argument("--weight-decay", type=float, default=1e-4)
     p.add_argument("--max-grad-norm", type=float, default=0.5)
@@ -1404,10 +1609,14 @@ def parse_args(argv: Sequence[str] | None = None) -> ReanalyzeConfig:
         lr=a.lr,
         val_frac=a.val_frac,
         alpha_z=a.alpha_z,
+        alpha_z_aft=a.alpha_z_aft,
         beta_prev_kl=a.beta_prev_kl,
         vf_dec_coef=a.vf_dec_coef,
         vf_after_coef=a.vf_after_coef,
         pmf_coef=a.pmf_coef,
+        pmf_sigma=a.pmf_sigma,
+        margin_coef=a.margin_coef,
+        sym_aug=a.sym_aug,
         aux_cat_coef=a.aux_cat_coef,
         weight_decay=a.weight_decay,
         max_grad_norm=a.max_grad_norm,

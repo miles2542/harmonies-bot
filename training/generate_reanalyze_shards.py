@@ -135,6 +135,27 @@ class ShardGenConfig:
     macro_w_deep: int = 2
     macro_k_deep: int = 4
     macro_r_max: int = 2
+    macro_win_weight: float = 1.0
+    macro_score_static_w: float = 0.0
+    macro_score_static_s: float = 30.0
+    macro_score_dyn_w: float = 0.0
+    macro_score_dyn_s: float = 15.0
+    macro_score_abs_w: float = 0.0
+    macro_fpu_root: float = 0.0
+    macro_fpu_int: float = 0.0
+    macro_use_crn: bool = False
+    macro_use_endgame: bool = False
+    macro_beam_len_alpha: float = 0.0
+    macro_inject_burst: bool = False
+    macro_root_rerank: float = 0.0
+    macro_use_dirichlet: bool = False
+    macro_c_scale_damp: float = 0.0
+    macro_use_tt: bool = False
+    macro_strat: int = 0
+    macro_conf_d1: float = 0.90
+    macro_conf_deep: float = 0.85
+    pcr_full_prob: float = 1.0
+    pcr_fast_budget: int = 250
     tag: str = "reanalyze"
     max_wall_sec: float = 39600.0
     resume: bool = False
@@ -200,6 +221,27 @@ def _run_one_shard(
         macro_w_deep=cfg.macro_w_deep,
         macro_k_deep=cfg.macro_k_deep,
         macro_r_max=cfg.macro_r_max,
+        macro_win_weight=cfg.macro_win_weight,
+        macro_score_static_w=cfg.macro_score_static_w,
+        macro_score_static_s=cfg.macro_score_static_s,
+        macro_score_dyn_w=cfg.macro_score_dyn_w,
+        macro_score_dyn_s=cfg.macro_score_dyn_s,
+        macro_score_abs_w=cfg.macro_score_abs_w,
+        macro_fpu_root=cfg.macro_fpu_root,
+        macro_fpu_int=cfg.macro_fpu_int,
+        macro_use_crn=cfg.macro_use_crn,
+        macro_use_endgame=cfg.macro_use_endgame,
+        macro_beam_len_alpha=cfg.macro_beam_len_alpha,
+        macro_inject_burst=cfg.macro_inject_burst,
+        macro_root_rerank=cfg.macro_root_rerank,
+        macro_use_dirichlet=cfg.macro_use_dirichlet,
+        macro_c_scale_damp=cfg.macro_c_scale_damp,
+        macro_use_tt=cfg.macro_use_tt,
+        macro_strat=cfg.macro_strat,
+        macro_conf_d1=cfg.macro_conf_d1,
+        macro_conf_deep=cfg.macro_conf_deep,
+        pcr_full_prob=cfg.pcr_full_prob,
+        pcr_fast_budget=cfg.pcr_fast_budget,
         **gpu_kwargs,
     )
     dt = max(1e-6, time.monotonic() - t0)
@@ -594,6 +636,27 @@ def parse_args(argv: Sequence[str] | None = None) -> ShardGenConfig:
     p.add_argument("--macro-w-deep", type=int, default=2)
     p.add_argument("--macro-k-deep", type=int, default=4)
     p.add_argument("--macro-r-max", type=int, default=2)
+    p.add_argument("--macro-win-weight", type=float, default=1.0)
+    p.add_argument("--macro-score-static-w", type=float, default=0.0)
+    p.add_argument("--macro-score-static-s", type=float, default=30.0)
+    p.add_argument("--macro-score-dyn-w", type=float, default=0.0)
+    p.add_argument("--macro-score-dyn-s", type=float, default=15.0)
+    p.add_argument("--macro-score-abs-w", type=float, default=0.0)
+    p.add_argument("--macro-fpu-root", type=float, default=0.0)
+    p.add_argument("--macro-fpu-int", type=float, default=0.0)
+    p.add_argument("--macro-use-crn", action="store_true", default=False)
+    p.add_argument("--macro-use-endgame", action="store_true", default=False)
+    p.add_argument("--macro-beam-len-alpha", type=float, default=0.0)
+    p.add_argument("--macro-inject-burst", action="store_true", default=False)
+    p.add_argument("--macro-root-rerank", type=float, default=0.0)
+    p.add_argument("--macro-use-dirichlet", action="store_true", default=False)
+    p.add_argument("--macro-c-scale-damp", type=float, default=0.0)
+    p.add_argument("--macro-use-tt", action="store_true", default=False)
+    p.add_argument("--macro-strat", type=int, default=0)
+    p.add_argument("--macro-conf-d1", type=float, default=0.90)
+    p.add_argument("--macro-conf-deep", type=float, default=0.85)
+    p.add_argument("--pcr-full-prob", type=float, default=1.0)
+    p.add_argument("--pcr-fast-budget", type=int, default=250)
     p.add_argument("--mode-mix-json", default="")
     p.add_argument("--threads", type=int, default=0)
     p.add_argument("--tag", default="reanalyze")
@@ -628,6 +691,27 @@ def parse_args(argv: Sequence[str] | None = None) -> ShardGenConfig:
         macro_w_deep=a.macro_w_deep,
         macro_k_deep=a.macro_k_deep,
         macro_r_max=a.macro_r_max,
+        macro_win_weight=a.macro_win_weight,
+        macro_score_static_w=a.macro_score_static_w,
+        macro_score_static_s=a.macro_score_static_s,
+        macro_score_dyn_w=a.macro_score_dyn_w,
+        macro_score_dyn_s=a.macro_score_dyn_s,
+        macro_score_abs_w=a.macro_score_abs_w,
+        macro_fpu_root=a.macro_fpu_root,
+        macro_fpu_int=a.macro_fpu_int,
+        macro_use_crn=a.macro_use_crn,
+        macro_use_endgame=a.macro_use_endgame,
+        macro_beam_len_alpha=a.macro_beam_len_alpha,
+        macro_inject_burst=a.macro_inject_burst,
+        macro_root_rerank=a.macro_root_rerank,
+        macro_use_dirichlet=a.macro_use_dirichlet,
+        macro_c_scale_damp=a.macro_c_scale_damp,
+        macro_use_tt=a.macro_use_tt,
+        macro_strat=a.macro_strat,
+        macro_conf_d1=a.macro_conf_d1,
+        macro_conf_deep=a.macro_conf_deep,
+        pcr_full_prob=a.pcr_full_prob,
+        pcr_fast_budget=a.pcr_fast_budget,
         mode_mix=mode_mix,
         threads=a.threads,
         tag=a.tag,

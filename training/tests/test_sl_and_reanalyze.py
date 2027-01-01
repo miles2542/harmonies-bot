@@ -839,3 +839,126 @@ def test_reanalyze_streaming_multishard_parity_resume_and_compile_strip(
     assert parsed.compile is True
     assert parsed.compile_mode == "reduce-overhead"
     assert math.isclose(parsed.save_interval_sec, 300.0)
+
+
+def test_score_lead_pcr_sym_aug_and_margin(tmp_path: Path) -> None:
+    from training.reanalyze import _build_board_symmetry_tables
+
+    # 1. Verify board symmetry permutations preserve exact odd-q neighbor sets on all 4 sides.
+    hex_perm, act_perm, n_syms, _, _ = _build_board_symmetry_tables(torch.device("cpu"))
+    nb_tbl = hp.neighbors_table()  # [4, 26, 6]
+    hex_cnts = hp.hex_counts()
+    for s_idx, cnt in enumerate(hex_cnts):
+        for k in range(int(n_syms[s_idx])):
+            p = hex_perm[s_idx, k].numpy()
+            # Involution check on active hexes
+            for h in range(cnt):
+                assert p[p[h]] == h
+                nb_orig = {int(x) for x in nb_tbl[s_idx, h] if x >= 0}
+                nb_mapped = {int(p[x]) for x in nb_tbl[s_idx, p[h]] if x >= 0}
+                assert nb_orig == nb_mapped
+            # Action permutation must be a bijection on 0..283
+            assert len(set(act_perm[s_idx, k].tolist())) == 283
+
+    # 2. Verify score-lead Macro-PUCT knobs + PCR + aft_v_search + strong_1050 arena spec.
+    model = HarmoniesNet("base")
+    w_hrm1 = tmp_path / "base.hrm1"
+    w_pt = tmp_path / "base.pt"
+    _atomic_export_hrm1(model, w_hrm1)
+    torch.save({"preset": "base", "model": model.state_dict()}, w_pt)
+    w_bytes = w_hrm1.read_bytes()
+
+    raw = hp.rust_generate_reanalyze_batch(
+        weights_bytes=w_bytes,
+        num_games=4,
+        base_seed=314,
+        search_mode="macro",
+        macro_eval_budget=100,
+        macro_w_root=6,
+        macro_k_root=12,
+        macro_w_d1=2,
+        macro_k_d1=4,
+        macro_w_deep=1,
+        macro_k_deep=1,
+        macro_r_max=2,
+        macro_score_static_w=0.05,
+        macro_score_dyn_w=0.12,
+        macro_fpu_root=0.10,
+        macro_fpu_int=0.15,
+        macro_use_crn=True,
+        macro_use_endgame=True,
+        macro_beam_len_alpha=0.55,
+        macro_inject_burst=True,
+        macro_root_rerank=4.0,
+        macro_use_dirichlet=True,
+        macro_c_scale_damp=4.0,
+        macro_use_tt=True,
+        macro_strat=2,
+        c_scale=25.0,
+        pcr_full_prob=0.5,
+        pcr_fast_budget=60,
+        num_threads=2,
+        use_int8=False,
+    )
+    assert float(raw["mean_turns"]) > 0.0
+    assert "aft_v_search" in raw
+    assert raw["aft_v_search"].shape == raw["aft_win_targets"].shape
+    assert np.isfinite(raw["aft_v_search"]).all()
+    if int(raw["num_decisions"]) > 0:
+        pi = raw["dec_pi_search"]
+        mask = raw["dec_action_mask"] != 0
+        assert np.allclose(pi.sum(axis=-1), 1.0, atol=1e-4)
+        assert float(np.where(~mask, pi, 0.0).max()) <= 1e-6
+
+    arena = hp.rust_arena_eval(
+        hero_spec=f"macro:{w_hrm1}:preset=strong_1050:evals=80:int8=0",
+        opp_spec=f"macro:{w_hrm1}:preset=reanalyze_fast:evals=80:int8=0",
+        config_name="2p-arena",
+        num_seeds=1,
+        base_seed=99,
+    )
+    assert int(arena["games_played"]) == 2
+    assert float(arena["mean_turns"]) > 0.0
+
+    # 3. Verify Reanalyze training with sym_aug + alpha_z_aft + pmf_sigma + margin_coef.
+    shards_dir = tmp_path / "shards"
+    shards_dir.mkdir()
+    for si in range(2):
+        sub = hp.rust_generate_reanalyze_batch(
+            weights_bytes=w_bytes,
+            num_games=3,
+            base_seed=500 + si,
+            search_mode="macro",
+            macro_eval_budget=80,
+            macro_score_static_w=0.05,
+            macro_score_dyn_w=0.12,
+            macro_use_endgame=True,
+            macro_inject_burst=True,
+            pcr_full_prob=1.0,
+            num_threads=2,
+            use_int8=False,
+        )
+        np.savez(shards_dir / f"s_{si}.npz", **{k: v for k, v in sub.items() if isinstance(v, np.ndarray)})
+
+    out_dir = tmp_path / "run_s3"
+    res = train_reanalyze(
+        ReanalyzeConfig(
+            shards_dir=str(shards_dir),
+            init_checkpoint=str(w_pt),
+            preset="base",
+            out_dir=str(out_dir),
+            epochs=1,
+            batch_size=16,
+            val_frac=0.5,
+            alpha_z_aft=0.5,
+            pmf_sigma=5.0,
+            margin_coef=0.1,
+            sym_aug=True,
+            device="cpu",
+            amp=False,
+            seed=7,
+        )
+    )
+    assert res["status"] == "completed"
+    assert math.isfinite(float(res["best_val_loss"]))
+    assert (out_dir / "best_reanalyze.hrm1").is_file()

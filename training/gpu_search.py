@@ -13,7 +13,7 @@ _BYTES = ("card_ids", "opp_card_ids", "side_idx", "active_seats")
 _FIELDS = _alloc_obs_np(1)
 _WIDTH = sum(_FIELDS[k].size for k in _FLOATS)
 _IDS = sum(_FIELDS[k].size for k in _BYTES)
-_RESULT = NUM_ACTIONS + 8 + 2 * SCORE_PMF_BINS
+_RESULT = NUM_ACTIONS + 16
 
 
 def _views(x, fields):
@@ -26,6 +26,9 @@ class _BatchGraph:
         self.x = torch.zeros((size, _WIDTH), dtype=torch.float16, device=device)
         self.ids = torch.zeros((size, _IDS), dtype=torch.uint8, device=device)
         self.ids[:, -1] = 2
+        self.bin_centers = torch.arange(
+            20.0, 20.0 + 5.0 * SCORE_PMF_BINS, 5.0, device=device, dtype=torch.float32
+        )
         table = model.fused_card_embed()
 
         def forward():
@@ -33,9 +36,11 @@ class _BatchGraph:
             obs = {**_views(x_in, _FLOATS), **_views(self.ids, _BYTES)}
             # The search applies its canonical mask after inference.
             out = model(**obs, mask_illegal=False, fused_card_embed_override=table)
+            exp_dec = (out["pmf_dec"].float().softmax(-1) * self.bin_centers).sum(-1)
+            exp_aft = (out["pmf_after"].float().softmax(-1) * self.bin_centers).sum(-1)
             return torch.cat([
                 out["policy_logits"], out["v_dec_win"], out["v_after_win"],
-                out["pmf_dec"][:, 0], out["pmf_after"][:, 0],
+                exp_dec, exp_aft,
             ], 1).float()
 
         stream = torch.cuda.Stream(device=device)
