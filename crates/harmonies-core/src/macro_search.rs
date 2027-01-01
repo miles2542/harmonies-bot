@@ -1,8 +1,16 @@
 use crate::action::{ActionMask, DRAFT_RIVER_BASE, NUM_ACTIONS, PICK_GROUP_BASE};
+use crate::board::NUM_COLORS;
 use crate::bot::Bot;
+use crate::endgame::{
+    best_cube_burst_completion, can_close_immediately_as_last_seat, is_final_hero_turn,
+    solve_final_turn, turns_after_hero,
+};
 use crate::nn::{BeamBatch, EvalMode, HarmoniesNet, NnOutput, NnScratch};
 use crate::obs::{encode_obs_into_version, ObsV1};
-use crate::search::{eval_value_vec, terminal_value_vec};
+use crate::search::{
+    compute_margin_vec, eval_expected_scores, eval_value_vec, score_lead_utility, terminal_scores,
+    terminal_value_vec,
+};
 use crate::state::{GameState, Phase, Rng, MAX_PLAYERS};
 
 use core::future::Future;
@@ -35,9 +43,12 @@ pub const MAX_MACRO_SEQ: usize = 24;
 pub const MAX_REFILL_CHILDREN: usize = 6;
 const BEAM_DEDUP_CAP: usize = 512;
 const COMP_DEDUP_CAP: usize = 256;
-const DEC_CACHE_CAP: usize = 1024;
-const AFT_CACHE_CAP: usize = 1024;
+const NODE_TT_CAP: usize = 2048;
 const ROOT_DAG_CAP: usize = 256;
+const CRN_MAX_DEPTH: usize = 12;
+const CRN_TOK_LEN: usize = 12;
+const CRN_CARD_LEN: usize = 6;
+const CRN_SANC_LEN: usize = 4;
 const UNMATERIALIZED: u32 = u32::MAX;
 const NO_EDGE: u32 = u32::MAX;
 
@@ -45,6 +56,49 @@ const NO_EDGE: u32 = u32::MAX;
 fn next_uniform_open(rng: &mut Rng) -> f32 {
     let u = ((rng.next_u64() >> 40) as f32 + 0.5) * (1.0 / ((1u32 << 24) as f32));
     u.clamp(1e-7, 1.0 - 1e-7)
+}
+
+#[inline]
+fn sample_standard_normal(rng: &mut Rng) -> f32 {
+    let u1 = next_uniform_open(rng);
+    let u2 = next_uniform_open(rng);
+    (-2.0 * u1.ln()).sqrt() * (core::f32::consts::TAU * u2).cos()
+}
+
+/// Deterministic zero-dependency Marsaglia-Tsang Gamma(alpha, 1) sampler for Dirichlet noise.
+fn sample_gamma_unit(alpha: f32, rng: &mut Rng) -> f32 {
+    let a = alpha.max(1e-3);
+    if a < 1.0 {
+        let u = next_uniform_open(rng);
+        return sample_gamma_unit(a + 1.0, rng) * u.powf(1.0 / a);
+    }
+    let d = a - 1.0 / 3.0;
+    let c = 1.0 / (9.0 * d).sqrt();
+    for _ in 0..64 {
+        let x = sample_standard_normal(rng);
+        let v = 1.0 + c * x;
+        if v <= 0.0 {
+            continue;
+        }
+        let v3 = v * v * v;
+        let u = next_uniform_open(rng);
+        if u < 1.0 - 0.0331 * (x * x) * (x * x) {
+            return d * v3;
+        }
+        if u.ln() < 0.5 * x * x + d * (1.0 - v3 + v3.ln()) {
+            return d * v3;
+        }
+    }
+    a
+}
+
+#[inline]
+fn beam_rank_score(log_p: f32, seq_len: u8, alpha: f32) -> f32 {
+    if alpha <= 0.0 {
+        log_p
+    } else {
+        log_p / (seq_len.max(1) as f32).powf(alpha)
+    }
 }
 
 #[inline]
@@ -138,6 +192,24 @@ pub struct MacroSearchConfig {
     pub stratify_holes_ply1: u8,
     pub add_gumbel_noise: bool,
     pub reuse_turn_plan: bool,
+    // Dynamic score-lead utility (0.0 weights preserve legacy pure win-rate search)
+    pub win_weight: f32,
+    pub score_static_weight: f32,
+    pub score_static_scale: f32,
+    pub score_dyn_weight: f32,
+    pub score_dyn_scale: f32,
+    pub score_abs_weight: f32,
+    // Search scaling & beam/target hygiene
+    pub fpu_reduction_root: f32,
+    pub fpu_reduction_int: f32,
+    pub use_crn_refills: bool,
+    pub use_endgame_solver: bool,
+    pub beam_len_alpha: f32,
+    pub inject_cube_burst: bool,
+    pub root_v_rerank_beta: f32,
+    pub use_dirichlet_noise: bool,
+    pub c_scale_visit_damp: f32,
+    pub use_transpositions: bool,
 }
 
 impl Default for MacroSearchConfig {
@@ -147,6 +219,14 @@ impl Default for MacroSearchConfig {
 }
 
 impl MacroSearchConfig {
+    #[inline]
+    pub const fn uses_score_utility(&self) -> bool {
+        self.win_weight != 1.0
+            || self.score_static_weight != 0.0
+            || self.score_dyn_weight != 0.0
+            || self.score_abs_weight != 0.0
+    }
+
     pub const fn reanalyze_fast() -> Self {
         Self {
             eval_budget: 250,
@@ -169,6 +249,22 @@ impl MacroSearchConfig {
             stratify_holes_ply1: 0,
             add_gumbel_noise: false,
             reuse_turn_plan: true,
+            win_weight: 1.0,
+            score_static_weight: 0.0,
+            score_static_scale: 30.0,
+            score_dyn_weight: 0.0,
+            score_dyn_scale: 15.0,
+            score_abs_weight: 0.0,
+            fpu_reduction_root: 0.0,
+            fpu_reduction_int: 0.0,
+            use_crn_refills: false,
+            use_endgame_solver: false,
+            beam_len_alpha: 0.0,
+            inject_cube_burst: false,
+            root_v_rerank_beta: 0.0,
+            use_dirichlet_noise: false,
+            c_scale_visit_damp: 0.0,
+            use_transpositions: false,
         }
     }
 
@@ -176,24 +272,15 @@ impl MacroSearchConfig {
         Self {
             eval_budget: 450,
             max_sims: 900,
-            num_worlds: 1,
             w_root: 8,
             k_root: 18,
             w_int_d1: 2,
             k_int_d1: 5,
             w_int_deep: 2,
             k_int_deep: 4,
-            conf_prune_d1: 0.90,
-            conf_prune_deep: 0.85,
-            tau_macro: 1.5,
-            c_puct: 1.5,
-            c_scale: 50.0,
             max_refill_children: 2,
             refill_pw_c: 0.50,
-            refill_pw_alpha: 0.45,
-            stratify_holes_ply1: 0,
-            add_gumbel_noise: false,
-            reuse_turn_plan: true,
+            ..Self::reanalyze_fast()
         }
     }
 
@@ -201,24 +288,15 @@ impl MacroSearchConfig {
         Self {
             eval_budget: 2250,
             max_sims: 4500,
-            num_worlds: 1,
             w_root: 12,
             k_root: 24,
             w_int_d1: 2,
             k_int_d1: 6,
             w_int_deep: 2,
             k_int_deep: 4,
-            conf_prune_d1: 0.90,
-            conf_prune_deep: 0.85,
-            tau_macro: 1.5,
-            c_puct: 1.5,
-            c_scale: 50.0,
             max_refill_children: 4,
             refill_pw_c: 0.55,
-            refill_pw_alpha: 0.45,
-            stratify_holes_ply1: 0,
-            add_gumbel_noise: false,
-            reuse_turn_plan: true,
+            ..Self::reanalyze_fast()
         }
     }
 
@@ -226,24 +304,16 @@ impl MacroSearchConfig {
         Self {
             eval_budget: 7000,
             max_sims: 14000,
-            num_worlds: 1,
             w_root: 12,
             k_root: 24,
             w_int_d1: 2,
             k_int_d1: 6,
             w_int_deep: 2,
             k_int_deep: 4,
-            conf_prune_d1: 0.90,
-            conf_prune_deep: 0.85,
-            tau_macro: 1.5,
-            c_puct: 1.5,
-            c_scale: 50.0,
             max_refill_children: 4,
             refill_pw_c: 0.65,
-            refill_pw_alpha: 0.45,
             stratify_holes_ply1: 2,
-            add_gumbel_noise: false,
-            reuse_turn_plan: true,
+            ..Self::reanalyze_fast()
         }
     }
 
@@ -251,7 +321,6 @@ impl MacroSearchConfig {
         Self {
             eval_budget: 21000,
             max_sims: 42000,
-            num_worlds: 1,
             w_root: 16,
             k_root: 32,
             w_int_d1: 2,
@@ -260,15 +329,10 @@ impl MacroSearchConfig {
             k_int_deep: 4,
             conf_prune_d1: 0.88,
             conf_prune_deep: 0.82,
-            tau_macro: 1.5,
-            c_puct: 1.5,
-            c_scale: 50.0,
             max_refill_children: 5,
             refill_pw_c: 0.65,
-            refill_pw_alpha: 0.45,
             stratify_holes_ply1: 3,
-            add_gumbel_noise: false,
-            reuse_turn_plan: true,
+            ..Self::reanalyze_fast()
         }
     }
 
@@ -276,24 +340,68 @@ impl MacroSearchConfig {
         Self {
             eval_budget: 63000,
             max_sims: 126000,
-            num_worlds: 1,
-            w_root: 16,
-            k_root: 32,
+            max_refill_children: 6,
+            ..Self::live_deep_15s()
+        }
+    }
+
+    /// Score-lead + exact endgame + CRN + FPU + cube-burst search preset (`1050` evals).
+    pub const fn strong_1050() -> Self {
+        Self {
+            eval_budget: 1050,
+            max_sims: 2100,
+            w_root: 10,
+            k_root: 20,
             w_int_d1: 2,
             k_int_d1: 6,
             w_int_deep: 2,
             k_int_deep: 4,
-            conf_prune_d1: 0.88,
-            conf_prune_deep: 0.82,
-            tau_macro: 1.5,
-            c_puct: 1.5,
-            c_scale: 50.0,
-            max_refill_children: 6,
-            refill_pw_c: 0.65,
+            conf_prune_d1: 0.94,
+            conf_prune_deep: 0.88,
+            max_refill_children: 3,
+            refill_pw_c: 0.55,
             refill_pw_alpha: 0.45,
             stratify_holes_ply1: 3,
-            add_gumbel_noise: false,
-            reuse_turn_plan: true,
+            score_static_weight: 0.05,
+            score_static_scale: 30.0,
+            score_dyn_weight: 0.12,
+            score_dyn_scale: 15.0,
+            fpu_reduction_root: 0.10,
+            fpu_reduction_int: 0.15,
+            use_crn_refills: true,
+            use_endgame_solver: true,
+            beam_len_alpha: 0.55,
+            inject_cube_burst: true,
+            root_v_rerank_beta: 6.0,
+            use_dirichlet_noise: true,
+            c_scale: 25.0,
+            c_scale_visit_damp: 4.0,
+            use_transpositions: true,
+            ..Self::reanalyze_fast()
+        }
+    }
+
+    /// Score-lead + exact endgame + CRN + FPU + cube-burst live 2s preset (`2250` evals).
+    pub const fn strong_2s() -> Self {
+        Self {
+            eval_budget: 2250,
+            max_sims: 4500,
+            w_root: 12,
+            k_root: 24,
+            max_refill_children: 4,
+            ..Self::strong_1050()
+        }
+    }
+
+    /// Score-lead + exact endgame + CRN + FPU + cube-burst deep preset (`10000` evals).
+    pub const fn strong_deep() -> Self {
+        Self {
+            eval_budget: 10000,
+            max_sims: 20000,
+            w_root: 14,
+            k_root: 28,
+            max_refill_children: 5,
+            ..Self::strong_1050()
         }
     }
 }
@@ -340,13 +448,16 @@ struct MacroEdge {
     child: u32,
     visits: u32,
     w_vec: [f32; MAX_PLAYERS],
+    w_win_vec: [f32; MAX_PLAYERS],
 }
 
 #[derive(Copy, Clone)]
 struct MacroNode {
     state: GameState,
     v_init: [f32; MAX_PLAYERS],
+    v_win_init: [f32; MAX_PLAYERS],
     w_vec: [f32; MAX_PLAYERS],
+    w_win_vec: [f32; MAX_PLAYERS],
     visits: u32,
     edge_start: u32,
     refill_children: [u32; MAX_REFILL_CHILDREN],
@@ -370,7 +481,9 @@ impl MacroNode {
         Self {
             state,
             v_init: [0.0; MAX_PLAYERS],
+            v_win_init: [0.0; MAX_PLAYERS],
             w_vec: [0.0; MAX_PLAYERS],
+            w_win_vec: [0.0; MAX_PLAYERS],
             visits: 0,
             edge_start: 0,
             refill_children: [UNMATERIALIZED; MAX_REFILL_CHILDREN],
@@ -463,7 +576,8 @@ struct DecCacheEntry {
     gen: u32,
     h1: u64,
     h2: u64,
-    v_vec: [f32; MAX_PLAYERS],
+    v_win: [f32; MAX_PLAYERS],
+    scores: [f32; MAX_PLAYERS],
     logits: [f32; NUM_ACTIONS],
 }
 
@@ -473,7 +587,8 @@ impl DecCacheEntry {
             gen: 0,
             h1: 0,
             h2: 0,
-            v_vec: [0.0; MAX_PLAYERS],
+            v_win: [0.0; MAX_PLAYERS],
+            scores: [0.0; MAX_PLAYERS],
             logits: [0.0; NUM_ACTIONS],
         }
     }
@@ -481,15 +596,23 @@ impl DecCacheEntry {
 
 struct DecCache {
     entries: Vec<DecCacheEntry>,
+    mask: usize,
     gen: u32,
 }
 
 impl DecCache {
-    fn new() -> Self {
+    fn with_cap(cap: usize) -> Self {
+        let c = cap.next_power_of_two().max(64);
         Self {
-            entries: vec![DecCacheEntry::empty(); DEC_CACHE_CAP],
+            entries: vec![DecCacheEntry::empty(); c],
+            mask: c - 1,
             gen: 1,
         }
+    }
+
+    #[inline]
+    fn set_mask(&self) -> usize {
+        self.mask & !1
     }
 
     #[inline]
@@ -506,23 +629,45 @@ impl DecCache {
 
     #[inline]
     fn get(&self, h1: u64, h2: u64) -> Option<&DecCacheEntry> {
-        let idx = (h1 as usize) & (DEC_CACHE_CAP - 1);
-        let e = &self.entries[idx];
-        if e.gen == self.gen && e.h1 == h1 && e.h2 == h2 {
-            Some(e)
-        } else {
-            None
+        let base = (h1 as usize) & self.set_mask();
+        let e0 = &self.entries[base];
+        if e0.gen == self.gen && e0.h1 == h1 && e0.h2 == h2 {
+            return Some(e0);
         }
+        let e1 = &self.entries[base | 1];
+        if e1.gen == self.gen && e1.h1 == h1 && e1.h2 == h2 {
+            return Some(e1);
+        }
+        None
     }
 
     #[inline]
-    fn put(&mut self, h1: u64, h2: u64, v_vec: [f32; MAX_PLAYERS], logits: &[f32; NUM_ACTIONS]) {
-        let idx = (h1 as usize) & (DEC_CACHE_CAP - 1);
+    fn put(
+        &mut self,
+        h1: u64,
+        h2: u64,
+        v_win: [f32; MAX_PLAYERS],
+        scores: [f32; MAX_PLAYERS],
+        logits: &[f32; NUM_ACTIONS],
+    ) {
+        let base = (h1 as usize) & self.set_mask();
+        let idx = if self.entries[base].gen != self.gen
+            || (self.entries[base].h1 == h1 && self.entries[base].h2 == h2)
+        {
+            base
+        } else if self.entries[base | 1].gen != self.gen
+            || (self.entries[base | 1].h1 == h1 && self.entries[base | 1].h2 == h2)
+        {
+            base | 1
+        } else {
+            base | ((h2 as usize) & 1)
+        };
         let e = &mut self.entries[idx];
         e.gen = self.gen;
         e.h1 = h1;
         e.h2 = h2;
-        e.v_vec = v_vec;
+        e.v_win = v_win;
+        e.scores = scores;
         e.logits = *logits;
     }
 }
@@ -532,26 +677,31 @@ struct AftCacheEntry {
     gen: u32,
     h1: u64,
     h2: u64,
-    v_vec: [f32; MAX_PLAYERS],
+    v_win: [f32; MAX_PLAYERS],
+    scores: [f32; MAX_PLAYERS],
 }
 
 struct AftCache {
     entries: Vec<AftCacheEntry>,
+    mask: usize,
     gen: u32,
 }
 
 impl AftCache {
-    fn new() -> Self {
+    fn with_cap(cap: usize) -> Self {
+        let c = cap.next_power_of_two().max(64);
         Self {
             entries: vec![
                 AftCacheEntry {
                     gen: 0,
                     h1: 0,
                     h2: 0,
-                    v_vec: [0.0; MAX_PLAYERS],
+                    v_win: [0.0; MAX_PLAYERS],
+                    scores: [0.0; MAX_PLAYERS],
                 };
-                AFT_CACHE_CAP
+                c
             ],
+            mask: c - 1,
             gen: 1,
         }
     }
@@ -569,30 +719,140 @@ impl AftCache {
     }
 
     #[inline]
-    fn get(&self, h1: u64, h2: u64) -> Option<[f32; MAX_PLAYERS]> {
-        let idx = (h1 as usize) & (AFT_CACHE_CAP - 1);
-        let e = &self.entries[idx];
-        if e.gen == self.gen && e.h1 == h1 && e.h2 == h2 {
-            Some(e.v_vec)
-        } else {
-            None
+    fn get(&self, h1: u64, h2: u64) -> Option<([f32; MAX_PLAYERS], [f32; MAX_PLAYERS])> {
+        let base = (h1 as usize) & (self.mask & !1);
+        let e0 = &self.entries[base];
+        if e0.gen == self.gen && e0.h1 == h1 && e0.h2 == h2 {
+            return Some((e0.v_win, e0.scores));
         }
+        let e1 = &self.entries[base | 1];
+        if e1.gen == self.gen && e1.h1 == h1 && e1.h2 == h2 {
+            return Some((e1.v_win, e1.scores));
+        }
+        None
     }
 
     #[inline]
-    fn put(&mut self, h1: u64, h2: u64, v_vec: [f32; MAX_PLAYERS]) {
-        let idx = (h1 as usize) & (AFT_CACHE_CAP - 1);
+    fn put(
+        &mut self,
+        h1: u64,
+        h2: u64,
+        v_win: [f32; MAX_PLAYERS],
+        scores: [f32; MAX_PLAYERS],
+    ) {
+        let base = (h1 as usize) & (self.mask & !1);
+        let idx = if self.entries[base].gen != self.gen
+            || (self.entries[base].h1 == h1 && self.entries[base].h2 == h2)
+        {
+            base
+        } else if self.entries[base | 1].gen != self.gen
+            || (self.entries[base | 1].h1 == h1 && self.entries[base | 1].h2 == h2)
+        {
+            base | 1
+        } else {
+            base | ((h2 as usize) & 1)
+        };
         let e = &mut self.entries[idx];
         e.gen = self.gen;
         e.h1 = h1;
         e.h2 = h2;
-        e.v_vec = v_vec;
+        e.v_win = v_win;
+        e.scores = scores;
+    }
+}
+
+#[derive(Clone)]
+struct CrnRefillTable {
+    tokens: [[[u8; CRN_TOK_LEN]; MAX_REFILL_CHILDREN]; CRN_MAX_DEPTH],
+    cards: [[[u8; CRN_CARD_LEN]; MAX_REFILL_CHILDREN]; CRN_MAX_DEPTH],
+    sancs: [[[u8; CRN_SANC_LEN]; MAX_REFILL_CHILDREN]; CRN_MAX_DEPTH],
+}
+
+impl CrnRefillTable {
+    fn zeroed() -> Self {
+        Self {
+            tokens: [[[255; CRN_TOK_LEN]; MAX_REFILL_CHILDREN]; CRN_MAX_DEPTH],
+            cards: [[[0; CRN_CARD_LEN]; MAX_REFILL_CHILDREN]; CRN_MAX_DEPTH],
+            sancs: [[[0; CRN_SANC_LEN]; MAX_REFILL_CHILDREN]; CRN_MAX_DEPTH],
+        }
+    }
+
+    fn populate(&mut self, root_state: &GameState, rng: &mut Rng) {
+        let mut deck_list = [0u8; 64];
+        let mut deck_len = 0usize;
+        let mut dm = root_state.deck_mask;
+        while dm != 0 {
+            let bit = dm.trailing_zeros() as u8;
+            dm &= dm - 1;
+            deck_list[deck_len] = bit + 1;
+            deck_len += 1;
+        }
+        let mut sanc_list = [0u8; 16];
+        let mut sanc_len = 0usize;
+        let mut sm = root_state.sanctuary_deck_mask;
+        while sm != 0 {
+            let bit = sm.trailing_zeros() as u8;
+            sm &= sm - 1;
+            sanc_list[sanc_len] = 63 + bit;
+            sanc_len += 1;
+        }
+
+        for d in 0..CRN_MAX_DEPTH {
+            for r in 0..MAX_REFILL_CHILDREN {
+                let mut bag = root_state.bag;
+                let mut rem_tot: usize = bag.iter().map(|&x| x as usize).sum();
+                for t in 0..CRN_TOK_LEN {
+                    if rem_tot == 0 {
+                        self.tokens[d][r][t] = 255;
+                        continue;
+                    }
+                    let mut pick = rng.gen_range(rem_tot);
+                    let mut chosen = 0u8;
+                    for c in 0..NUM_COLORS {
+                        let cnt = bag[c] as usize;
+                        if pick < cnt {
+                            bag[c] -= 1;
+                            rem_tot -= 1;
+                            chosen = c as u8;
+                            break;
+                        }
+                        pick -= cnt;
+                    }
+                    self.tokens[d][r][t] = chosen;
+                }
+                let mut dl = deck_list;
+                let mut d_rem = deck_len;
+                for ci in 0..CRN_CARD_LEN {
+                    if d_rem == 0 {
+                        self.cards[d][r][ci] = 0;
+                    } else {
+                        let k = rng.gen_range(d_rem);
+                        self.cards[d][r][ci] = dl[k];
+                        d_rem -= 1;
+                        dl[k] = dl[d_rem];
+                    }
+                }
+                let mut sl = sanc_list;
+                let mut s_rem = sanc_len;
+                for si in 0..CRN_SANC_LEN {
+                    if s_rem == 0 {
+                        self.sancs[d][r][si] = 0;
+                    } else {
+                        let k = rng.gen_range(s_rem);
+                        self.sancs[d][r][si] = sl[k];
+                        s_rem -= 1;
+                        sl[k] = sl[s_rem];
+                    }
+                }
+            }
+        }
     }
 }
 
 #[derive(Clone)]
 struct RootDagEntry {
     v_dec: [f32; MAX_PLAYERS],
+    v_win_dec: [f32; MAX_PLAYERS],
     logits: [f32; NUM_ACTIONS],
 }
 
@@ -602,6 +862,7 @@ struct DagEdgeStat {
     next: u32,
     visits: u32,
     w_vec: [f32; MAX_PLAYERS],
+    w_win_vec: [f32; MAX_PLAYERS],
 }
 
 #[derive(Copy, Clone)]
@@ -618,6 +879,7 @@ struct CompletedItem {
     seq: MacroSeq,
     log_p: f32,
     best_seq_lp: f32,
+    rank_score: f32,
 }
 
 #[derive(Copy, Clone)]
@@ -634,6 +896,8 @@ pub struct MacroSearchSession {
     edges: Vec<MacroEdge>,
     dec_cache: DecCache,
     aft_cache: AftCache,
+    node_tt: BeamDedupTable<NODE_TT_CAP>,
+    crn_table: CrnRefillTable,
     scratch: NnScratch,
     beam_batch: Option<BeamBatch>,
     obs: ObsV1,
@@ -658,6 +922,9 @@ pub struct MacroSearchSession {
     path: Vec<PathEntry>,
     // State & telemetry
     root_v: [f32; MAX_PLAYERS],
+    root_v_win: [f32; MAX_PLAYERS],
+    root_margins: [f32; MAX_PLAYERS],
+    root_margins_set: bool,
     root_expanded: bool,
     root_gumbel_applied: bool,
     nn_evals: u32,
@@ -685,13 +952,16 @@ impl MacroSearchSession {
         let est_nodes = ((cfg.eval_budget as usize) / 4).clamp(64, 8192);
         let est_edges = (est_nodes * (cfg.k_int_d1.max(4) as usize)).clamp(128, 32768);
         let max_beam_cap = (cfg.w_root.max(cfg.w_int_d1).max(cfg.w_int_deep) as usize).max(16) + 8;
+        let cache_cap = if cfg.eval_budget >= 2000 { 8192 } else { 2048 };
         let mut sess = Self {
             root_state: state,
             cfg,
             nodes: Vec::with_capacity(est_nodes),
             edges: Vec::with_capacity(est_edges),
-            dec_cache: DecCache::new(),
-            aft_cache: AftCache::new(),
+            dec_cache: DecCache::with_cap(cache_cap),
+            aft_cache: AftCache::with_cap(cache_cap),
+            node_tt: BeamDedupTable::new(),
+            crn_table: CrnRefillTable::zeroed(),
             scratch,
             beam_batch: None,
             obs: ObsV1::zeroed(),
@@ -700,7 +970,7 @@ impl MacroSearchSession {
             beam_cur: Vec::with_capacity(max_beam_cap),
             beam_next: Vec::with_capacity(max_beam_cap),
             beam_candidates: Vec::with_capacity(max_beam_cap * 16),
-            completed: Vec::with_capacity((cfg.k_root as usize).max(32) * 2),
+            completed: Vec::with_capacity((cfg.k_root as usize).max(32) * 3),
             beam_dedup: BeamDedupTable::new(),
             comp_dedup: BeamDedupTable::new(),
             step_items: Vec::with_capacity(NUM_ACTIONS),
@@ -711,6 +981,9 @@ impl MacroSearchSession {
             dag_indexed: false,
             path: Vec::with_capacity(32),
             root_v: [0.0; MAX_PLAYERS],
+            root_v_win: [0.0; MAX_PLAYERS],
+            root_margins: [0.0; MAX_PLAYERS],
+            root_margins_set: false,
             root_expanded: false,
             root_gumbel_applied: false,
             nn_evals: 0,
@@ -736,6 +1009,17 @@ impl MacroSearchSession {
         self.init_root(state, root_obs, net, seed);
     }
 
+    pub fn reset_to_with_cfg(
+        &mut self,
+        state: GameState,
+        cfg: MacroSearchConfig,
+        net: &HarmoniesNet,
+        seed: u64,
+    ) {
+        self.cfg = cfg;
+        self.init_root(state, None, net, seed);
+    }
+
     fn init_root(
         &mut self,
         state: GameState,
@@ -748,6 +1032,7 @@ impl MacroSearchSession {
         self.edges.clear();
         self.dec_cache.clear();
         self.aft_cache.clear();
+        self.node_tt.clear();
         self.root_dag_entries.clear();
         self.root_dag_index.clear();
         self.dag_state_head.clear();
@@ -756,6 +1041,9 @@ impl MacroSearchSession {
         self.path.clear();
         self.rng = Rng::new(seed ^ 0x9E37_79B9_7F4A_7C15);
         self.root_v = [0.0; MAX_PLAYERS];
+        self.root_v_win = [0.0; MAX_PLAYERS];
+        self.root_margins = [0.0; MAX_PLAYERS];
+        self.root_margins_set = false;
         self.root_expanded = false;
         self.root_gumbel_applied = false;
         self.nn_evals = 0;
@@ -767,11 +1055,22 @@ impl MacroSearchSession {
         self.cnt_ge_4t = 0;
         self.single_action_fast = None;
 
+        if self.cfg.use_crn_refills {
+            let mut crn_rng = Rng::new(seed ^ 0xD1B5_4A32_D192_ED03);
+            self.crn_table.populate(&state, &mut crn_rng);
+        }
+
         if state.phase == Phase::GameOver {
-            self.root_v = terminal_value_vec(&state);
+            let v_win = terminal_value_vec(&state);
+            let sc = terminal_scores(&state);
+            let u = self.utility_from_values(&v_win, &sc, state.config.num_players as usize);
+            self.root_v = u;
+            self.root_v_win = v_win;
             let mut root = MacroNode::new(state, 0);
-            root.v_init = self.root_v;
-            root.w_vec = self.root_v;
+            root.v_init = u;
+            root.v_win_init = v_win;
+            root.w_vec = u;
+            root.w_win_vec = v_win;
             root.visits = 1;
             root.evaluated = true;
             root.expanded = true;
@@ -793,6 +1092,43 @@ impl MacroSearchSession {
 
         let root = MacroNode::new(state, 0);
         self.nodes.push(root);
+    }
+
+    #[inline]
+    fn utility_from_values(
+        &self,
+        v_win: &[f32; MAX_PLAYERS],
+        scores: &[f32; MAX_PLAYERS],
+        np: usize,
+    ) -> [f32; MAX_PLAYERS] {
+        score_lead_utility(
+            v_win,
+            scores,
+            &self.root_margins,
+            np,
+            self.cfg.win_weight,
+            self.cfg.score_static_weight,
+            self.cfg.score_static_scale,
+            self.cfg.score_dyn_weight,
+            self.cfg.score_dyn_scale,
+            self.cfg.score_abs_weight,
+        )
+    }
+
+    #[inline]
+    fn terminal_pair(&self, state: &GameState) -> ([f32; MAX_PLAYERS], [f32; MAX_PLAYERS]) {
+        let v_win = terminal_value_vec(state);
+        if !self.cfg.uses_score_utility() || state.config.num_players <= 1 {
+            return (v_win, v_win);
+        }
+        let sc = terminal_scores(state);
+        let u = self.utility_from_values(&v_win, &sc, state.config.num_players as usize);
+        (u, v_win)
+    }
+
+    #[inline]
+    fn need_pmf_for(&self, state: &GameState) -> bool {
+        state.config.num_players == 1 || self.cfg.uses_score_utility()
     }
 
     #[inline]
@@ -821,68 +1157,101 @@ impl MacroSearchSession {
         state: &GameState,
         net: &impl MacroEvaluator,
         record_root_dag: bool,
-    ) -> ([f32; MAX_PLAYERS], [f32; NUM_ACTIONS]) {
+    ) -> ([f32; MAX_PLAYERS], [f32; MAX_PLAYERS], [f32; NUM_ACTIONS]) {
         let (h1, h2) = state.obs_hash_128();
+        let np = state.config.num_players as usize;
+        let need_pmf = self.need_pmf_for(state);
         if let Some(e) = self.dec_cache.get(h1, h2) {
-            let v = e.v_vec;
+            let v_win = e.v_win;
+            let sc = e.scores;
             let l = e.logits;
+            if record_root_dag && !self.root_margins_set && need_pmf && np >= 2 {
+                self.root_margins = compute_margin_vec(&sc, np);
+                self.root_margins_set = true;
+            }
+            let u = self.utility_from_values(&v_win, &sc, np);
             if record_root_dag && self.root_dag_index.get(h1, h2).is_none() {
                 if self.root_dag_entries.len() < ROOT_DAG_CAP {
                     let idx = self.root_dag_entries.len() as u32;
                     self.root_dag_entries.push(RootDagEntry {
-                        v_dec: v,
+                        v_dec: u,
+                        v_win_dec: v_win,
                         logits: l,
                     });
                     let _ = self.root_dag_index.insert(h1, h2, idx);
                 }
             }
-            return (v, l);
+            return (u, v_win, l);
         }
 
-        let need_pmf = state.config.num_players == 1;
         encode_obs_into_version(state, true, false, net.network().obs_version(), &mut self.obs);
         net.evaluate(
             &self.obs,
             EvalMode::Decision { need_pmf },
             &mut self.scratch,
             &mut self.out,
-        ).await;
+        )
+        .await;
         self.nn_evals += 1;
-        let v = eval_value_vec(state, &self.out, false);
+        let v_win = eval_value_vec(state, &self.out, false);
+        let sc = if need_pmf && np >= 2 {
+            eval_expected_scores(state, &self.out, false)
+        } else {
+            [0.0; MAX_PLAYERS]
+        };
+        if record_root_dag && !self.root_margins_set && need_pmf && np >= 2 {
+            self.root_margins = compute_margin_vec(&sc, np);
+            self.root_margins_set = true;
+        }
+        let u = self.utility_from_values(&v_win, &sc, np);
         let l = self.out.policy_logits;
-        self.dec_cache.put(h1, h2, v, &l);
+        self.dec_cache.put(h1, h2, v_win, sc, &l);
 
         if record_root_dag && self.root_dag_index.get(h1, h2).is_none() {
             if self.root_dag_entries.len() < ROOT_DAG_CAP {
                 let idx = self.root_dag_entries.len() as u32;
                 self.root_dag_entries.push(RootDagEntry {
-                    v_dec: v,
+                    v_dec: u,
+                    v_win_dec: v_win,
                     logits: l,
                 });
                 let _ = self.root_dag_index.insert(h1, h2, idx);
             }
         }
-        (v, l)
+        (u, v_win, l)
     }
 
     #[inline]
-    async fn eval_afterstate_cached(&mut self, state: &GameState, net: &impl MacroEvaluator) -> [f32; MAX_PLAYERS] {
+    async fn eval_afterstate_cached(
+        &mut self,
+        state: &GameState,
+        net: &impl MacroEvaluator,
+    ) -> ([f32; MAX_PLAYERS], [f32; MAX_PLAYERS]) {
         let (h1, h2) = state.obs_hash_128();
-        if let Some(v) = self.aft_cache.get(h1, h2) {
-            return v;
+        let np = state.config.num_players as usize;
+        if let Some((v_win, sc)) = self.aft_cache.get(h1, h2) {
+            let u = self.utility_from_values(&v_win, &sc, np);
+            return (u, v_win);
         }
-        let need_pmf = state.config.num_players == 1;
+        let need_pmf = self.need_pmf_for(state);
         encode_obs_into_version(state, true, true, net.network().obs_version(), &mut self.obs);
         net.evaluate(
             &self.obs,
             EvalMode::Afterstate { need_pmf },
             &mut self.scratch,
             &mut self.out,
-        ).await;
+        )
+        .await;
         self.nn_evals += 1;
-        let v = eval_value_vec(state, &self.out, true);
-        self.aft_cache.put(h1, h2, v);
-        v
+        let v_win = eval_value_vec(state, &self.out, true);
+        let sc = if need_pmf && np >= 2 {
+            eval_expected_scores(state, &self.out, true)
+        } else {
+            [0.0; MAX_PLAYERS]
+        };
+        self.aft_cache.put(h1, h2, v_win, sc);
+        let u = self.utility_from_values(&v_win, &sc, np);
+        (u, v_win)
     }
 
     #[inline]
@@ -941,7 +1310,7 @@ impl MacroSearchSession {
     async fn expand_choose_spirit(&mut self, node_idx: u32, net: &impl MacroEvaluator, is_root: bool) {
         let state = self.nodes[node_idx as usize].state;
         let mask = state.canonical_actions();
-        let (v, logits) = self.eval_decision_cached(&state, net, is_root).await;
+        let (v, v_win, logits) = self.eval_decision_cached(&state, net, is_root).await;
         let _ = self.softmax_masked(&mask, &logits);
 
         let edge_start = self.edges.len() as u32;
@@ -956,6 +1325,7 @@ impl MacroSearchSession {
                 child: UNMATERIALIZED,
                 visits: 0,
                 w_vec: [0.0; MAX_PLAYERS],
+                w_win_vec: [0.0; MAX_PLAYERS],
             });
             edge_len += 1;
         }
@@ -963,27 +1333,31 @@ impl MacroSearchSession {
         node.edge_start = edge_start;
         node.edge_len = edge_len;
         node.v_init = v;
+        node.v_win_init = v_win;
         if node.visits == 0 {
             node.visits = 1;
             node.w_vec = v;
+            node.w_win_vec = v_win;
         }
         node.evaluated = true;
         node.expanded = true;
         if is_root {
             self.root_v = v;
+            self.root_v_win = v_win;
             self.root_expanded = true;
         }
     }
 
-    // Stop at a direct-mapped cache collision so insertion order and budget stay identical.
+    // Stop at a cache-set collision so insertion order and budget stay deterministic.
     fn prefetch_ply(&mut self, start: usize, net: &HarmoniesNet) -> usize {
+        let set_mask = self.dec_cache.set_mask();
         let mut keys = [(0u64, 0u64); 4];
         let mut n = 0;
         for item in self.beam_cur.iter().skip(start).take(4) {
             let key = item.state.obs_hash_128();
             if item.seq.len as usize >= MAX_MACRO_SEQ
                 || self.dec_cache.get(key.0, key.1).is_some()
-                || keys[..n].iter().any(|k| (k.0 ^ key.0) as usize & (DEC_CACHE_CAP - 1) == 0)
+                || keys[..n].iter().any(|k| ((k.0 ^ key.0) as usize & set_mask) == 0)
                 || item.state.canonical_actions().count() == 0
             {
                 break;
@@ -994,19 +1368,50 @@ impl MacroSearchSession {
         if n < 2 {
             return start + 1;
         }
+        let need_pmf = self.need_pmf_for(&self.beam_cur[start].state);
         let batch = self.beam_batch.get_or_insert_with(|| BeamBatch::new(net.config()));
         let items = &self.beam_cur[start..start + n];
         for (item, obs) in items.iter().zip(&mut batch.obs) {
             encode_obs_into_version(&item.state, true, false, net.obs_version(), obs);
         }
-        net.beam_decisions(batch, n, items[0].state.config.num_players == 1);
+        net.beam_decisions(batch, n, need_pmf);
+        let np = items[0].state.config.num_players as usize;
         for (i, item) in items.iter().enumerate() {
             let (h1, h2) = keys[i];
-            let v = eval_value_vec(&item.state, &batch.out[i], false);
-            self.dec_cache.put(h1, h2, v, &batch.out[i].policy_logits);
+            let v_win = eval_value_vec(&item.state, &batch.out[i], false);
+            let sc = if need_pmf && np >= 2 {
+                eval_expected_scores(&item.state, &batch.out[i], false)
+            } else {
+                [0.0; MAX_PLAYERS]
+            };
+            self.dec_cache.put(h1, h2, v_win, sc, &batch.out[i].policy_logits);
         }
         self.nn_evals += n as u32;
         start + n
+    }
+
+    #[inline]
+    fn record_completed_turn(&mut self, end_state: &GameState, seq: MacroSeq, lp: f32) {
+        let (h1, h2) = end_state.obs_hash_128();
+        let alpha = self.cfg.beam_len_alpha;
+        if let Some(slot) = self.comp_dedup.get(h1, h2) {
+            let existing = &mut self.completed[slot as usize];
+            existing.log_p = logsumexp(existing.log_p, lp);
+            if lp > existing.best_seq_lp {
+                existing.best_seq_lp = lp;
+                existing.seq = seq;
+            }
+            existing.rank_score = beam_rank_score(existing.log_p, existing.seq.len, alpha);
+        } else {
+            let idx = self.completed.len() as u32;
+            self.completed.push(CompletedItem {
+                seq,
+                log_p: lp,
+                best_seq_lp: lp,
+                rank_score: beam_rank_score(lp, seq.len, alpha),
+            });
+            let _ = self.comp_dedup.insert(h1, h2, idx);
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1019,7 +1424,7 @@ impl MacroSearchSession {
         stratify_holes_ply1: u8,
         is_root: bool,
         net: &impl MacroEvaluator,
-    ) -> [f32; MAX_PLAYERS] {
+    ) -> ([f32; MAX_PLAYERS], [f32; MAX_PLAYERS]) {
         self.beam_cur.clear();
         self.beam_next.clear();
         self.beam_candidates.clear();
@@ -1028,8 +1433,8 @@ impl MacroSearchSession {
 
         let (start_st, start_seq) = Self::collapse_forced_steps(start_state, MacroSeq::new());
         if start_st.phase != Phase::TurnPlay {
-            let v = if start_st.phase == Phase::GameOver {
-                terminal_value_vec(&start_st)
+            let pair = if start_st.phase == Phase::GameOver {
+                self.terminal_pair(&start_st)
             } else {
                 self.eval_afterstate_cached(&start_st, net).await
             };
@@ -1037,11 +1442,54 @@ impl MacroSearchSession {
                 seq: start_seq,
                 log_p: 0.0,
                 best_seq_lp: 0.0,
+                rank_score: 0.0,
             });
-            return v;
+            return pair;
         }
 
-        let (root_v, _) = self.eval_decision_cached(&start_st, net, is_root).await;
+        let (root_v, root_v_win, _) = self.eval_decision_cached(&start_st, net, is_root).await;
+
+        // Exact deterministic endgame solver on guaranteed final turns.
+        if self.cfg.use_endgame_solver && is_final_hero_turn(&start_st) {
+            let after_turns = turns_after_hero(&start_st);
+            let want_k = if after_turns == 0 && !self.cfg.add_gumbel_noise {
+                1usize
+            } else if after_turns == 0 {
+                max_k.min(8)
+            } else {
+                max_k
+            };
+            let max_nodes = if is_root { 1536 } else { 384 };
+            let exact = solve_final_turn(&start_st, want_k, max_nodes, false);
+            if !exact.is_empty() {
+                let best_tot = exact[0].total as f32;
+                for et in &exact {
+                    let mut full_seq = start_seq;
+                    let mut ok = true;
+                    for &a in et.seq.as_slice() {
+                        if !full_seq.push(a) {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if !ok {
+                        continue;
+                    }
+                    let diff = (et.total as f32 - best_tot) + 0.05 * (et.cubes as f32);
+                    let lp = (diff * 0.4).min(0.0);
+                    self.record_completed_turn(&et.end_state, full_seq, lp);
+                }
+                if !self.completed.is_empty() {
+                    self.completed
+                        .sort_unstable_by(|a, b| b.rank_score.total_cmp(&a.rank_score));
+                    if self.completed.len() > max_k {
+                        self.completed.truncate(max_k);
+                    }
+                    return (root_v, root_v_win);
+                }
+            }
+        }
+
         self.beam_cur.push(BeamItem {
             state: start_st,
             seq: start_seq,
@@ -1068,7 +1516,7 @@ impl MacroSearchSession {
                 if mask.count() == 0 {
                     continue;
                 }
-                let (_, logits) = self.eval_decision_cached(&item.state, net, is_root).await;
+                let (_, _, logits) = self.eval_decision_cached(&item.state, net, is_root).await;
                 let top_p = self.softmax_masked(&mask, &logits);
 
                 let branch_limit = if !is_root && top_p >= conf_prune {
@@ -1096,24 +1544,22 @@ impl MacroSearchSession {
                     };
 
                     if next_st.phase == Phase::AwaitingRefill || next_st.phase == Phase::GameOver {
-                        let (h1, h2) = next_st.obs_hash_128();
-                        if let Some(slot) = self.comp_dedup.get(h1, h2) {
-                            let existing = &mut self.completed[slot as usize];
-                            existing.log_p = logsumexp(existing.log_p, next_lp);
-                            if next_lp > existing.best_seq_lp {
-                                existing.best_seq_lp = next_lp;
-                                existing.seq = next_seq;
-                            }
-                        } else {
-                            let idx = self.completed.len() as u32;
-                            self.completed.push(CompletedItem {
-                                seq: next_seq,
-                                log_p: next_lp,
-                                best_seq_lp: next_lp,
-                            });
-                            let _ = self.comp_dedup.insert(h1, h2, idx);
-                        }
+                        self.record_completed_turn(&next_st, next_seq, next_lp);
                         continue;
+                    }
+
+                    // Inject exact 0-NN-eval post-placement cube burst (+ immediate-cube draft chain)
+                    // so multi-cube turns are never dropped by beam truncation or length tax.
+                    if self.cfg.inject_cube_burst
+                        && next_st.picked_group
+                        && next_st.hand_remaining() == 0
+                        && item.state.hand_remaining() > 0
+                    {
+                        if let Some((burst_st, burst_seq)) =
+                            best_cube_burst_completion(&next_st, next_seq, if is_root { 64 } else { 32 })
+                        {
+                            self.record_completed_turn(&burst_st, burst_seq, next_lp - 0.15);
+                        }
                     }
 
                     if (next_seq.len as usize) >= MAX_MACRO_SEQ {
@@ -1197,6 +1643,31 @@ impl MacroSearchSession {
             ply += 1;
         }
 
+        // At root, if hero is last in round order and can close immediately, also inject top exact
+        // closing turns so PUCT can compare exact immediate-close vs extending the game.
+        if is_root && self.cfg.use_endgame_solver && can_close_immediately_as_last_seat(&start_st) {
+            let closers = solve_final_turn(&start_st, 4, 768, true);
+            let best_lp = self
+                .completed
+                .iter()
+                .map(|c| c.log_p)
+                .fold(f32::NEG_INFINITY, f32::max)
+                .max(-3.0);
+            for (rank, et) in closers.iter().enumerate() {
+                let mut full_seq = start_seq;
+                let mut ok = true;
+                for &a in et.seq.as_slice() {
+                    if !full_seq.push(a) {
+                        ok = false;
+                        break;
+                    }
+                }
+                if ok {
+                    self.record_completed_turn(&et.end_state, full_seq, best_lp - 0.5 - 0.25 * (rank as f32));
+                }
+            }
+        }
+
         // Fallback if beam hit MAX_MACRO_SEQ without completing any turn
         if self.completed.is_empty() && !self.beam_cur.is_empty() {
             let item = self.beam_cur[0];
@@ -1204,29 +1675,70 @@ impl MacroSearchSession {
                 seq: item.seq,
                 log_p: item.log_p,
                 best_seq_lp: item.best_seq_lp,
+                rank_score: beam_rank_score(item.log_p, item.seq.len, self.cfg.beam_len_alpha),
             });
         }
 
         self.completed
-            .sort_unstable_by(|a, b| b.log_p.total_cmp(&a.log_p));
+            .sort_unstable_by(|a, b| b.rank_score.total_cmp(&a.rank_score));
+
+        // Optional V_after reranking at root: evaluate top 2*max_k (cached in AftCache -> 0 waste!)
+        // and keep the best max_k by blended policy + afterstate utility.
+        if is_root
+            && self.cfg.root_v_rerank_beta > 0.0
+            && self.completed.len() > max_k
+            && self.nn_evals + (max_k as u32 * 2) < self.cfg.eval_budget
+        {
+            let pool_len = self.completed.len().min(max_k * 2);
+            self.completed.truncate(pool_len);
+            let ap = start_state.active_player as usize;
+            let tau = self.cfg.tau_macro.max(1e-3);
+            let beta = self.cfg.root_v_rerank_beta;
+            for i in 0..pool_len {
+                let seq = self.completed[i].seq;
+                let mut end_st = start_state;
+                for &a in seq.as_slice() {
+                    end_st.apply_action(a);
+                }
+                let (u, _) = if end_st.phase == Phase::GameOver {
+                    self.terminal_pair(&end_st)
+                } else if end_st.phase == Phase::AwaitingRefill {
+                    self.eval_afterstate_cached(&end_st, net).await
+                } else {
+                    (root_v, root_v_win)
+                };
+                self.completed[i].rank_score = self.completed[i].rank_score / tau + beta * u[ap];
+            }
+            self.completed
+                .sort_unstable_by(|a, b| b.rank_score.total_cmp(&a.rank_score));
+        }
+
         if self.completed.len() > max_k {
             self.completed.truncate(max_k);
         }
-        root_v
+        (root_v, root_v_win)
     }
 
-    fn commit_edges_to_node(&mut self, node_idx: u32, v_init: [f32; MAX_PLAYERS], is_root: bool) {
+    fn commit_edges_to_node(
+        &mut self,
+        node_idx: u32,
+        v_init: [f32; MAX_PLAYERS],
+        v_win_init: [f32; MAX_PLAYERS],
+        is_root: bool,
+    ) {
         let tau = self.cfg.tau_macro.max(1e-3);
+        let alpha = self.cfg.beam_len_alpha;
         let mut max_lp = f32::NEG_INFINITY;
         for c in &self.completed {
-            let s = c.log_p / tau;
+            let s = beam_rank_score(c.log_p, c.seq.len, alpha) / tau;
             if s > max_lp {
                 max_lp = s;
             }
         }
         let mut sum = 0.0f32;
         for c in &self.completed {
-            sum += (c.log_p / tau - max_lp).exp();
+            let s = beam_rank_score(c.log_p, c.seq.len, alpha) / tau;
+            sum += (s - max_lp).exp();
         }
         let inv = if sum > 0.0 && sum.is_finite() {
             1.0 / sum
@@ -1237,39 +1749,60 @@ impl MacroSearchSession {
         let edge_start = self.edges.len() as u32;
         let edge_len = self.completed.len() as u16;
         for c in &self.completed {
-            let prior = (c.log_p / tau - max_lp).exp() * inv;
+            let s = beam_rank_score(c.log_p, c.seq.len, alpha) / tau;
+            let prior = (s - max_lp).exp() * inv;
             self.edges.push(MacroEdge {
                 seq: c.seq,
-                log_p: c.log_p,
+                log_p: beam_rank_score(c.log_p, c.seq.len, alpha),
                 prior,
                 child: UNMATERIALIZED,
                 visits: 0,
                 w_vec: [0.0; MAX_PLAYERS],
+                w_win_vec: [0.0; MAX_PLAYERS],
             });
         }
 
         if is_root && self.cfg.add_gumbel_noise && !self.root_gumbel_applied && edge_len > 1 {
             let start = edge_start as usize;
             let end = start + edge_len as usize;
-            let mut g_max = f32::NEG_INFINITY;
-            for i in start..end {
-                let g = sample_gumbel(&mut self.rng);
-                let s = self.edges[i].prior.max(1e-12).ln() + g;
-                self.edges[i].prior = s;
-                if s > g_max {
-                    g_max = s;
+            if self.cfg.use_dirichlet_noise {
+                let dir_alpha = (10.0 / (edge_len as f32)).clamp(0.15, 1.5);
+                let mut noise = [0.0f32; 64];
+                let n_clamped = (edge_len as usize).min(64);
+                let mut n_sum = 0.0f32;
+                for item in noise.iter_mut().take(n_clamped) {
+                    let g = sample_gamma_unit(dir_alpha, &mut self.rng);
+                    *item = g;
+                    n_sum += g;
                 }
-            }
-            let mut g_sum = 0.0f32;
-            for i in start..end {
-                let p = (self.edges[i].prior - g_max).exp();
-                self.edges[i].prior = p;
-                g_sum += p;
-            }
-            if g_sum > 0.0 && g_sum.is_finite() {
-                let inv_g = 1.0 / g_sum;
+                if n_sum > 0.0 && n_sum.is_finite() {
+                    let inv_n = 1.0 / n_sum;
+                    for i in 0..n_clamped {
+                        self.edges[start + i].prior =
+                            0.75 * self.edges[start + i].prior + 0.25 * (noise[i] * inv_n);
+                    }
+                }
+            } else {
+                let mut g_max = f32::NEG_INFINITY;
                 for i in start..end {
-                    self.edges[i].prior *= inv_g;
+                    let g = sample_gumbel(&mut self.rng);
+                    let s = self.edges[i].prior.max(1e-12).ln() + g;
+                    self.edges[i].prior = s;
+                    if s > g_max {
+                        g_max = s;
+                    }
+                }
+                let mut g_sum = 0.0f32;
+                for i in start..end {
+                    let p = (self.edges[i].prior - g_max).exp();
+                    self.edges[i].prior = p;
+                    g_sum += p;
+                }
+                if g_sum > 0.0 && g_sum.is_finite() {
+                    let inv_g = 1.0 / g_sum;
+                    for i in start..end {
+                        self.edges[i].prior *= inv_g;
+                    }
                 }
             }
             self.root_gumbel_applied = true;
@@ -1279,14 +1812,17 @@ impl MacroSearchSession {
         node.edge_start = edge_start;
         node.edge_len = edge_len;
         node.v_init = v_init;
+        node.v_win_init = v_win_init;
         if node.visits == 0 {
             node.visits = 1;
             node.w_vec = v_init;
+            node.w_win_vec = v_win_init;
         }
         node.evaluated = true;
         node.expanded = true;
         if is_root {
             self.root_v = v_init;
+            self.root_v_win = v_win_init;
             self.root_expanded = true;
         }
     }
@@ -1298,13 +1834,16 @@ impl MacroSearchSession {
         let kind = self.nodes[0].kind;
         match kind {
             MacroNodeKind::Terminal => {
-                let v = terminal_value_vec(&self.nodes[0].state);
+                let (v, v_win) = self.terminal_pair(&self.nodes[0].state);
                 self.nodes[0].v_init = v;
+                self.nodes[0].v_win_init = v_win;
                 self.nodes[0].w_vec = v;
+                self.nodes[0].w_win_vec = v_win;
                 self.nodes[0].visits = 1;
                 self.nodes[0].evaluated = true;
                 self.nodes[0].expanded = true;
                 self.root_v = v;
+                self.root_v_win = v_win;
                 self.root_expanded = true;
             }
             MacroNodeKind::ChooseSpirit => {
@@ -1324,18 +1863,21 @@ impl MacroSearchSession {
                     )
                 };
                 let strat = self.cfg.stratify_holes_ply1;
-                let root_v = self.run_turn_beam(st, w, k, 1.1, strat, true, net).await;
-                self.commit_edges_to_node(0, root_v, true);
+                let (root_v, root_v_win) = self.run_turn_beam(st, w, k, 1.1, strat, true, net).await;
+                self.commit_edges_to_node(0, root_v, root_v_win, true);
             }
             MacroNodeKind::RefillChance => {
                 let st = self.nodes[0].state;
-                let v = self.eval_afterstate_cached(&st, net).await;
+                let (v, v_win) = self.eval_afterstate_cached(&st, net).await;
                 self.nodes[0].v_init = v;
+                self.nodes[0].v_win_init = v_win;
                 self.nodes[0].w_vec = v;
+                self.nodes[0].w_win_vec = v_win;
                 self.nodes[0].visits = 1;
                 self.nodes[0].evaluated = true;
                 self.nodes[0].expanded = true;
                 self.root_v = v;
+                self.root_v_win = v_win;
                 self.root_expanded = true;
             }
         }
@@ -1352,6 +1894,22 @@ impl MacroSearchSession {
         } else {
             node.v_init[ap]
         };
+        let fpu_red = if node_idx == 0 {
+            self.cfg.fpu_reduction_root
+        } else {
+            self.cfg.fpu_reduction_int
+        };
+        let fpu_q = if fpu_red > 0.0 {
+            let mut explored_p = 0.0f32;
+            for ei in start..end {
+                if self.edges[ei].visits > 0 {
+                    explored_p += self.edges[ei].prior;
+                }
+            }
+            parent_q - fpu_red * explored_p.clamp(0.0, 1.0).sqrt()
+        } else {
+            parent_q
+        };
         let c_puct = self.cfg.c_puct;
 
         let mut best_idx = start;
@@ -1361,7 +1919,7 @@ impl MacroSearchSession {
             let q = if e.visits > 0 {
                 e.w_vec[ap] / (e.visits as f32)
             } else {
-                parent_q
+                fpu_q
             };
             let u = c_puct * e.prior * sqrt_n / (1.0 + e.visits as f32);
             let s = q + u;
@@ -1390,24 +1948,39 @@ impl MacroSearchSession {
         } else {
             parent_depth
         };
+        if self.cfg.use_transpositions && st.phase == Phase::AwaitingRefill {
+            let (h1, h2) = st.obs_hash_128();
+            let d_salt = (child_depth as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            if let Some(tt_idx) = self.node_tt.get(h1 ^ d_salt, h2) {
+                self.edges[edge_idx as usize].child = tt_idx;
+                return tt_idx;
+            }
+            let child_idx = self.nodes.len() as u32;
+            self.nodes.push(MacroNode::new(st, child_depth));
+            let _ = self.node_tt.insert(h1 ^ d_salt, h2, child_idx);
+            self.edges[edge_idx as usize].child = child_idx;
+            return child_idx;
+        }
         let child_idx = self.nodes.len() as u32;
         self.nodes.push(MacroNode::new(st, child_depth));
         self.edges[edge_idx as usize].child = child_idx;
         child_idx
     }
 
-    fn backprop(&mut self, leaf_v: [f32; MAX_PLAYERS]) {
+    fn backprop(&mut self, leaf_u: [f32; MAX_PLAYERS], leaf_win: [f32; MAX_PLAYERS]) {
         for p in &self.path {
             let node = &mut self.nodes[p.node_idx as usize];
             node.visits += 1;
             for seat in 0..MAX_PLAYERS {
-                node.w_vec[seat] += leaf_v[seat];
+                node.w_vec[seat] += leaf_u[seat];
+                node.w_win_vec[seat] += leaf_win[seat];
             }
             if p.edge_idx != NO_EDGE {
                 let edge = &mut self.edges[p.edge_idx as usize];
                 edge.visits += 1;
                 for seat in 0..MAX_PLAYERS {
-                    edge.w_vec[seat] += leaf_v[seat];
+                    edge.w_vec[seat] += leaf_u[seat];
+                    edge.w_win_vec[seat] += leaf_win[seat];
                 }
             }
         }
@@ -1418,14 +1991,15 @@ impl MacroSearchSession {
         let mut cur = 0u32;
         let mut turn_depth = 0u8;
 
-        let leaf_v = loop {
+        let (leaf_u, leaf_win) = loop {
             turn_depth = turn_depth.max(self.nodes[cur as usize].depth_turns);
             let kind = self.nodes[cur as usize].kind;
             match kind {
                 MacroNodeKind::Terminal => {
                     if !self.nodes[cur as usize].evaluated {
-                        let v = terminal_value_vec(&self.nodes[cur as usize].state);
-                        self.nodes[cur as usize].v_init = v;
+                        let (u, w) = self.terminal_pair(&self.nodes[cur as usize].state);
+                        self.nodes[cur as usize].v_init = u;
+                        self.nodes[cur as usize].v_win_init = w;
                         self.nodes[cur as usize].evaluated = true;
                         self.nodes[cur as usize].expanded = true;
                     }
@@ -1433,19 +2007,23 @@ impl MacroSearchSession {
                         node_idx: cur,
                         edge_idx: NO_EDGE,
                     });
-                    break self.nodes[cur as usize].v_init;
+                    break (
+                        self.nodes[cur as usize].v_init,
+                        self.nodes[cur as usize].v_win_init,
+                    );
                 }
                 MacroNodeKind::RefillChance => {
                     if !self.nodes[cur as usize].evaluated {
                         let st = self.nodes[cur as usize].state;
-                        let v = self.eval_afterstate_cached(&st, net).await;
-                        self.nodes[cur as usize].v_init = v;
+                        let (u, w) = self.eval_afterstate_cached(&st, net).await;
+                        self.nodes[cur as usize].v_init = u;
+                        self.nodes[cur as usize].v_win_init = w;
                         self.nodes[cur as usize].evaluated = true;
                         self.path.push(PathEntry {
                             node_idx: cur,
                             edge_idx: NO_EDGE,
                         });
-                        break v;
+                        break (u, w);
                     }
 
                     let visits = self.nodes[cur as usize].visits;
@@ -1471,7 +2049,18 @@ impl MacroSearchSession {
                     if refill_len < k_allowed {
                         let mut st = self.nodes[cur as usize].state;
                         let depth = self.nodes[cur as usize].depth_turns;
-                        st.apply_refill(&mut self.rng);
+                        if self.cfg.use_crn_refills
+                            && (depth as usize) < CRN_MAX_DEPTH
+                            && refill_len < MAX_REFILL_CHILDREN
+                        {
+                            let d = depth as usize;
+                            let tok_ord = self.crn_table.tokens[d][refill_len];
+                            let card_ord = self.crn_table.cards[d][refill_len];
+                            let sanc_ord = self.crn_table.sancs[d][refill_len];
+                            st.apply_crn_refill(&tok_ord, &card_ord, &sanc_ord, &mut self.rng);
+                        } else {
+                            st.apply_refill(&mut self.rng);
+                        }
                         let child_idx = self.nodes.len() as u32;
                         self.nodes.push(MacroNode::new(st, depth));
                         let node = &mut self.nodes[cur as usize];
@@ -1490,14 +2079,20 @@ impl MacroSearchSession {
                             node_idx: cur,
                             edge_idx: NO_EDGE,
                         });
-                        break self.nodes[cur as usize].v_init;
+                        break (
+                            self.nodes[cur as usize].v_init,
+                            self.nodes[cur as usize].v_win_init,
+                        );
                     }
                     if self.nodes[cur as usize].edge_len == 0 {
                         self.path.push(PathEntry {
                             node_idx: cur,
                             edge_idx: NO_EDGE,
                         });
-                        break self.nodes[cur as usize].v_init;
+                        break (
+                            self.nodes[cur as usize].v_init,
+                            self.nodes[cur as usize].v_win_init,
+                        );
                     }
                     let ei = self.select_edge_puct(cur);
                     self.path.push(PathEntry {
@@ -1507,16 +2102,44 @@ impl MacroSearchSession {
                     cur = self.materialize_edge_child(cur, ei);
                 }
                 MacroNodeKind::TurnStart => {
+                    // Exact internal terminal shortcut: final player in final round needs 0 NN evals!
+                    if cur != 0
+                        && self.cfg.use_endgame_solver
+                        && !self.nodes[cur as usize].evaluated
+                        && is_final_hero_turn(&self.nodes[cur as usize].state)
+                        && turns_after_hero(&self.nodes[cur as usize].state) == 0
+                    {
+                        let st = self.nodes[cur as usize].state;
+                        let exact = solve_final_turn(&st, 1, 384, false);
+                        if let Some(et) = exact.first() {
+                            let mut term = et.end_state;
+                            if term.phase == Phase::AwaitingRefill {
+                                term.apply_refill(&mut self.rng);
+                            }
+                            let (u, w) = self.terminal_pair(&term);
+                            self.nodes[cur as usize].v_init = u;
+                            self.nodes[cur as usize].v_win_init = w;
+                            self.nodes[cur as usize].evaluated = true;
+                            self.nodes[cur as usize].expanded = true;
+                            self.path.push(PathEntry {
+                                node_idx: cur,
+                                edge_idx: NO_EDGE,
+                            });
+                            break (u, w);
+                        }
+                    }
+
                     if !self.nodes[cur as usize].evaluated {
                         let st = self.nodes[cur as usize].state;
-                        let (v, _) = self.eval_decision_cached(&st, net, false).await;
-                        self.nodes[cur as usize].v_init = v;
+                        let (u, w, _) = self.eval_decision_cached(&st, net, false).await;
+                        self.nodes[cur as usize].v_init = u;
+                        self.nodes[cur as usize].v_win_init = w;
                         self.nodes[cur as usize].evaluated = true;
                         self.path.push(PathEntry {
                             node_idx: cur,
                             edge_idx: NO_EDGE,
                         });
-                        break v;
+                        break (u, w);
                     }
                     if !self.nodes[cur as usize].expanded {
                         let st = self.nodes[cur as usize].state;
@@ -1538,15 +2161,19 @@ impl MacroSearchSession {
                                 self.cfg.conf_prune_deep,
                             )
                         };
-                        let v_init = self.run_turn_beam(st, w, k, cp, 0, false, net).await;
-                        self.commit_edges_to_node(cur, v_init, false);
+                        let (v_init, v_win_init) =
+                            self.run_turn_beam(st, w, k, cp, 0, false, net).await;
+                        self.commit_edges_to_node(cur, v_init, v_win_init, false);
                     }
                     if self.nodes[cur as usize].edge_len == 0 {
                         self.path.push(PathEntry {
                             node_idx: cur,
                             edge_idx: NO_EDGE,
                         });
-                        break self.nodes[cur as usize].v_init;
+                        break (
+                            self.nodes[cur as usize].v_init,
+                            self.nodes[cur as usize].v_win_init,
+                        );
                     }
                     let ei = self.select_edge_puct(cur);
                     self.path.push(PathEntry {
@@ -1573,7 +2200,7 @@ impl MacroSearchSession {
         if sim_turns >= 4 {
             self.cnt_ge_4t += 1;
         }
-        self.backprop(leaf_v);
+        self.backprop(leaf_u, leaf_win);
         self.dag_indexed = false;
     }
 
@@ -1596,7 +2223,7 @@ impl MacroSearchSession {
                 return true;
             }
         }
-        if self.nodes[0].edge_len == 0 {
+        if self.nodes[0].edge_len <= 1 {
             return true;
         }
         let target_evals = self
@@ -1636,6 +2263,7 @@ impl MacroSearchSession {
         let c_scale = self.cfg.c_scale;
 
         let mut max_s = f32::NEG_INFINITY;
+        let damp = self.cfg.c_scale_visit_damp;
         for i in 0..len {
             let e = &self.edges[start + i];
             let q = if e.visits > 0 {
@@ -1643,7 +2271,13 @@ impl MacroSearchSession {
             } else {
                 v_mix
             };
-            let s = e.log_p / tau + c_scale * (q - v_mix);
+            let cs = if damp > 0.0 {
+                let n = e.visits as f32;
+                c_scale * (n / (n + damp))
+            } else {
+                c_scale
+            };
+            let s = e.log_p / tau + cs * (q - v_mix);
             probs[i] = s;
             if s > max_s {
                 max_s = s;
@@ -1760,11 +2394,11 @@ impl MacroSearchSession {
             let inv = 1.0 / (node.visits as f32);
             let mut rv = [0.0f32; MAX_PLAYERS];
             for s in 0..MAX_PLAYERS {
-                rv[s] = node.w_vec[s] * inv;
+                rv[s] = node.w_win_vec[s] * inv;
             }
             rv
         } else {
-            self.root_v
+            self.root_v_win
         };
 
         let sd = self.sims_done.max(1) as f32;
@@ -1810,6 +2444,7 @@ impl MacroSearchSession {
                                 s.visits += e.visits;
                                 for p in 0..MAX_PLAYERS {
                                     s.w_vec[p] += e.w_vec[p];
+                                    s.w_win_vec[p] += e.w_win_vec[p];
                                 }
                                 found = true;
                                 break;
@@ -1823,6 +2458,7 @@ impl MacroSearchSession {
                                 next: head_idx,
                                 visits: e.visits,
                                 w_vec: e.w_vec,
+                                w_win_vec: e.w_win_vec,
                             });
                             let _ = self.dag_state_head.insert(h1, h2, new_idx);
                         }
@@ -1833,6 +2469,7 @@ impl MacroSearchSession {
                             next: NO_EDGE,
                             visits: e.visits,
                             w_vec: e.w_vec,
+                            w_win_vec: e.w_win_vec,
                         });
                         let _ = self.dag_state_head.insert(h1, h2, new_idx);
                     }
@@ -1861,9 +2498,9 @@ impl MacroSearchSession {
     ) -> ([f32; NUM_ACTIONS], [f32; MAX_PLAYERS]) {
         self.ensure_dag_indexed();
         let (h1, h2) = step_state.obs_hash_128();
-        let (v_dec, raw_logits) = if let Some(idx) = self.root_dag_index.get(h1, h2) {
+        let (v_dec, v_win_dec, raw_logits) = if let Some(idx) = self.root_dag_index.get(h1, h2) {
             let e = &self.root_dag_entries[idx as usize];
-            (e.v_dec, e.logits)
+            (e.v_dec, e.v_win_dec, e.logits)
         } else {
             self.eval_decision_cached(step_state, net, true).await
         };
@@ -1875,7 +2512,8 @@ impl MacroSearchSession {
         let mut n_a = [0u32; NUM_ACTIONS];
         let mut w_a = [0.0f32; NUM_ACTIONS];
         let mut total_n = 0u32;
-        let mut total_w = [0.0f32; MAX_PLAYERS];
+        let mut total_w = 0.0f32;
+        let mut total_w_win = [0.0f32; MAX_PLAYERS];
 
         if let Some(head_idx) = self.dag_state_head.get(h1, h2) {
             let mut cur = head_idx;
@@ -1886,8 +2524,9 @@ impl MacroSearchSession {
                     n_a[ai] += s.visits;
                     w_a[ai] += s.w_vec[ap];
                     total_n += s.visits;
+                    total_w += s.w_vec[ap];
                     for p in 0..MAX_PLAYERS {
-                        total_w[p] += s.w_vec[p];
+                        total_w_win[p] += s.w_win_vec[p];
                     }
                 }
                 cur = s.next;
@@ -1895,8 +2534,9 @@ impl MacroSearchSession {
         }
 
         let denom = 1.0 + total_n as f32;
-        let v_mix = (v_dec[ap] + total_w[ap]) / denom;
+        let v_mix = (v_dec[ap] + total_w) / denom;
         let c_scale = self.cfg.c_scale;
+        let damp = self.cfg.c_scale_visit_damp;
 
         let mut pi = [0.0f32; NUM_ACTIONS];
         let mut max_l = f32::NEG_INFINITY;
@@ -1907,7 +2547,13 @@ impl MacroSearchSession {
             } else {
                 v_mix
             };
-            let s = raw_logits[ai] + c_scale * (q_hat - v_mix);
+            let cs = if damp > 0.0 {
+                let n = n_a[ai] as f32;
+                c_scale * (n / (n + damp))
+            } else {
+                c_scale
+            };
+            let s = raw_logits[ai] + cs * (q_hat - v_mix);
             pi[ai] = s;
             if s > max_l {
                 max_l = s;
@@ -1927,12 +2573,44 @@ impl MacroSearchSession {
             }
         }
 
+        // Value targets always remain pure calibrated win probabilities (never contaminated by score margin).
         let mut v_rel = [0.0f32; MAX_PLAYERS];
         for r in 0..np {
             let seat = (ap + r) % np;
-            v_rel[r] = (v_dec[seat] + total_w[seat]) / denom;
+            v_rel[r] = (v_win_dec[seat] + total_w_win[seat]) / denom;
         }
         (pi, v_rel)
+    }
+
+    /// Returns player-relative backed-up pure win probabilities `[f32; MAX_PLAYERS]` for the
+    /// afterstate reached by root edge `idx` (for variance-reduced `v_after` Reanalyze training).
+    pub fn edge_afterstate_v_win_rel(&self, idx: usize) -> Option<[f32; MAX_PLAYERS]> {
+        if self.nodes.is_empty() || self.nodes[0].edge_len == 0 {
+            return None;
+        }
+        let start = self.nodes[0].edge_start as usize;
+        let len = self.nodes[0].edge_len as usize;
+        let e = &self.edges[start + idx.min(len - 1)];
+        let ap = self.root_state.active_player as usize;
+        let np = self.root_state.config.num_players as usize;
+        let mut v_rel = [0.0f32; MAX_PLAYERS];
+        if e.visits > 0 {
+            let inv = 1.0 / (e.visits as f32);
+            for r in 0..np {
+                let seat = (ap + r) % np;
+                v_rel[r] = e.w_win_vec[seat] * inv;
+            }
+            Some(v_rel)
+        } else if e.child != UNMATERIALIZED && self.nodes[e.child as usize].evaluated {
+            let ch = &self.nodes[e.child as usize];
+            for r in 0..np {
+                let seat = (ap + r) % np;
+                v_rel[r] = ch.v_win_init[seat];
+            }
+            Some(v_rel)
+        } else {
+            None
+        }
     }
 
     /// Samples (or greedily picks) a root macro candidate index `k*` for Reanalyze self-play.

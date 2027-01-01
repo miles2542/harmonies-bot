@@ -105,27 +105,21 @@ pub fn eval_value_vec(state: &GameState, out: &NnOutput, is_afterstate: bool) ->
     let mut v = [0.0f32; MAX_PLAYERS];
     let np = state.config.num_players as usize;
     if np == 1 {
-        let pmf = if is_afterstate {
-            &out.pmf_after[0]
-        } else {
-            &out.pmf_dec[0]
-        };
-        let mut max_l = f32::NEG_INFINITY;
-        for &l in pmf {
-            if l > max_l {
-                max_l = l;
+        let exp_score = if out.has_exp_scores {
+            if is_afterstate {
+                out.exp_after[0]
+            } else {
+                out.exp_dec[0]
             }
-        }
-        let mut sum = 0.0f32;
-        let mut exp_score = 0.0f32;
-        for b in 0..SCORE_PMF_BINS {
-            let p = (pmf[b] - max_l).exp();
-            sum += p;
-            exp_score += p * (SCORE_PMF_MIN + SCORE_PMF_STEP * b as f32);
-        }
-        if sum > 0.0 && sum.is_finite() {
-            v[0] = (exp_score / sum / 150.0).clamp(0.0, 2.0);
-        }
+        } else {
+            let pmf = if is_afterstate {
+                &out.pmf_after[0]
+            } else {
+                &out.pmf_dec[0]
+            };
+            pmf_expected_score(pmf)
+        };
+        v[0] = (exp_score / 150.0).clamp(0.0, 2.0);
         return v;
     }
 
@@ -158,6 +152,135 @@ pub fn eval_value_vec(state: &GameState, out: &NnOutput, is_afterstate: bool) ->
         v[abs_seat] = probs[rel] * inv;
     }
     v
+}
+
+#[inline]
+pub fn pmf_expected_score(pmf: &[f32; SCORE_PMF_BINS]) -> f32 {
+    let mut max_l = f32::NEG_INFINITY;
+    for &l in pmf {
+        if l > max_l {
+            max_l = l;
+        }
+    }
+    let mut sum = 0.0f32;
+    let mut exp_score = 0.0f32;
+    for b in 0..SCORE_PMF_BINS {
+        let p = (pmf[b] - max_l).exp();
+        sum += p;
+        exp_score += p * (SCORE_PMF_MIN + SCORE_PMF_STEP * b as f32);
+    }
+    if sum > 0.0 && sum.is_finite() {
+        exp_score / sum
+    } else {
+        0.0
+    }
+}
+
+/// Converts player-relative Score-PMF expected scores into absolute-seat `[f32; MAX_PLAYERS]`.
+#[inline]
+pub fn eval_expected_scores(
+    state: &GameState,
+    out: &NnOutput,
+    is_afterstate: bool,
+) -> [f32; MAX_PLAYERS] {
+    let mut sc = [0.0f32; MAX_PLAYERS];
+    let np = state.config.num_players as usize;
+    let ap = state.active_player as usize;
+    if out.has_exp_scores {
+        let src = if is_afterstate {
+            &out.exp_after
+        } else {
+            &out.exp_dec
+        };
+        for rel in 0..np {
+            sc[(ap + rel) % np] = src[rel];
+        }
+    } else {
+        let src = if is_afterstate {
+            &out.pmf_after
+        } else {
+            &out.pmf_dec
+        };
+        for rel in 0..np {
+            sc[(ap + rel) % np] = pmf_expected_score(&src[rel]);
+        }
+    }
+    sc
+}
+
+/// Exact terminal scores with small continuous `score_aux` tiebreaker (`+0.05 * cubes`).
+#[inline]
+pub fn terminal_scores(state: &GameState) -> [f32; MAX_PLAYERS] {
+    let mut sc = [0.0f32; MAX_PLAYERS];
+    let np = state.config.num_players as usize;
+    for p in 0..np {
+        let sb = state.score_player(p);
+        sc[p] = sb.total as f32 + 0.05 * sb.cubes_placed as f32;
+    }
+    sc
+}
+
+/// Seat-relative competitive margin `S_p - max_{q != p} S_q` (zero-sum in 2P).
+#[inline]
+pub fn compute_margin_vec(scores: &[f32; MAX_PLAYERS], np: usize) -> [f32; MAX_PLAYERS] {
+    let mut m = [0.0f32; MAX_PLAYERS];
+    if np <= 1 {
+        return m;
+    }
+    for p in 0..np {
+        let mut best_opp = f32::NEG_INFINITY;
+        for q in 0..np {
+            if q != p && scores[q] > best_opp {
+                best_opp = scores[q];
+            }
+        }
+        m[p] = scores[p] - best_opp;
+    }
+    m
+}
+
+/// Dynamic score-lead utility combining win probability with bounded competitive margin terms.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub fn score_lead_utility(
+    v_win: &[f32; MAX_PLAYERS],
+    scores: &[f32; MAX_PLAYERS],
+    root_margins: &[f32; MAX_PLAYERS],
+    np: usize,
+    win_weight: f32,
+    c_static: f32,
+    s_static: f32,
+    c_dyn: f32,
+    s_dyn: f32,
+    c_abs: f32,
+) -> [f32; MAX_PLAYERS] {
+    if np <= 1
+        || ((win_weight - 1.0).abs() < 1e-7
+            && c_static == 0.0
+            && c_dyn == 0.0
+            && c_abs == 0.0)
+    {
+        return *v_win;
+    }
+    const TWO_OVER_PI: f32 = core::f32::consts::FRAC_2_PI;
+    let margins = compute_margin_vec(scores, np);
+    let inv_s_stat = 1.0 / s_static.max(1.0);
+    let inv_s_dyn = 1.0 / s_dyn.max(1.0);
+    let mut u = [0.0f32; MAX_PLAYERS];
+    for p in 0..np {
+        let mut val = win_weight * v_win[p];
+        if c_static != 0.0 {
+            val += c_static * TWO_OVER_PI * (margins[p] * inv_s_stat).atan();
+        }
+        if c_dyn != 0.0 {
+            val += c_dyn * TWO_OVER_PI * ((margins[p] - root_margins[p]) * inv_s_dyn).atan();
+        }
+        if c_abs != 0.0 {
+            val += c_abs * (scores[p] / 150.0);
+        }
+        u[p] = val;
+    }
+    u
 }
 
 #[inline]

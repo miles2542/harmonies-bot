@@ -22,6 +22,7 @@ pub const SOLO_HOLES: usize = 3;
 pub const SOLO_RIVER: usize = 3;
 pub const NO_HOLE: u8 = 255;
 pub const NO_PLACED_KEY: u8 = 255;
+pub const NO_CUBE_KEY: u16 = u16::MAX;
 
 /// Deterministic zero-dependency SplitMix64 PRNG.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -251,6 +252,7 @@ pub struct GameState {
     pub drafted_sanctuary_this_turn: bool,
     pub last_round_triggered: bool,
     pub last_placed_key: u8,
+    pub last_cube_key: u16,
 }
 
 #[inline]
@@ -421,6 +423,7 @@ impl GameState {
             drafted_sanctuary_this_turn: false,
             last_round_triggered: false,
             last_placed_key: NO_PLACED_KEY,
+            last_cube_key: NO_CUBE_KEY,
         }
     }
 
@@ -763,12 +766,24 @@ impl GameState {
     }
 
     /// Lossless search canonicalization: collapses pure token-placement permutation duplicates
-    /// (up to 6x) whenever no transient cube-interleave risk or unbuilt Sanctuary is present.
+    /// (up to 6x) whenever no transient cube-interleave risk or unbuilt Sanctuary is present,
+    /// and collapses post-placement consecutive cube-settlement permutations (up to k!).
     pub fn canonical_actions(&self) -> ActionMask {
         let mut mask = self.legal_actions();
         let p = &self.players[self.active_player as usize];
-        if self.phase != Phase::TurnPlay
-            || !self.picked_group
+        if self.phase != Phase::TurnPlay {
+            return mask;
+        }
+        if self.picked_group && self.hand_remaining() == 0 {
+            if self.last_cube_key != NO_CUBE_KEY {
+                let hi = (self.last_cube_key as usize).min(STORE_SANCTUARY_CUBE_BASE - 1);
+                for a in SETTLE_CUBE_BASE..=hi {
+                    mask.clear(a as u16);
+                }
+            }
+            return mask;
+        }
+        if !self.picked_group
             || self.hand_remaining() == 0
             || self.has_cube_interleave_risk()
             || p.has_unbuilt_sanctuary()
@@ -890,6 +905,7 @@ impl GameState {
                 self.picked_group = true;
                 self.emptied_hole = g;
                 self.last_placed_key = NO_PLACED_KEY;
+                self.last_cube_key = NO_CUBE_KEY;
             }
             Action::DraftRiver(r) => {
                 debug_assert_eq!(self.phase, Phase::TurnPlay);
@@ -906,6 +922,7 @@ impl GameState {
                     remaining_cubes: card.point_len,
                 };
                 self.drafted_this_turn = true;
+                self.last_cube_key = NO_CUBE_KEY;
                 if risk_before {
                     self.last_placed_key = NO_PLACED_KEY;
                 }
@@ -924,6 +941,7 @@ impl GameState {
                 };
                 self.drafted_sanctuary_this_turn = true;
                 self.last_placed_key = NO_PLACED_KEY;
+                self.last_cube_key = NO_CUBE_KEY;
             }
             Action::PlaceToken { color, hex } => {
                 debug_assert_eq!(self.phase, Phase::TurnPlay);
@@ -945,6 +963,7 @@ impl GameState {
                     }
                 }
                 self.hand_tokens[color as usize] -= 1;
+                self.last_cube_key = NO_CUBE_KEY;
                 self.last_placed_key = if risk_before || held_sanc != 0 {
                     NO_PLACED_KEY
                 } else {
@@ -992,6 +1011,11 @@ impl GameState {
                     }
                     CardKind::Sanctuary => unreachable!("sanctuary cannot settle cube"),
                 }
+                if self.picked_group && self.hand_remaining() == 0 {
+                    self.last_cube_key = action;
+                } else {
+                    self.last_cube_key = NO_CUBE_KEY;
+                }
                 if risk_before {
                     self.last_placed_key = NO_PLACED_KEY;
                 }
@@ -1011,11 +1035,13 @@ impl GameState {
                 p.sanctuary_cubes_stored += 1;
                 p.active_cards[s] = ActiveCard::default();
                 self.last_placed_key = NO_PLACED_KEY;
+                self.last_cube_key = NO_CUBE_KEY;
             }
             Action::EndTurn => {
                 debug_assert_eq!(self.phase, Phase::TurnPlay);
                 debug_assert!(self.picked_group && self.hand_remaining() == 0);
                 self.last_placed_key = NO_PLACED_KEY;
+                self.last_cube_key = NO_CUBE_KEY;
                 self.phase = Phase::AwaitingRefill;
             }
             Action::SoloDiscardRiver(r) => {
@@ -1025,6 +1051,7 @@ impl GameState {
                 debug_assert!(self.river[r as usize] != 0);
                 self.river[r as usize] = 0;
                 self.last_placed_key = NO_PLACED_KEY;
+                self.last_cube_key = NO_CUBE_KEY;
                 self.phase = Phase::AwaitingRefill;
             }
         }
@@ -1042,6 +1069,7 @@ impl GameState {
         self.drafted_this_turn = false;
         self.drafted_sanctuary_this_turn = false;
         self.last_placed_key = NO_PLACED_KEY;
+        self.last_cube_key = NO_CUBE_KEY;
 
         let next = (self.active_player + 1) % self.config.num_players;
         self.active_player = next;
@@ -1103,6 +1131,108 @@ impl GameState {
                 if self.sanctuary_river[s] == 0 {
                     if let Some(cid) = draw_sanctuary_from_deck(&mut self.sanctuary_deck_mask, rng)
                     {
+                        self.sanctuary_river[s] = cid;
+                    }
+                }
+            }
+        }
+
+        self.finish_refill_and_advance();
+    }
+
+    /// Coupled Common-Random-Numbers refill: pulls available tokens/cards in pre-sampled order
+    /// so sibling search branches face comparable refill worlds, falling back to `fallback_rng`.
+    pub fn apply_crn_refill(
+        &mut self,
+        token_order: &[u8],
+        card_order: &[u8],
+        sanc_order: &[u8],
+        fallback_rng: &mut Rng,
+    ) {
+        debug_assert_eq!(self.phase, Phase::AwaitingRefill);
+        let mut ti = 0usize;
+        let mut draw_tok = |bag: &mut [u8; NUM_COLORS], rng: &mut Rng| -> Option<Color> {
+            while ti < token_order.len() {
+                let c = token_order[ti] as usize;
+                ti += 1;
+                if c < NUM_COLORS && bag[c] > 0 {
+                    bag[c] -= 1;
+                    return Color::from_index(c as u8);
+                }
+            }
+            draw_token_from_bag(bag, rng)
+        };
+
+        if self.is_solo() {
+            for h in 0..SOLO_HOLES {
+                for s in 0..3 {
+                    let c = self.central_holes[h][s];
+                    if c != NO_COLOR {
+                        self.discarded_tokens[c as usize] += 1;
+                        self.central_holes[h][s] = NO_COLOR;
+                    }
+                }
+            }
+            for h in 0..SOLO_HOLES {
+                for s in 0..3 {
+                    if let Some(c) = draw_tok(&mut self.bag, fallback_rng) {
+                        self.central_holes[h][s] = c as u8;
+                    }
+                }
+            }
+        } else if self.emptied_hole != NO_HOLE {
+            let h = self.emptied_hole as usize;
+            for s in 0..3 {
+                if let Some(c) = draw_tok(&mut self.bag, fallback_rng) {
+                    self.central_holes[h][s] = c as u8;
+                }
+            }
+        }
+
+        let mut ci = 0usize;
+        let nr = self.config.num_river();
+        for r in 0..nr {
+            if self.river[r] == 0 {
+                let mut picked = None;
+                while ci < card_order.len() {
+                    let cid = card_order[ci];
+                    ci += 1;
+                    if cid >= 1 && cid <= 62 && (self.deck_mask & (1u64 << (cid - 1))) != 0 {
+                        self.deck_mask &= !(1u64 << (cid - 1));
+                        picked = Some(cid);
+                        break;
+                    }
+                }
+                if picked.is_none() {
+                    picked = draw_card_from_deck(&mut self.deck_mask, fallback_rng);
+                }
+                if let Some(cid) = picked {
+                    self.river[r] = cid;
+                }
+            }
+        }
+
+        if self.config.sanctuaries {
+            let mut si = 0usize;
+            for s in 0..MAX_SANCTUARY_RIVER {
+                if self.sanctuary_river[s] == 0 {
+                    let mut picked = None;
+                    while si < sanc_order.len() {
+                        let cid = sanc_order[si];
+                        si += 1;
+                        if cid >= FIRST_SANCTUARY_CARD_ID {
+                            let bit = 1u16 << (cid - FIRST_SANCTUARY_CARD_ID);
+                            if (self.sanctuary_deck_mask & bit) != 0 {
+                                self.sanctuary_deck_mask &= !bit;
+                                picked = Some(cid);
+                                break;
+                            }
+                        }
+                    }
+                    if picked.is_none() {
+                        picked = draw_sanctuary_from_deck(&mut self.sanctuary_deck_mask, fallback_rng);
+                    }
+                    if let Some(cid) = picked {
                         self.sanctuary_river[s] = cid;
                     }
                 }
@@ -1236,6 +1366,7 @@ impl GameState {
                 | ((self.last_placed_key as u64) << 48),
         );
         h ^= mix64(self.deck_mask.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+        h ^= mix64((self.last_cube_key as u64) ^ 0x7a1b_2c3d_4e5f_6071);
         h ^= mix64((self.sanctuary_deck_mask as u64) ^ 0x4242_1337_cafe_f00d);
 
         let mut bag_word = 0u64;

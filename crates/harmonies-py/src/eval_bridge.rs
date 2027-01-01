@@ -153,6 +153,9 @@ fn parse_bot_spec(spec: &str, inline_bytes: Option<&[u8]>) -> PyResult<ArenaBotK
                     "live_5s" | "live_fast_5s" => MacroSearchConfig::live_fast_5s(),
                     "live_15s" | "live_deep_15s" => MacroSearchConfig::live_deep_15s(),
                     "live_45s" | "live_deep_45s" => MacroSearchConfig::live_deep_45s(),
+                    "strong_1050" => MacroSearchConfig::strong_1050(),
+                    "strong_2s" => MacroSearchConfig::strong_2s(),
+                    "strong_deep" => MacroSearchConfig::strong_deep(),
                     _ => return Err(PyValueError::new_err(format!("invalid preset='{v}'"))),
                 };
             } else if let Some(v) = part.strip_prefix("evals=") {
@@ -197,6 +200,64 @@ fn parse_bot_spec(spec: &str, inline_bytes: Option<&[u8]>) -> PyResult<ArenaBotK
                 cfg.stratify_holes_ply1 = v
                     .parse::<u8>()
                     .map_err(|_| PyValueError::new_err(format!("invalid strat='{v}'")))?;
+            } else if let Some(v) = part.strip_prefix("win_w=") {
+                cfg.win_weight = v
+                    .parse::<f32>()
+                    .map_err(|_| PyValueError::new_err(format!("invalid win_w='{v}'")))?;
+            } else if let Some(v) = part.strip_prefix("c_stat=") {
+                cfg.score_static_weight = v
+                    .parse::<f32>()
+                    .map_err(|_| PyValueError::new_err(format!("invalid c_stat='{v}'")))?;
+            } else if let Some(v) = part.strip_prefix("s_stat=") {
+                cfg.score_static_scale = v
+                    .parse::<f32>()
+                    .map_err(|_| PyValueError::new_err(format!("invalid s_stat='{v}'")))?;
+            } else if let Some(v) = part.strip_prefix("c_dyn=") {
+                cfg.score_dyn_weight = v
+                    .parse::<f32>()
+                    .map_err(|_| PyValueError::new_err(format!("invalid c_dyn='{v}'")))?;
+            } else if let Some(v) = part.strip_prefix("s_dyn=") {
+                cfg.score_dyn_scale = v
+                    .parse::<f32>()
+                    .map_err(|_| PyValueError::new_err(format!("invalid s_dyn='{v}'")))?;
+            } else if let Some(v) = part.strip_prefix("c_abs=") {
+                cfg.score_abs_weight = v
+                    .parse::<f32>()
+                    .map_err(|_| PyValueError::new_err(format!("invalid c_abs='{v}'")))?;
+            } else if let Some(v) = part.strip_prefix("fpu_r=") {
+                cfg.fpu_reduction_root = v
+                    .parse::<f32>()
+                    .map_err(|_| PyValueError::new_err(format!("invalid fpu_r='{v}'")))?;
+            } else if let Some(v) = part.strip_prefix("fpu_i=") {
+                cfg.fpu_reduction_int = v
+                    .parse::<f32>()
+                    .map_err(|_| PyValueError::new_err(format!("invalid fpu_i='{v}'")))?;
+            } else if let Some(v) = part.strip_prefix("len_a=") {
+                cfg.beam_len_alpha = v
+                    .parse::<f32>()
+                    .map_err(|_| PyValueError::new_err(format!("invalid len_a='{v}'")))?;
+            } else if let Some(v) = part.strip_prefix("rerank=") {
+                cfg.root_v_rerank_beta = v
+                    .parse::<f32>()
+                    .map_err(|_| PyValueError::new_err(format!("invalid rerank='{v}'")))?;
+            } else if let Some(v) = part.strip_prefix("c_scale=") {
+                cfg.c_scale = v
+                    .parse::<f32>()
+                    .map_err(|_| PyValueError::new_err(format!("invalid c_scale='{v}'")))?;
+            } else if let Some(v) = part.strip_prefix("c_damp=") {
+                cfg.c_scale_visit_damp = v
+                    .parse::<f32>()
+                    .map_err(|_| PyValueError::new_err(format!("invalid c_damp='{v}'")))?;
+            } else if let Some(v) = part.strip_prefix("crn=") {
+                cfg.use_crn_refills = matches!(v, "1" | "true");
+            } else if let Some(v) = part.strip_prefix("endgame=") {
+                cfg.use_endgame_solver = matches!(v, "1" | "true");
+            } else if let Some(v) = part.strip_prefix("burst=") {
+                cfg.inject_cube_burst = matches!(v, "1" | "true");
+            } else if let Some(v) = part.strip_prefix("dirichlet=") {
+                cfg.use_dirichlet_noise = matches!(v, "1" | "true");
+            } else if let Some(v) = part.strip_prefix("tt=") {
+                cfg.use_transpositions = matches!(v, "1" | "true");
             } else if let Some(v) = part.strip_prefix("int8=") {
                 use_int8 = match v {
                     "1" | "true" => true,
@@ -1742,6 +1803,7 @@ struct ReanalyzeDecRec {
 struct ReanalyzeAftRec {
     obs: ObsV1,
     afterstate_seat: u8,
+    v_search_rel: Option<[f32; 4]>,
 }
 
 struct ReanalyzeGameOut {
@@ -1851,6 +1913,7 @@ fn run_single_reanalyze_game(
             afterstates.push(ReanalyzeAftRec {
                 obs: a_obs,
                 afterstate_seat: st.active_player,
+                v_search_rel: None,
             });
             turn_idx += 1;
             st.apply_refill(&mut rng);
@@ -1986,6 +2049,7 @@ fn run_single_reanalyze_game(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_single_macro_reanalyze_game(
     game_idx: usize,
     base_seed: u64,
@@ -1994,6 +2058,8 @@ async fn run_single_macro_reanalyze_game(
     mcfg: MacroSearchConfig,
     temperature: f32,
     temp_drop_turn: u32,
+    pcr_full_prob: f32,
+    pcr_fast_budget: u32,
 ) -> ReanalyzeGameOut {
     let game_seed = base_seed
         .wrapping_add((game_idx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15))
@@ -2009,6 +2075,22 @@ async fn run_single_macro_reanalyze_game(
     let mut afterstates: Vec<ReanalyzeAftRec> = Vec::with_capacity(32);
     let mut pi_entropy_sum = 0.0f64;
     let mut session: Option<MacroSearchSession> = None;
+    let mut pending_aft_v: Option<[f32; 4]> = None;
+
+    let fast_cfg = MacroSearchConfig {
+        eval_budget: pcr_fast_budget.max(60),
+        max_sims: pcr_fast_budget.max(60).saturating_mul(2),
+        w_root: mcfg.w_root.min(6),
+        k_root: mcfg.k_root.min(14),
+        w_int_d1: mcfg.w_int_d1.min(2),
+        k_int_d1: mcfg.k_int_d1.min(4),
+        w_int_deep: 1,
+        k_int_deep: 1,
+        max_refill_children: 2,
+        add_gumbel_noise: false,
+        root_v_rerank_beta: 0.0,
+        ..mcfg
+    };
 
     while st.phase != Phase::GameOver {
         if st.phase == Phase::AwaitingRefill {
@@ -2017,6 +2099,7 @@ async fn run_single_macro_reanalyze_game(
             afterstates.push(ReanalyzeAftRec {
                 obs: a_obs,
                 afterstate_seat: st.active_player,
+                v_search_rel: pending_aft_v.take(),
             });
             turn_idx += 1;
             st.apply_refill(&mut rng);
@@ -2039,18 +2122,27 @@ async fn run_single_macro_reanalyze_game(
         let turn_seed = game_seed ^ step_counter.wrapping_mul(0xBF58_476D_1CE4_E5B9);
         step_counter += 1;
 
+        let is_full_turn = if pcr_full_prob >= 0.999 {
+            true
+        } else {
+            let u = ((rng.next_u64() >> 40) as f32 + 0.5) * (1.0 / ((1u32 << 24) as f32));
+            u < pcr_full_prob
+        };
+        let turn_cfg = if is_full_turn { mcfg } else { fast_cfg };
+
         let sess = if let Some(ref mut s) = session {
-            s.reset_to(st, None, net.network(), turn_seed);
+            s.reset_to_with_cfg(st, turn_cfg, net.network(), turn_seed);
             s
         } else {
-            session = Some(MacroSearchSession::new(st, net.network(), mcfg, turn_seed));
+            session = Some(MacroSearchSession::new(st, net.network(), turn_cfg, turn_seed));
             session.as_mut().unwrap()
         };
-        sess.step_with(net, mcfg.eval_budget).await;
+        sess.step_with(net, turn_cfg.eval_budget).await;
 
-        let greedy = turn_idx >= temp_drop_turn || temperature <= 1e-4;
+        let greedy = !is_full_turn || turn_idx >= temp_drop_turn || temperature <= 1e-4;
         let chosen_k = sess.sample_root_turn(temperature, greedy, &mut rng);
         let chosen_seq = sess.edge_seq(chosen_k);
+        pending_aft_v = sess.edge_afterstate_v_win_rel(chosen_k);
         if chosen_seq.is_empty() {
             let fallback = legal.iter().next().unwrap();
             st.apply_action(fallback);
@@ -2069,26 +2161,28 @@ async fn run_single_macro_reanalyze_game(
                 continue;
             }
 
-            let mut d_obs = ObsV1::zeroed();
-            encode_obs_into(&st, true, false, &mut d_obs);
-            let (pi_dag, v_rel) = sess.marginalize_with(&st, net).await;
+            if is_full_turn {
+                let mut d_obs = ObsV1::zeroed();
+                encode_obs_into(&st, true, false, &mut d_obs);
+                let (pi_dag, v_rel) = sess.marginalize_with(&st, net).await;
 
-            let mut ent = 0.0f64;
-            for a in 0..NUM_ACTIONS {
-                let p = pi_dag[a] as f64;
-                if p > 1e-12 {
-                    ent -= p * p.ln();
+                let mut ent = 0.0f64;
+                for a in 0..NUM_ACTIONS {
+                    let p = pi_dag[a] as f64;
+                    if p > 1e-12 {
+                        ent -= p * p.ln();
+                    }
                 }
-            }
-            pi_entropy_sum += ent;
+                pi_entropy_sum += ent;
 
-            decisions.push(ReanalyzeDecRec {
-                obs: d_obs,
-                pi_search: pi_dag,
-                v_search_rel: v_rel,
-                active_player: st.active_player,
-                turn_idx,
-            });
+                decisions.push(ReanalyzeDecRec {
+                    obs: d_obs,
+                    pi_search: pi_dag,
+                    v_search_rel: v_rel,
+                    active_player: st.active_player,
+                    turn_idx,
+                });
+            }
             st.apply_action(act);
         }
     }
@@ -2142,8 +2236,8 @@ async fn run_single_macro_reanalyze_game(
 const FLOATS: usize = OBS_HEX_COUNT * OBS_HEX_DIM + OBS_CARD_SLOTS * OBS_CARD_DIM
     + OBS_OPP_COUNT * OBS_OPP_DIM + OBS_HOLE_COUNT * OBS_HOLE_DIM + OBS_GLOBAL_DIM;
 const BYTES: usize = OBS_CARD_SLOTS + OBS_OPP_COUNT * OBS_OPP_ACTIVE_CARDS + 2;
-// Only solo (seat zero) consumes score PMFs in search.
-const OUTPUTS: usize = NUM_ACTIONS + 8 + 2 * SCORE_PMF_BINS;
+// GPU computes [4] expected scores for decision and afterstate directly on-device.
+const OUTPUTS: usize = NUM_ACTIONS + 16;
 
 #[cfg(target_arch = "x86_64")]
 #[allow(unsafe_code)]
@@ -2216,12 +2310,18 @@ impl Lane<'_> {
             }
             let out = &mut self.slot.lock().unwrap().out;
             let mut rest = result;
-            for field in [out.policy_logits.as_mut_slice(), &mut out.v_dec_win, &mut out.v_after_win,
-                          &mut out.pmf_dec[0], &mut out.pmf_after[0]] {
+            for field in [
+                out.policy_logits.as_mut_slice(),
+                &mut out.v_dec_win,
+                &mut out.v_after_win,
+                &mut out.exp_dec,
+                &mut out.exp_after,
+            ] {
                 let (src, tail) = rest.split_at(field.len());
                 field.copy_from_slice(src);
                 rest = tail;
             }
+            out.has_exp_scores = true;
         }
         match self.game.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
             Poll::Ready(game) => self.completed = Some(game),
@@ -2252,6 +2352,8 @@ struct MacroSearchBatchRunner<'a> {
     base_seed: u64,
     temperature: f32,
     temp_drop_turn: u32,
+    pcr_full_prob: f32,
+    pcr_fast_budget: u32,
 }
 
 impl MacroSearchBatchRunner<'_> {
@@ -2259,8 +2361,18 @@ impl MacroSearchBatchRunner<'_> {
         let slot = Arc::new(Mutex::new(Exchange::default()));
         let remote = Remote { net: self.net, slot: slot.clone() };
         let game = Box::pin(async move {
-            run_single_macro_reanalyze_game(index, self.base_seed, &remote, self.mix,
-                self.mcfg, self.temperature, self.temp_drop_turn).await
+            run_single_macro_reanalyze_game(
+                index,
+                self.base_seed,
+                &remote,
+                self.mix,
+                self.mcfg,
+                self.temperature,
+                self.temp_drop_turn,
+                self.pcr_full_prob,
+                self.pcr_fast_budget,
+            )
+            .await
         });
         Lane { game, slot, pending: false, completed: None }
     }
@@ -2382,6 +2494,27 @@ impl MacroSearchBatchRunner<'_> {
     macro_k_deep = 4,
     macro_r_max = 2,
     gpu_eval = None,
+    macro_win_weight = 1.0,
+    macro_score_static_w = 0.0,
+    macro_score_static_s = 30.0,
+    macro_score_dyn_w = 0.0,
+    macro_score_dyn_s = 15.0,
+    macro_score_abs_w = 0.0,
+    macro_fpu_root = 0.0,
+    macro_fpu_int = 0.0,
+    macro_use_crn = false,
+    macro_use_endgame = false,
+    macro_beam_len_alpha = 0.0,
+    macro_inject_burst = false,
+    macro_root_rerank = 0.0,
+    macro_use_dirichlet = false,
+    macro_c_scale_damp = 0.0,
+    macro_use_tt = false,
+    macro_strat = 0,
+    macro_conf_d1 = 0.90,
+    macro_conf_deep = 0.85,
+    pcr_full_prob = 1.0,
+    pcr_fast_budget = 250,
 ))]
 #[allow(clippy::too_many_arguments)]
 pub fn rust_generate_reanalyze_batch<'py>(
@@ -2414,6 +2547,27 @@ pub fn rust_generate_reanalyze_batch<'py>(
     macro_k_deep: u8,
     macro_r_max: u8,
     gpu_eval: Option<&Bound<'py, PyAny>>,
+    macro_win_weight: f32,
+    macro_score_static_w: f32,
+    macro_score_static_s: f32,
+    macro_score_dyn_w: f32,
+    macro_score_dyn_s: f32,
+    macro_score_abs_w: f32,
+    macro_fpu_root: f32,
+    macro_fpu_int: f32,
+    macro_use_crn: bool,
+    macro_use_endgame: bool,
+    macro_beam_len_alpha: f32,
+    macro_inject_burst: bool,
+    macro_root_rerank: f32,
+    macro_use_dirichlet: bool,
+    macro_c_scale_damp: f32,
+    macro_use_tt: bool,
+    macro_strat: u8,
+    macro_conf_d1: f32,
+    macro_conf_deep: f32,
+    pcr_full_prob: f32,
+    pcr_fast_budget: u32,
 ) -> PyResult<Py<PyDict>> {
     let use_macro = match search_mode {
         "micro" => false,
@@ -2455,10 +2609,29 @@ pub fn rust_generate_reanalyze_batch<'py>(
         k_int_d1: macro_k_d1,
         w_int_deep: macro_w_deep,
         k_int_deep: macro_k_deep,
+        conf_prune_d1: macro_conf_d1,
+        conf_prune_deep: macro_conf_deep,
         c_puct,
         c_scale,
         max_refill_children: macro_r_max,
+        stratify_holes_ply1: macro_strat,
         add_gumbel_noise,
+        win_weight: macro_win_weight,
+        score_static_weight: macro_score_static_w,
+        score_static_scale: macro_score_static_s,
+        score_dyn_weight: macro_score_dyn_w,
+        score_dyn_scale: macro_score_dyn_s,
+        score_abs_weight: macro_score_abs_w,
+        fpu_reduction_root: macro_fpu_root,
+        fpu_reduction_int: macro_fpu_int,
+        use_crn_refills: macro_use_crn,
+        use_endgame_solver: macro_use_endgame,
+        beam_len_alpha: macro_beam_len_alpha,
+        inject_cube_burst: macro_inject_burst,
+        root_v_rerank_beta: macro_root_rerank,
+        use_dirichlet_noise: macro_use_dirichlet,
+        c_scale_visit_damp: macro_c_scale_damp,
+        use_transpositions: macro_use_tt,
         ..MacroSearchConfig::reanalyze_std()
     };
 
@@ -2467,6 +2640,7 @@ pub fn rust_generate_reanalyze_batch<'py>(
         n_aft: usize,
         mean_pi_entropy: f64,
         mean_score: f64,
+        mean_turns: f64,
         dec_hero_hex: Vec<f32>,
         dec_card_ids: Vec<u8>,
         dec_card_feats: Vec<f32>,
@@ -2494,6 +2668,7 @@ pub fn rust_generate_reanalyze_batch<'py>(
         aft_global_feats: Vec<f32>,
         aft_side_idx: Vec<u8>,
         aft_active_seats: Vec<u8>,
+        aft_v_search: Vec<f32>,
         aft_win_targets: Vec<f32>,
         aft_final_scores: Vec<f32>,
         aft_game_id: Vec<i32>,
@@ -2504,7 +2679,14 @@ pub fn rust_generate_reanalyze_batch<'py>(
             return Err(PyValueError::new_err("GPU search requires macro mode and HRM1 v2"));
         }
         let runner = MacroSearchBatchRunner {
-            net: &net, mix: &mix, mcfg, base_seed, temperature, temp_drop_turn,
+            net: &net,
+            mix: &mix,
+            mcfg,
+            base_seed,
+            temperature,
+            temp_drop_turn,
+            pcr_full_prob,
+            pcr_fast_budget,
         };
         let (games, evals) = runner.run(py, callback, num_games, num_threads)?;
         (Some(games), evals)
@@ -2525,6 +2707,8 @@ pub fn rust_generate_reanalyze_batch<'py>(
                             mcfg,
                             temperature,
                             temp_drop_turn,
+                            pcr_full_prob,
+                            pcr_fast_budget,
                         );
                         match std::pin::pin!(game).poll(&mut Context::from_waker(Waker::noop())) {
                             Poll::Ready(output) => output,
@@ -2561,6 +2745,7 @@ pub fn rust_generate_reanalyze_batch<'py>(
         let n_aft: usize = games.iter().map(|g| g.afterstates.len()).sum();
         let ent_sum: f64 = games.iter().map(|g| g.pi_entropy_sum).sum();
         let score_sum: f64 = games.iter().map(|g| g.mean_player_score).sum();
+        let turns_sum: f64 = games.iter().map(|g| g.total_turns as f64).sum();
 
         let mut dec_hero_hex = Vec::with_capacity(n_dec * OBS_HEX_COUNT * OBS_HEX_DIM);
         let mut dec_card_ids = Vec::with_capacity(n_dec * OBS_CARD_SLOTS);
@@ -2592,6 +2777,7 @@ pub fn rust_generate_reanalyze_batch<'py>(
         let mut aft_global_feats = Vec::with_capacity(n_aft * OBS_GLOBAL_DIM);
         let mut aft_side_idx = Vec::with_capacity(n_aft);
         let mut aft_active_seats = Vec::with_capacity(n_aft);
+        let mut aft_v_search = Vec::with_capacity(n_aft * 4);
         let mut aft_win_targets = Vec::with_capacity(n_aft * 4);
         let mut aft_final_scores = Vec::with_capacity(n_aft * 4);
         let mut aft_game_id = Vec::with_capacity(n_aft);
@@ -2669,6 +2855,7 @@ pub fn rust_generate_reanalyze_batch<'py>(
                     rel_w[r] = g.win_targets_abs[abs_p];
                     rel_s[r] = g.final_scores_abs[abs_p];
                 }
+                aft_v_search.extend_from_slice(&rec.v_search_rel.unwrap_or(rel_w));
                 aft_win_targets.extend_from_slice(&rel_w);
                 aft_final_scores.extend_from_slice(&rel_s);
                 aft_game_id.push(g.game_id);
@@ -2680,6 +2867,7 @@ pub fn rust_generate_reanalyze_batch<'py>(
             n_aft,
             mean_pi_entropy: ent_sum / (n_dec.max(1) as f64),
             mean_score: score_sum / (num_games.max(1) as f64),
+            mean_turns: turns_sum / (num_games.max(1) as f64),
             dec_hero_hex,
             dec_card_ids,
             dec_card_feats,
@@ -2707,6 +2895,7 @@ pub fn rust_generate_reanalyze_batch<'py>(
             aft_global_feats,
             aft_side_idx,
             aft_active_seats,
+            aft_v_search,
             aft_win_targets,
             aft_final_scores,
             aft_game_id,
@@ -2726,6 +2915,7 @@ pub fn rust_generate_reanalyze_batch<'py>(
     d.set_item("num_afterstates", n_aft)?;
     d.set_item("mean_pi_entropy", f.mean_pi_entropy)?;
     d.set_item("mean_score", f.mean_score)?;
+    d.set_item("mean_turns", f.mean_turns)?;
 
     d.set_item(
         "dec_hero_hex",
@@ -2825,6 +3015,10 @@ pub fn rust_generate_reanalyze_batch<'py>(
     d.set_item(
         "aft_active_seats",
         PyArray1::from_vec(py, f.aft_active_seats),
+    )?;
+    d.set_item(
+        "aft_v_search",
+        PyArray1::from_vec(py, f.aft_v_search).reshape([n_aft, 4])?,
     )?;
     d.set_item(
         "aft_win_targets",
