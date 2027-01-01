@@ -54,6 +54,7 @@ fn load_net_from_spec(spec: &str, inline_bytes: Option<&[u8]>) -> PyResult<Harmo
         "random-base" => Ok(HarmoniesNet::init_random(Hrm1Config::base(), 0xCAFE_BABE)),
         "random-medium" => Ok(HarmoniesNet::init_random(Hrm1Config::medium(), 0xCAFE_BABE)),
         "random-large" => Ok(HarmoniesNet::init_random(Hrm1Config::large(), 0xCAFE_BABE)),
+        "random-xlarge" => Ok(HarmoniesNet::init_random(Hrm1Config::xlarge(), 0xCAFE_BABE)),
         path => {
             let bytes = fs::read(path)
                 .map_err(|e| PyValueError::new_err(format!("failed to read '{path}': {e}")))?;

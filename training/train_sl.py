@@ -549,7 +549,7 @@ def parse_args(argv: list[str] | None = None) -> SlConfig:
     p.add_argument("--train-paths", nargs="*", default=(), help="Explicit train replay paths.")
     p.add_argument("--val-paths", nargs="*", default=(), help="Explicit val replay paths.")
     p.add_argument("--forbidden-splits", default="", help="Path to _splits.json holding forbidden heldout_test IDs.")
-    p.add_argument("--preset", choices=["base", "medium", "large"], default="base")
+    p.add_argument("--preset", choices=["base", "medium", "large", "xlarge"], default="base")
     p.add_argument("--device", default="auto")
     p.add_argument("--amp", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--epochs", type=int, default=12)

@@ -66,6 +66,7 @@ fn load_net(spec: &str) -> Result<HarmoniesNet, String> {
         "random-base" => Ok(HarmoniesNet::init_random(Hrm1Config::base(), 0x1234_5678)),
         "random-medium" => Ok(HarmoniesNet::init_random(Hrm1Config::medium(), 0x1234_5678)),
         "random-large" => Ok(HarmoniesNet::init_random(Hrm1Config::large(), 0x1234_5678)),
+        "random-xlarge" => Ok(HarmoniesNet::init_random(Hrm1Config::xlarge(), 0x1234_5678)),
         path => {
             let bytes = fs::read(path)
                 .map_err(|e| format!("failed to read weights file '{path}': {e}"))?;

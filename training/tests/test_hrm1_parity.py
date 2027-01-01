@@ -92,7 +92,7 @@ def _sample_diverse_batch(n: int = 32, seed: int = 42) -> dict[str, np.ndarray]:
     return obs
 
 
-@pytest.mark.parametrize("preset", ["base", "medium", "large"])
+@pytest.mark.parametrize("preset", ["base", "medium", "large", "xlarge"])
 def test_pytorch_rust_hrm1_parity(preset: str) -> None:
     torch.manual_seed(1234)
     batch = _sample_diverse_batch(n=32, seed=77)

@@ -1566,7 +1566,7 @@ def parse_args(argv: Sequence[str] | None = None) -> ReanalyzeConfig:
     p.add_argument("--shards-dir", required=True)
     p.add_argument("--init-checkpoint", default="")
     p.add_argument("--resume", default="")
-    p.add_argument("--preset", choices=["base", "medium", "large"], default="base")
+    p.add_argument("--preset", choices=["base", "medium", "large", "xlarge"], default="base")
     p.add_argument("--out-dir", default=".scratch/reanalyze_runs/default")
     p.add_argument("--epochs", type=int, default=4)
     p.add_argument("--batch-size", type=int, default=512)

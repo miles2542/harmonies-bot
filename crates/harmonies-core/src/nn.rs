@@ -197,6 +197,18 @@ impl Hrm1Config {
         }
     }
 
+    pub const fn xlarge() -> Self {
+        Self {
+            d_hex: 256,
+            hex_blocks: 12,
+            d_card: 160,
+            attn_layers: 4,
+            attn_heads: 8,
+            d_trunk: 640,
+            d_v: 160,
+        }
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         self.validate_for_version(HRM1_VERSION)
     }
@@ -3371,10 +3383,10 @@ mod tests {
             );
         }
 
-        // 3. Full HarmoniesNet v2 W8A8 vs f32 check on a game state (base & medium)
+        // 3. Full HarmoniesNet v2 W8A8 vs f32 check on a game state (base, medium, xlarge)
         let st = GameState::new_game(GameConfig::new(2, BoardSide::SideA, true), &mut rng);
         let obs = crate::obs::encode_obs(&st, true, false);
-        for cfg in [Hrm1Config::base(), Hrm1Config::medium()] {
+        for cfg in [Hrm1Config::base(), Hrm1Config::medium(), Hrm1Config::xlarge()] {
             let net_f32 = HarmoniesNet::init_random(cfg, 0x55AA_1234);
             let net_q8 = net_f32.clone().with_int8(true);
             let mut s_f32 = net_f32.make_scratch();

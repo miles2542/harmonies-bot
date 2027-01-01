@@ -499,6 +499,7 @@ fn bench_nn() {
         ("base", Hrm1Config::base(), 500usize),
         ("medium", Hrm1Config::medium(), 250usize),
         ("large", Hrm1Config::large(), 100usize),
+        ("xlarge", Hrm1Config::xlarge(), 50usize),
     ];
     for (name, cfg, iters) in presets {
         let params = cfg.expected_param_count().unwrap();
@@ -568,6 +569,7 @@ fn load_model_spec(spec: &str) -> Result<HarmoniesNet, String> {
         "random-base" => Ok(HarmoniesNet::init_random(Hrm1Config::base(), 0xCAFE_BABE)),
         "random-medium" => Ok(HarmoniesNet::init_random(Hrm1Config::medium(), 0xCAFE_BABE)),
         "random-large" => Ok(HarmoniesNet::init_random(Hrm1Config::large(), 0xCAFE_BABE)),
+        "random-xlarge" => Ok(HarmoniesNet::init_random(Hrm1Config::xlarge(), 0xCAFE_BABE)),
         path => {
             let bytes = fs::read(path)
                 .map_err(|e| format!("failed to read weights file '{path}': {e}"))?;
