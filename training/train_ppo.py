@@ -2537,7 +2537,7 @@ def train_ppo(cfg: TrainConfig) -> dict[str, Any]:
 
 def parse_args(argv: list[str] | None = None) -> TrainConfig:
     p = argparse.ArgumentParser(description="Maskable PPO + Afterstate-GAE + PFSP trainer for Harmonies.")
-    p.add_argument("--preset", choices=["base", "medium", "large"], default="base")
+    p.add_argument("--preset", choices=["base", "medium", "large", "xlarge"], default="base")
     p.add_argument("--device", default="auto")
     p.add_argument("--amp", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--fast-kernels", action=argparse.BooleanOptionalAction)

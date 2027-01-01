@@ -962,3 +962,146 @@ def test_score_lead_pcr_sym_aug_and_margin(tmp_path: Path) -> None:
     assert res["status"] == "completed"
     assert math.isfinite(float(res["best_val_loss"]))
     assert (out_dir / "best_reanalyze.hrm1").is_file()
+
+
+def test_reanalyze_polyak_ema_and_resume(tmp_path: Path) -> None:
+    from training.export_weights import export_hrm1_bytes
+    from training.reanalyze import parse_args
+
+    # CLI default preserves backward compatibility (ema_decay=0.0).
+    parsed_default = parse_args(["--shards-dir", str(tmp_path)])
+    assert parsed_default.ema_decay == 0.0
+    parsed_ema = parse_args(["--shards-dir", str(tmp_path), "--ema-decay", "0.998", "--preset", "xlarge"])
+    assert parsed_ema.ema_decay == pytest.approx(0.998)
+    assert parsed_ema.preset == "xlarge"
+
+    # Build a tiny 2-shard dataset on CPU.
+    torch.manual_seed(11)
+    seed_model = HarmoniesNet("base")
+    w_hrm1 = tmp_path / "seed.hrm1"
+    w_pt = tmp_path / "seed.pt"
+    _atomic_export_hrm1(seed_model, w_hrm1)
+    torch.save({"preset": "base", "model": seed_model.state_dict()}, w_pt)
+    w_bytes = w_hrm1.read_bytes()
+
+    shards_dir = tmp_path / "shards"
+    shards_dir.mkdir()
+    for si in range(2):
+        sub = hp.rust_generate_reanalyze_batch(
+            weights_bytes=w_bytes,
+            num_games=2,
+            base_seed=700 + si,
+            sims=16,
+            num_worlds=1,
+            c_puct=1.5,
+            c_scale=50.0,
+            temperature=1.0,
+            temp_drop_turn=8,
+            num_threads=2,
+        )
+        np.savez(
+            shards_dir / f"ema_shard_{si:04d}.npz",
+            **{k: v for k, v in sub.items() if isinstance(v, np.ndarray)},
+        )
+
+    # 1. Backward compatibility with ema_decay=0.0: ema_model == model, val_loss_ema is None.
+    out_raw = tmp_path / "run_no_ema"
+    res_raw = train_reanalyze(
+        ReanalyzeConfig(
+            shards_dir=str(shards_dir),
+            init_checkpoint=str(w_pt),
+            preset="base",
+            out_dir=str(out_raw),
+            epochs=1,
+            batch_size=16,
+            lr=1e-3,
+            val_frac=0.5,
+            ema_decay=0.0,
+            device="cpu",
+            amp=False,
+            seed=19,
+        )
+    )
+    assert res_raw["status"] == "completed"
+    row_raw = res_raw["history"][-1]
+    assert row_raw["val_loss_ema"] is None
+    assert row_raw["best_source"] == "raw"
+    assert row_raw["ema_updates"] == 0
+    ckpt_raw = torch.load(out_raw / "latest.pt", map_location="cpu", weights_only=False)
+    for k, v in ckpt_raw["model"].items():
+        assert torch.equal(v, ckpt_raw["ema_model"][k])
+
+    # 2. Polyak EMA enabled (ema_decay=0.95): EMA diverges from raw, both val losses logged,
+    #    and best_reanalyze.hrm1 exports whichever of raw/ema has lower val_loss.
+    out_ema = tmp_path / "run_ema"
+    res_ema1 = train_reanalyze(
+        ReanalyzeConfig(
+            shards_dir=str(shards_dir),
+            init_checkpoint=str(w_pt),
+            preset="base",
+            out_dir=str(out_ema),
+            epochs=2,
+            batch_size=16,
+            lr=2e-3,
+            val_frac=0.5,
+            ema_decay=0.95,
+            device="cpu",
+            amp=False,
+            seed=19,
+        )
+    )
+    assert res_ema1["status"] == "completed"
+    assert len(res_ema1["history"]) == 2
+    row_e2 = res_ema1["history"][-1]
+    assert math.isfinite(float(row_e2["val_loss_raw"]))
+    assert row_e2["val_loss_ema"] is not None and math.isfinite(float(row_e2["val_loss_ema"]))
+    assert row_e2["val_loss"] == pytest.approx(min(row_e2["val_loss_raw"], row_e2["val_loss_ema"]))
+    assert row_e2["ema_updates"] == res_ema1["opt_step"] > 0
+
+    ckpt_e1 = torch.load(out_ema / "latest.pt", map_location="cpu", weights_only=False)
+    max_diff = max(
+        float((ckpt_e1["model"][k] - ckpt_e1["ema_model"][k]).abs().max().item())
+        for k in ckpt_e1["model"]
+        if ckpt_e1["model"][k].is_floating_point()
+    )
+    assert max_diff > 1e-6, "EMA shadow weights must diverge from raw weights"
+    assert int(ckpt_e1["ema_updates"]) == int(res_ema1["opt_step"])
+
+    best_ckpt = torch.load(out_ema / "best_reanalyze.pt", map_location="cpu", weights_only=False)
+    expected_src = "ema" if best_ckpt["val_loss_ema"] < best_ckpt["val_loss_raw"] else "raw"
+    assert best_ckpt["best_source"] == expected_src
+    verify_net = HarmoniesNet("base").eval()
+    verify_net.load_state_dict(
+        best_ckpt["ema_model"] if expected_src == "ema" else best_ckpt["model"]
+    )
+    expected_bytes, _, _ = export_hrm1_bytes(verify_net)
+    assert (out_ema / "best_reanalyze.hrm1").read_bytes() == expected_bytes
+
+    # 3. Resume round-trip preserves ema_updates continuity and keeps updating EMA weights.
+    prev_updates = int(ckpt_e1["ema_updates"])
+    res_ema2 = train_reanalyze(
+        ReanalyzeConfig(
+            shards_dir=str(shards_dir),
+            resume=str(out_ema),
+            preset="base",
+            out_dir=str(out_ema),
+            epochs=3,
+            batch_size=16,
+            lr=2e-3,
+            val_frac=0.5,
+            ema_decay=0.95,
+            device="cpu",
+            amp=False,
+            seed=19,
+        )
+    )
+    assert res_ema2["status"] == "completed"
+    ckpt_e2 = torch.load(out_ema / "latest.pt", map_location="cpu", weights_only=False)
+    assert int(ckpt_e2["ema_updates"]) > prev_updates
+    assert int(ckpt_e2["ema_updates"]) == int(res_ema2["opt_step"])
+    ema_delta = max(
+        float((ckpt_e2["ema_model"][k] - ckpt_e1["ema_model"][k]).abs().max().item())
+        for k in ckpt_e2["ema_model"]
+        if ckpt_e2["ema_model"][k].is_floating_point()
+    )
+    assert ema_delta > 1e-6, "EMA weights must continue updating after resume"

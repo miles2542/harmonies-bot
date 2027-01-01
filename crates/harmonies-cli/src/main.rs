@@ -1,4 +1,5 @@
 mod human_eval;
+mod human_match;
 mod replay_parity;
 
 use std::collections::BTreeMap;
@@ -499,6 +500,7 @@ fn bench_nn() {
         ("base", Hrm1Config::base(), 500usize),
         ("medium", Hrm1Config::medium(), 250usize),
         ("large", Hrm1Config::large(), 100usize),
+        ("xlarge", Hrm1Config::xlarge(), 50usize),
     ];
     for (name, cfg, iters) in presets {
         let params = cfg.expected_param_count().unwrap();
@@ -568,6 +570,7 @@ fn load_model_spec(spec: &str) -> Result<HarmoniesNet, String> {
         "random-base" => Ok(HarmoniesNet::init_random(Hrm1Config::base(), 0xCAFE_BABE)),
         "random-medium" => Ok(HarmoniesNet::init_random(Hrm1Config::medium(), 0xCAFE_BABE)),
         "random-large" => Ok(HarmoniesNet::init_random(Hrm1Config::large(), 0xCAFE_BABE)),
+        "random-xlarge" => Ok(HarmoniesNet::init_random(Hrm1Config::xlarge(), 0xCAFE_BABE)),
         path => {
             let bytes = fs::read(path)
                 .map_err(|e| format!("failed to read weights file '{path}': {e}"))?;
@@ -577,7 +580,7 @@ fn load_model_spec(spec: &str) -> Result<HarmoniesNet, String> {
     }
 }
 
-enum ParsedBotSpec {
+pub(crate) enum ParsedBotSpec {
     Random,
     Greedy,
     Nn(HarmoniesNet),
@@ -585,7 +588,7 @@ enum ParsedBotSpec {
     Macro(HarmoniesNet, MacroSearchConfig),
 }
 
-fn parse_bot_spec(spec: &str) -> Result<ParsedBotSpec, String> {
+pub(crate) fn parse_bot_spec(spec: &str) -> Result<ParsedBotSpec, String> {
     if spec == "random" {
         return Ok(ParsedBotSpec::Random);
     }
@@ -665,6 +668,9 @@ fn parse_bot_spec(spec: &str) -> Result<ParsedBotSpec, String> {
                     "live_5s" | "live_fast_5s" => MacroSearchConfig::live_fast_5s(),
                     "live_15s" | "live_deep_15s" => MacroSearchConfig::live_deep_15s(),
                     "live_45s" | "live_deep_45s" => MacroSearchConfig::live_deep_45s(),
+                    "strong_1050" => MacroSearchConfig::strong_1050(),
+                    "strong_2s" => MacroSearchConfig::strong_2s(),
+                    "strong_deep" => MacroSearchConfig::strong_deep(),
                     _ => return Err(format!("invalid preset='{v}' in '{spec}'")),
                 };
             } else if let Some(v) = part.strip_prefix("evals=") {
@@ -730,7 +736,7 @@ fn parse_bot_spec(spec: &str) -> Result<ParsedBotSpec, String> {
     ))
 }
 
-struct OwnedBot<'a> {
+pub(crate) struct OwnedBot<'a> {
     inner: Box<dyn Bot + 'a>,
 }
 
@@ -740,7 +746,7 @@ impl<'a> Bot for OwnedBot<'a> {
     }
 }
 
-fn instantiate_bot<'a>(spec: &'a ParsedBotSpec) -> OwnedBot<'a> {
+pub(crate) fn instantiate_bot<'a>(spec: &'a ParsedBotSpec) -> OwnedBot<'a> {
     match spec {
         ParsedBotSpec::Random => OwnedBot {
             inner: Box::new(RandomBot),
@@ -977,6 +983,7 @@ fn main() {
         Some("arena") => run_arena_cmd(&args[2..]),
         Some("search-bench") => run_search_bench_cmd(&args[2..]),
         Some("human-eval") => human_eval::run_human_eval(&args[2..]),
+        Some("human-match") => human_match::run_human_match(&args[2..]),
         Some("bench") => {
             bench();
             Ok(())
@@ -988,12 +995,12 @@ fn main() {
         None => {
             println!("harmonies-cli {}", harmonies_core::CRATE_VERSION);
             println!(
-                "subcommands: verify-catalog | score-parity | replay-parity <path> | arena | search-bench | human-eval | bench | bench-nn"
+                "subcommands: verify-catalog | score-parity | replay-parity <path> | arena | search-bench | human-eval | human-match | bench | bench-nn"
             );
             Ok(())
         }
         Some(other) => Err(format!(
-            "unknown subcommand '{other}' (expected verify-catalog | score-parity | replay-parity | arena | search-bench | human-eval | bench | bench-nn)"
+            "unknown subcommand '{other}' (expected verify-catalog | score-parity | replay-parity | arena | search-bench | human-eval | human-match | bench | bench-nn)"
         )),
     };
     if let Err(err) = res {

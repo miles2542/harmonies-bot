@@ -787,6 +787,7 @@ class ReanalyzeConfig:
     aux_cat_coef: float = 0.15
     weight_decay: float = 1e-4
     max_grad_norm: float = 0.5
+    ema_decay: float = 0.0
     device: str = "auto"
     amp: bool = True
     fast_kernels: bool | None = None
@@ -801,6 +802,8 @@ class ReanalyzeConfig:
 def train_reanalyze(cfg: ReanalyzeConfig) -> dict[str, Any]:
     if cfg.resume and cfg.init_checkpoint:
         raise ValueError("cannot specify both --resume and --init-checkpoint")
+    if not (0.0 <= cfg.ema_decay < 1.0):
+        raise ValueError(f"ema_decay must be in [0.0, 1.0), got {cfg.ema_decay}")
 
     t_start = time.monotonic()
     torch.manual_seed(cfg.seed)
@@ -869,6 +872,9 @@ def train_reanalyze(cfg: ReanalyzeConfig) -> dict[str, Any]:
     saved_opt_step: int | None = None
     best_val_loss = float("inf")
     prev_model: HarmoniesNet | None = None
+    ema_model: HarmoniesNet | None = None
+    ema_updates = 0
+    resume_ema_sd: dict[str, torch.Tensor] | None = None
 
     if cfg.resume:
         r_path = Path(cfg.resume)
@@ -887,6 +893,12 @@ def train_reanalyze(cfg: ReanalyzeConfig) -> dict[str, Any]:
             saved_opt_step = int(ckpt["opt_step"])
         if ckpt.get("best_val_loss") is not None:
             best_val_loss = float(ckpt["best_val_loss"])
+        if "ema_model" in ckpt:
+            resume_ema_sd = _strip_orig_mod_prefix(ckpt["ema_model"])
+        if ckpt.get("ema_updates") is not None:
+            ema_updates = int(ckpt["ema_updates"])
+        elif saved_opt_step is not None and cfg.ema_decay > 0.0:
+            ema_updates = int(saved_opt_step)
         if "prev_model" in ckpt:
             prev_model = HarmoniesNet(cfg.preset).to(device)
             prev_model.load_state_dict(_strip_orig_mod_prefix(ckpt["prev_model"]))
@@ -899,6 +911,18 @@ def train_reanalyze(cfg: ReanalyzeConfig) -> dict[str, Any]:
             raise FileNotFoundError(f"init checkpoint not found: {init_path}")
         ckpt = torch.load(init_path, map_location=device, weights_only=False)
         model.load_state_dict(_strip_orig_mod_prefix(ckpt["model"]))
+
+    if cfg.ema_decay > 0.0:
+        ema_model = copy.deepcopy(model).to(device=device, dtype=torch.float32)
+        if resume_ema_sd is not None:
+            ema_model.load_state_dict(resume_ema_sd)
+        ema_model.eval()
+        for p in ema_model.parameters():
+            p.requires_grad_(False)
+    else:
+        ema_updates = 0
+    model_params = list(model.parameters())
+    ema_params = list(ema_model.parameters()) if ema_model is not None else []
 
     if prev_model is None and cfg.beta_prev_kl > 0.0:
         prev_model = copy.deepcopy(model).to(device)
@@ -1040,9 +1064,10 @@ def train_reanalyze(cfg: ReanalyzeConfig) -> dict[str, Any]:
         res_epoch: int = 0,
         res_chunk: int = 0,
         best_val: float | None = None,
-    ) -> dict[str, torch.Tensor]:
+    ) -> tuple[dict[str, torch.Tensor], dict[str, torch.Tensor]]:
         nonlocal last_save_time
         sd_cpu = _clean_state_dict(model)
+        ema_sd_cpu = _clean_state_dict(ema_model) if ema_model is not None else sd_cpu
         eff_best = best_val_loss if best_val is None else best_val
         ckpt_payload: dict[str, Any] = {
             "preset": cfg.preset,
@@ -1052,9 +1077,11 @@ def train_reanalyze(cfg: ReanalyzeConfig) -> dict[str, Any]:
             "resume_epoch": int(res_epoch),
             "resume_chunk_idx": int(res_chunk),
             "opt_step": int(opt_step),
+            "ema_decay": float(cfg.ema_decay),
+            "ema_updates": int(ema_updates),
             "best_val_loss": None if not math.isfinite(eff_best) else float(eff_best),
             "model": sd_cpu,
-            "ema_model": sd_cpu,
+            "ema_model": ema_sd_cpu,
             "optimizer": optimizer.state_dict(),
             "scaler": scaler.state_dict(),
         }
@@ -1062,7 +1089,7 @@ def train_reanalyze(cfg: ReanalyzeConfig) -> dict[str, Any]:
             ckpt_payload["prev_model"] = _clean_state_dict(prev_model)
         _atomic_torch_save(ckpt_payload, latest_pt)
         last_save_time = time.monotonic()
-        return sd_cpu
+        return sd_cpu, ema_sd_cpu
 
     def _write_state(status: str, epoch_num: int, error: str | None = None) -> None:
         _atomic_write_json(
@@ -1098,7 +1125,7 @@ def train_reanalyze(cfg: ReanalyzeConfig) -> dict[str, Any]:
         acc_loss: torch.Tensor,
         paths: Sequence[Path] = (),
     ) -> tuple[int, float]:
-        nonlocal opt_step
+        nonlocal opt_step, ema_updates
         c_dec = int(chunk_dec["dec_hero_hex"].shape[0])
         c_aft = int(chunk_aft["aft_hero_hex"].shape[0]) if chunk_aft else 0
         if c_dec == 0:
@@ -1364,6 +1391,14 @@ def train_reanalyze(cfg: ReanalyzeConfig) -> dict[str, Any]:
                 nn.utils.clip_grad_norm_(model.parameters(), cfg.max_grad_norm)
                 optimizer.step()
 
+            if ema_model is not None:
+                ema_updates += 1
+                eff_decay = min(cfg.ema_decay, (1.0 + ema_updates) / (10.0 + ema_updates))
+                one_minus = 1.0 - eff_decay
+                with torch.no_grad():
+                    for ep, mp in zip(ema_params, model_params):
+                        ep.lerp_(mp.detach().to(dtype=torch.float32), one_minus)
+
             with torch.no_grad():
                 acc_loss += loss.detach()
             n_b += 1
@@ -1445,27 +1480,28 @@ def train_reanalyze(cfg: ReanalyzeConfig) -> dict[str, Any]:
                 break
 
             cur_epoch = epoch
-            if not _weights_are_finite(model):
+            if not _weights_are_finite(model) or (ema_model is not None and not _weights_are_finite(ema_model)):
                 final_status = "failed_nonfinite"
                 _write_state("failed_nonfinite", epoch, error="non-finite model parameters detected")
                 break
 
             train_ms = (time.monotonic() - epoch_start) * 1000 / max(1, n_batches)
-            if use_streaming:
-                val_stats = _eval_reanalyze_val_stream(
-                    native.model if native else model,
-                    prev_eval_model,
-                    plan.val_paths,
-                    plan.shard_counts,
-                    cfg,
-                    device,
-                    amp_enabled,
-                    amp_dtype,
-                    use_cudagraphs=False,
-                )
-            else:
-                val_stats = _eval_reanalyze_val(
-                    native.model if native else model,
+
+            def _eval_val(eval_m: nn.Module) -> dict[str, float]:
+                if use_streaming:
+                    return _eval_reanalyze_val_stream(
+                        eval_m,
+                        prev_eval_model,
+                        plan.val_paths,
+                        plan.shard_counts,
+                        cfg,
+                        device,
+                        amp_enabled,
+                        amp_dtype,
+                        use_cudagraphs=False,
+                    )
+                return _eval_reanalyze_val(
+                    eval_m,
                     prev_eval_model,
                     va_dec,
                     va_aft,
@@ -1476,6 +1512,27 @@ def train_reanalyze(cfg: ReanalyzeConfig) -> dict[str, Any]:
                     use_cudagraphs=False,
                 )
 
+            val_stats_raw = _eval_val(native.model if native else model)
+            val_loss_raw = float(val_stats_raw["val_loss"])
+            if ema_model is not None:
+                if native:
+                    from training.fast_kernels import native_copy
+
+                    ema_eval_m: nn.Module = native_copy(ema_model, amp_dtype)
+                else:
+                    ema_eval_m = ema_model
+                val_stats_ema = _eval_val(ema_eval_m)
+                val_loss_ema: float | None = float(val_stats_ema["val_loss"])
+                use_ema_best = val_loss_ema < val_loss_raw
+                val_stats = val_stats_ema if use_ema_best else val_stats_raw
+                selected_model = ema_model if use_ema_best else model
+                selected_source = "ema" if use_ema_best else "raw"
+            else:
+                val_loss_ema = None
+                val_stats = val_stats_raw
+                selected_model = model
+                selected_source = "raw"
+
             row: dict[str, Any] = {
                 "epoch": epoch,
                 "opt_step": int(opt_step),
@@ -1483,6 +1540,11 @@ def train_reanalyze(cfg: ReanalyzeConfig) -> dict[str, Any]:
                 "train_ms_per_step": train_ms,
                 "train_loss": float((acc_loss / max(1, n_batches)).item()),
                 **val_stats,
+                "val_loss_raw": val_loss_raw,
+                "val_loss_ema": val_loss_ema,
+                "best_source": selected_source,
+                "ema_decay": float(cfg.ema_decay),
+                "ema_updates": int(ema_updates),
                 "elapsed_sec": round(time.monotonic() - t_start, 3),
             }
             with metrics_path.open("a", encoding="utf-8") as mf:
@@ -1491,7 +1553,7 @@ def train_reanalyze(cfg: ReanalyzeConfig) -> dict[str, Any]:
             last_metrics = row
 
             new_best = min(best_val_loss, float(val_stats["val_loss"]))
-            sd_cpu = _save_latest(epoch, res_epoch=0, res_chunk=0, best_val=new_best)
+            sd_cpu, ema_sd_cpu = _save_latest(epoch, res_epoch=0, res_chunk=0, best_val=new_best)
 
             if val_stats["val_loss"] < best_val_loss:
                 best_val_loss = float(val_stats["val_loss"])
@@ -1502,19 +1564,29 @@ def train_reanalyze(cfg: ReanalyzeConfig) -> dict[str, Any]:
                         "update_idx": 0,
                         "epoch": epoch,
                         "opt_step": int(opt_step),
+                        "ema_decay": float(cfg.ema_decay),
+                        "ema_updates": int(ema_updates),
                         "val_loss": best_val_loss,
+                        "val_loss_raw": val_loss_raw,
+                        "val_loss_ema": val_loss_ema,
+                        "best_source": selected_source,
                         "model": sd_cpu,
-                        "ema_model": sd_cpu,
+                        "ema_model": ema_sd_cpu,
                     },
                     best_pt,
                 )
-                _atomic_export_hrm1(model, best_hrm1)
+                _atomic_export_hrm1(selected_model, best_hrm1)
                 has_best = True
 
             _write_state("running", epoch)
+            ema_str = (
+                f" val_raw={val_loss_raw:.4f} val_ema={val_loss_ema:.4f} best={selected_source}"
+                if val_loss_ema is not None
+                else ""
+            )
             print(
                 f"[reanalyze epoch {epoch}/{cfg.epochs}] train_loss={row['train_loss']:.4f} "
-                f"val_loss={row['val_loss']:.4f} pi_ce={row['val_pi_ce']:.4f} "
+                f"val_loss={row['val_loss']:.4f}{ema_str} pi_ce={row['val_pi_ce']:.4f} "
                 f"kl_search={row['val_kl_to_search']:.4f} prev_kl={row['val_prev_kl']:.4f} "
                 f"v_dec={row['val_v_dec']:.4f} v_aft={row['val_v_after']:.4f} pmf={row['val_pmf']:.4f}",
                 flush=True,
@@ -1566,7 +1638,7 @@ def parse_args(argv: Sequence[str] | None = None) -> ReanalyzeConfig:
     p.add_argument("--shards-dir", required=True)
     p.add_argument("--init-checkpoint", default="")
     p.add_argument("--resume", default="")
-    p.add_argument("--preset", choices=["base", "medium", "large"], default="base")
+    p.add_argument("--preset", choices=["base", "medium", "large", "xlarge"], default="base")
     p.add_argument("--out-dir", default=".scratch/reanalyze_runs/default")
     p.add_argument("--epochs", type=int, default=4)
     p.add_argument("--batch-size", type=int, default=512)
@@ -1584,6 +1656,7 @@ def parse_args(argv: Sequence[str] | None = None) -> ReanalyzeConfig:
     p.add_argument("--aux-cat-coef", type=float, default=0.15)
     p.add_argument("--weight-decay", type=float, default=1e-4)
     p.add_argument("--max-grad-norm", type=float, default=0.5)
+    p.add_argument("--ema-decay", type=float, default=0.0)
     p.add_argument("--device", default="auto")
     p.add_argument("--amp", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--fast-kernels", action=argparse.BooleanOptionalAction)
@@ -1620,6 +1693,7 @@ def parse_args(argv: Sequence[str] | None = None) -> ReanalyzeConfig:
         aux_cat_coef=a.aux_cat_coef,
         weight_decay=a.weight_decay,
         max_grad_norm=a.max_grad_norm,
+        ema_decay=a.ema_decay,
         device=a.device,
         amp=a.amp,
         fast_kernels=a.fast_kernels,

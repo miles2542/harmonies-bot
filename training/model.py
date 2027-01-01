@@ -88,6 +88,15 @@ PRESETS: dict[str, Hrm1Config] = {
         d_trunk=512,
         d_v=128,
     ),
+    "xlarge": Hrm1Config(
+        d_hex=256,
+        hex_blocks=12,
+        d_card=160,
+        attn_layers=4,
+        attn_heads=8,
+        d_trunk=640,
+        d_v=160,
+    ),
 }
 
 

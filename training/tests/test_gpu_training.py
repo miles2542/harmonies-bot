@@ -109,7 +109,7 @@ def test_fused_operators(d, dtype):
 
 
 @gpu_only
-@pytest.mark.parametrize("preset", ["base", "medium", "large"])
+@pytest.mark.parametrize("preset", ["base", "medium", "large", "xlarge"])
 def test_native_training(preset):
     from training.fast_kernels import O2MasterOptimizer
     from training.export_weights import export_hrm1_bytes

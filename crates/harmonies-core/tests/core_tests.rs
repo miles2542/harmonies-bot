@@ -1063,7 +1063,12 @@ fn hrm1_codec_crc32_and_forward_all_presets() {
     let st = GameState::new_game(GameConfig::crescendo(3, BoardSide::SideD, true), &mut rng);
     let obs = encode_obs_v1(&st, true, false);
 
-    for cfg in [Hrm1Config::base(), Hrm1Config::medium(), Hrm1Config::large()] {
+    for cfg in [
+        Hrm1Config::base(),
+        Hrm1Config::medium(),
+        Hrm1Config::large(),
+        Hrm1Config::xlarge(),
+    ] {
         let expected_params = cfg.expected_param_count().unwrap();
         let net = HarmoniesNet::init_random(cfg, 12345);
         let blob = net.to_hrm1_bytes();
